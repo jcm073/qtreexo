@@ -16,17 +16,20 @@ O sistema adota uma topologia dual inspirada em Utreexo + BFT Federado:
 flowchart TD
     Client["Cliente / Wallet CLI (ML-DSA-65 + ML-KEM-768)"]
     BitcoinL1["Bitcoin L1 / Esplora (Signet/Regtest/Mainnet — P2TR / BIP-360 P2MR)"]
+    APM["OTLP/gRPC Collector (:4317 Zstd — Jaeger/Grafana/Datadog) + Prometheus Scraper"]
 
     subgraph BridgeNode["Bridge Node (--mode bridge)"]
-        BRPC["Axum HTTP/JSON RPC (TCP ex: 8080)"]
-        BGRPC["Tonic gRPC HTTP/2 + Zstd + Health/Reflection (TCP ex: 50051)"]
+        BRPC["Axum HTTP/JSON RPC (TCP ex: 8080 + ApiGuard)"]
+        BGRPC["Tonic gRPC HTTP/2 + Zstd + Health/Reflection (TCP ex: 50051 + ApiGuard)"]
+        BMET["Prometheus /metrics Listener (TCP interno ex: 9090)"]
         BP2P["libp2p Swarm + BftDriver (TCP ex: 9001 + UDP mDNS 5353)"]
-        BActor["NodeActor (Thread dedicada + Esplora L1Settlement)"]
+        BActor["NodeActor (Thread dedicada + OTel + Esplora L1Settlement)"]
         BDB[("redb Embutido (bridge.redb - blocks, utxos, pegouts, l1_anchors)")]
-        BRPC -- "mpsc/oneshot" --> BActor
-        BGRPC <-- "mpsc/oneshot + broadcast" --> BActor
+        BRPC -- "mpsc/oneshot + Span" --> BActor
+        BGRPC <-- "mpsc/oneshot + broadcast + Span" --> BActor
         BP2P <-- "mpsc + broadcast" --> BActor
         BActor -- "Transacao ACID in-process" --> BDB
+        BMET -. "gather()" .-> BActor
     end
 
     subgraph ValNode1["Validator Node 1 (--mode validator - Stateless)"]
@@ -50,6 +53,8 @@ flowchart TD
     Client -- "HTTP/JSON (/tx, /tx/sealed, /l1/*)" --> BRPC
     Client -- "gRPC HTTP/2 + Zstd (QtreexoNode, Health, Reflection)" --> BGRPC
     Client -- "HTTP/JSON (GET /health, /blocks, /l1/pegouts)" --> VRPC1
+    BActor -- "OTLP gRPC + Zstd (:4317 Traces/Metrics/Logs)" --> APM
+    APM -- "HTTP Scrape (GET /metrics :9090)" --> BMET
     BActor <-- "HTTPS/HTTP Outbound 443/3002 (Peg-In QPI1 + Ancora P2TR/P2MR)" --> BitcoinL1
     BP2P <-- "Gossipsub + Request-Response Sync + BFT (TCP Noise/Yamux)" --> VP2P1
     BP2P <-- "Gossipsub + Request-Response Sync + BFT (TCP Noise/Yamux)" --> VP2P2
@@ -67,7 +72,9 @@ Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis 
 | **P2P Swarm (`libp2p`)** | `TCP` + `Noise` + `Yamux` + `Gossipsub` + `Request-Response` | `/ip4/0.0.0.0/tcp/0` (efêmera se omitida); recomendado **`9001`..`900N`** | `--p2p-listen` / `--bootstrap-peer` / `--p2p-key` | Propagação de transações, consenso BFT (`blockchain/bft/v1`), `CompactBlock` Relay e sync unicast (`/qtreexo/sync/1.0.0`) com `PeerId` persistente |
 | **Descoberta LAN (`mDNS`)** | `UDP` Multicast (`224.0.0.251` / `ff02::fb`) | **`5353/UDP`** (padrão `libp2p::mdns`) | Automática quando P2P está ativo | Descoberta zero-config de peers na mesma rede local (opcional em WAN, onde se usa `--bootstrap-peer`) |
 | **API HTTP/JSON (`axum`)** | `TCP` / `HTTP/1.1` + `JSON` | Desativada por padrão; recomendado **`8080`** (Bridge), **`8081`+** (Validators) | `--rpc-listen` | Consulta de estado (`/health`, `/blocks/{height}`, `/address/{pk}/balance`, `/mempool`), envio de txs (`/tx`, `/kem/pubkey`, `/tx/sealed`) e L1 (`/l1/pegouts`, `/l1/pegouts/{txid}/{vout}/proof`, `/l1/anchors`, `POST /l1/anchor`) |
-| **API gRPC (`tonic` + `protox`)** | `TCP` / `HTTP/2` + Protobuf + `zstd` | Desativada por padrão; recomendado **`50051`** | `--grpc-listen` | Interface binária de alta vazão (`qtreexo.v1.QtreexoNode`, 15 RPCs: `GetBlock`, `SubmitTransactionStream`, `SubmitSealedTransaction`, `GetPegOutProof`, `SubscribeBlocks`/`Transactions`/`PegOuts`), **`grpc.health.v1.Health`** (Kubernetes) e **Server Reflection v1/v1alpha** (`grpcurl`) |
+| **API gRPC (`tonic` + `protox`)** | `TCP` / `HTTP/2` + Protobuf + `zstd` | Desativada por padrão; recomendado **`50051`** | `--grpc-listen` / `--api-token` / `--api-rate-limit-rps` | Interface binária (`qtreexo.v1.QtreexoNode`, 15 RPCs), **`grpc.health.v1.Health`** (isentada de token para K8s), **Reflection v1/v1alpha** e `ApiGuard` |
+| **Prometheus `/metrics`** | `TCP` / `HTTP/1.1` (`text/plain`) | Desativada por padrão; recomendado **`9090`** (rede interna) | `--metrics-listen` | Exportador dedicado `opentelemetry-prometheus` expondo `qtreexo_*` sem necessidade de expor a API de clientes |
+| **OpenTelemetry APM (OTLP)** | `TCP` / `HTTP/2` OTLP/gRPC + `zstd` | Desativado por padrão; recomendado **`4317/TCP`** (*outbound*) | `--otlp-endpoint` / `--otel-service-name` / `--log-format` | Envio em lote de Traces (com W3C `traceparent`), Métricas e Logs estruturados para Jaeger / Grafana LGTM / Datadog |
 | **Conector Bitcoin L1 (`esplora-client`)** | `HTTPS/HTTP` REST (Esplora API) + BIP-341 P2TR / BIP-360 P2MR | **`443/TCP`** (Signet/Mainnet) ou **`3002/TCP`** (Regtest local) | `--esplora-url` / `--btc-network` / `--l1-output-mode` / `--l1-vault-address` / `--l1-anchor-sk` | Observação de depósitos Peg-In (`OP_RETURN "QPI1"`), polling de altura L1 em `spawn_blocking` e broadcast de âncoras P2TR (`p2tr`) ou P2MR (`p2mr`, bloqueado em `mainnet`) |
 | **Banco de Dados (`redb`)** | **Embutido (*in-process*, arquivo local)** | **Nenhuma porta de rede** (sem socket TCP/UDP) | `--db-path` | Persistência ACID Copy-on-Write direta em arquivo local com lock exclusivo do processo |
 
@@ -194,6 +201,8 @@ Definidas em [src/adapters/redb_store.rs](file:///home/jc/Projetos/Rust/blockcha
 | **Inbound / Outbound** | `9001` (ou porta `--p2p-listen`) | TCP | Outros nós da rede (`Bridge` / `Validators`) | Comunicação `libp2p` (`Noise` + `Yamux` + `Gossipsub`) |
 | **LAN apenas** | `5353` | UDP | Rede local (multicast) | Opcional; em nuvem/WAN use `--bootstrap-peer` |
 | **Inbound (restrito)** | `8080` (ou porta `--rpc-listen`) | TCP | Clientes autorizados / Reverse Proxy TLS | Recomenda-se `127.0.0.1:8080` atrás de Nginx/Caddy com TLS em produção |
-| **Inbound (restrito)** | `50051` (ou porta `--grpc-listen`) | TCP (HTTP/2) | Indexadores / Wallets / Kubernetes Probes | Expor atrás de proxy HTTP/2 com mTLS em produção ou `127.0.0.1:50051` localmente |
+| **Inbound (restrito)** | `50051` (ou porta `--grpc-listen`) | TCP (HTTP/2) | Indexadores / Wallets / Kubernetes Probes | Expor atrás de proxy HTTP/2 com mTLS ou `--api-token` + `--api-rate-limit-rps` |
+| **Inbound (VPC/interno)** | `9090` (ou porta `--metrics-listen`) | TCP (HTTP/1.1) | Prometheus Scraper (interno) | Manter restrito à rede interna/VPC (nunca publicar em Ingress externo) |
+| **Outbound (APM OTLP)** | `4317` | TCP (gRPC Zstd) | Collector OpenTelemetry (`--otlp-endpoint`) | Necessária apenas quando telemetria OTLP ativa |
 | **Outbound (L1 Esplora)** | `443` (ou `3002` Regtest) | TCP (HTTPS/HTTP) | Servidor Esplora (`--esplora-url`) | Necessária apenas quando observação Peg-In / ancoragem L1 estiver habilitada |
 | **Nenhuma** | — | — | — | `redb` é local em disco (proteger permissões do arquivo `.redb` e do `wallet.key` com `chmod 600`) |

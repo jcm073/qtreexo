@@ -1,21 +1,31 @@
+use crate::adapters::api_guard::{ApiGuard, GuardRejection};
 use crate::adapters::mempool::MempoolSummary;
 use crate::adapters::node_actor::{BalanceInfo, NodeError, NodeHandle, NodeStatus};
+use crate::adapters::observability::{
+    QtreexoMetrics, extract_http_context, prometheus_http_response,
+};
 use crate::domain::crypto::{PqKem, PqKemPublicKey, PqKemSecretKey, PqSealedEnvelope};
 use crate::domain::l1::{L1AnchorRecord, PegOutBurnProof, PegOutReceipt};
 use crate::domain::model::{Block, Transaction};
 use crate::ports::settlement::SettlementError;
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::StatusCode,
+    body::Body,
+    extract::{ConnectInfo, Path, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use prometheus::Registry;
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// Associated data bound into `POST /tx/sealed` ML-KEM-768 + ChaCha20-Poly1305 envelopes.
 pub const SEALED_TX_AAD: &[u8] = b"blockchain/rpc/tx_sealed/v1";
@@ -24,6 +34,24 @@ pub const SEALED_TX_AAD: &[u8] = b"blockchain/rpc/tx_sealed/v1";
 pub struct RpcState {
     pub handle: NodeHandle,
     pub kem_keypair: Option<Arc<(PqKemSecretKey, PqKemPublicKey)>>,
+    pub api_guard: Option<Arc<ApiGuard>>,
+    pub metrics: Arc<QtreexoMetrics>,
+    pub prometheus_registry: Option<Registry>,
+}
+
+impl RpcState {
+    pub fn new(
+        handle: NodeHandle,
+        kem_keypair: Option<Arc<(PqKemSecretKey, PqKemPublicKey)>>,
+    ) -> Self {
+        Self {
+            handle,
+            kem_keypair,
+            api_guard: None,
+            metrics: Arc::new(QtreexoMetrics::from_global()),
+            prometheus_registry: None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,9 +125,99 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn normalize_rest_route(path: &str) -> &'static str {
+    match path {
+        "/health" => "/health",
+        "/metrics" => "/metrics",
+        "/mempool" => "/mempool",
+        "/tx" => "/tx",
+        "/kem/pubkey" => "/kem/pubkey",
+        "/tx/sealed" => "/tx/sealed",
+        "/l1/pegouts" => "/l1/pegouts",
+        "/l1/anchors" => "/l1/anchors",
+        "/l1/anchor" => "/l1/anchor",
+        _ if path.starts_with("/blocks/") => "/blocks/{height}",
+        _ if path.starts_with("/address/") && path.ends_with("/balance") => {
+            "/address/{pk_hash}/balance"
+        }
+        _ if path.starts_with("/l1/pegouts/") && path.ends_with("/proof") => {
+            "/l1/pegouts/{txid}/{vout}/proof"
+        }
+        _ => "other",
+    }
+}
+
+async fn rest_observability_and_guard(
+    State(state): State<RpcState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let method = req.method().to_string();
+    let path = req.uri().path().to_string();
+    let route_label = normalize_rest_route(&path);
+    // Keep `/health` open for Kubernetes/LB liveness probes; require bearer token on `/metrics` & all data routes.
+    let require_auth = path != "/health";
+
+    if let Some(ref guard) = state.api_guard {
+        let client_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let auth_header = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        match guard.check_request(client_ip, auth_header, require_auth) {
+            Ok(()) => {}
+            Err(GuardRejection::Unauthorized) => {
+                state.metrics.record_api_rejected("rest", "unauthorized");
+                return ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "missing or invalid bearer token",
+                )
+                .into_response();
+            }
+            Err(GuardRejection::RateLimited) => {
+                state.metrics.record_api_rejected("rest", "rate_limited");
+                let mut resp =
+                    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded")
+                        .into_response();
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return resp;
+            }
+        }
+    }
+
+    let start = Instant::now();
+    let parent_cx = extract_http_context(req.headers());
+    let span = tracing::info_span!(
+        "rest.request",
+        http.method = %method,
+        http.route = route_label,
+        http.status_code = tracing::field::Empty
+    );
+    let _ = span.set_parent(parent_cx);
+
+    let resp = next.run(req).instrument(span.clone()).await;
+    let status_u16 = resp.status().as_u16();
+    span.record("http.status_code", i64::from(status_u16));
+    let status_str = status_u16.to_string();
+    state.metrics.record_api_request(
+        "rest",
+        route_label,
+        &status_str,
+        start.elapsed().as_secs_f64(),
+    );
+    resp
+}
+
 pub fn build_router(state: RpcState) -> Router {
+    let guard_state = state.clone();
     Router::new()
         .route("/health", get(get_health))
+        .route("/metrics", get(get_metrics))
         .route("/blocks/{height}", get(get_block))
         .route("/address/{pk_hash}/balance", get(get_balance))
         .route("/mempool", get(get_mempool))
@@ -110,11 +228,26 @@ pub fn build_router(state: RpcState) -> Router {
         .route("/l1/pegouts/{txid}/{vout}/proof", get(get_l1_pegout_proof))
         .route("/l1/anchors", get(get_l1_anchors))
         .route("/l1/anchor", post(post_l1_anchor))
+        .layer(middleware::from_fn_with_state(
+            guard_state,
+            rest_observability_and_guard,
+        ))
         .with_state(state)
 }
 
 async fn get_health(State(state): State<RpcState>) -> Result<Json<NodeStatus>, ApiError> {
     Ok(Json(state.handle.status().await?))
+}
+
+async fn get_metrics(State(state): State<RpcState>) -> Response {
+    match state.prometheus_registry {
+        Some(ref registry) => prometheus_http_response(registry),
+        None => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Prometheus metrics registry is not enabled on this node",
+        )
+        .into_response(),
+    }
 }
 
 async fn get_block(
@@ -159,14 +292,35 @@ async fn post_tx(
     State(state): State<RpcState>,
     Json(req): Json<SubmitTxRequest>,
 ) -> Result<Json<SubmitTxResponse>, ApiError> {
-    let raw = hex::decode(&req.tx_hex)
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid hex payload"))?;
-    let tx = Transaction::deserialize(&raw)
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid tx encoding: {e}")))?;
-    let txid = state.handle.submit_tx(tx).await?;
-    Ok(Json(SubmitTxResponse {
-        txid: hex::encode(txid),
-    }))
+    let raw = match hex::decode(&req.tx_hex) {
+        Ok(r) => r,
+        Err(_) => {
+            state.metrics.record_tx_submitted("rest", false, "rejected");
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid hex payload"));
+        }
+    };
+    let tx = match Transaction::deserialize(&raw) {
+        Ok(t) => t,
+        Err(e) => {
+            state.metrics.record_tx_submitted("rest", false, "rejected");
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid tx encoding: {e}"),
+            ));
+        }
+    };
+    match state.handle.submit_tx(tx).await {
+        Ok(txid) => {
+            state.metrics.record_tx_submitted("rest", false, "accepted");
+            Ok(Json(SubmitTxResponse {
+                txid: hex::encode(txid),
+            }))
+        }
+        Err(err) => {
+            state.metrics.record_tx_submitted("rest", false, "rejected");
+            Err(err.into())
+        }
+    }
 }
 
 async fn get_kem_pubkey(
@@ -188,34 +342,58 @@ async fn post_sealed_tx(
     State(state): State<RpcState>,
     Json(req): Json<SubmitSealedTxRequest>,
 ) -> Result<Json<SubmitTxResponse>, ApiError> {
-    let (dk, _) = state.kem_keypair.as_deref().ok_or_else(|| {
-        ApiError::new(
+    let Some((dk, _)) = state.kem_keypair.as_deref() else {
+        state.metrics.record_tx_submitted("rest", true, "rejected");
+        return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "ML-KEM-768 sealed submission is not enabled on this node",
-        )
-    })?;
-    let env_bytes = hex::decode(&req.envelope_hex)
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid envelope hex"))?;
-    let envelope: PqSealedEnvelope = postcard::from_bytes(&env_bytes).map_err(|e| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            format!("invalid envelope encoding: {e}"),
-        )
-    })?;
+        ));
+    };
+    let Ok(env_bytes) = hex::decode(&req.envelope_hex) else {
+        state.metrics.record_tx_submitted("rest", true, "rejected");
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid envelope hex"));
+    };
+    let envelope: PqSealedEnvelope = match postcard::from_bytes(&env_bytes) {
+        Ok(env) => env,
+        Err(e) => {
+            state.metrics.record_tx_submitted("rest", true, "rejected");
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid envelope encoding: {e}"),
+            ));
+        }
+    };
 
-    let plaintext = PqKem::open_envelope(dk, SEALED_TX_AAD, &envelope).map_err(|_| {
-        ApiError::new(
+    let Ok(plaintext) = PqKem::open_envelope(dk, SEALED_TX_AAD, &envelope) else {
+        state.metrics.record_tx_submitted("rest", true, "rejected");
+        return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "failed to decrypt or authenticate ML-KEM-768 sealed envelope",
-        )
-    })?;
+        ));
+    };
 
-    let tx = Transaction::deserialize(&plaintext)
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid tx payload: {e}")))?;
-    let txid = state.handle.submit_tx(tx).await?;
-    Ok(Json(SubmitTxResponse {
-        txid: hex::encode(txid),
-    }))
+    let tx = match Transaction::deserialize(&plaintext) {
+        Ok(t) => t,
+        Err(e) => {
+            state.metrics.record_tx_submitted("rest", true, "rejected");
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("invalid tx payload: {e}"),
+            ));
+        }
+    };
+    match state.handle.submit_tx(tx).await {
+        Ok(txid) => {
+            state.metrics.record_tx_submitted("rest", true, "accepted");
+            Ok(Json(SubmitTxResponse {
+                txid: hex::encode(txid),
+            }))
+        }
+        Err(err) => {
+            state.metrics.record_tx_submitted("rest", true, "rejected");
+            Err(err.into())
+        }
+    }
 }
 
 async fn get_l1_pegouts(
@@ -275,11 +453,14 @@ pub async fn spawn_rpc_server(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = shutdown_rx.await;
-            })
-            .await;
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = shutdown_rx.await;
+        })
+        .await;
     });
 
     Ok(RpcServerHandle {

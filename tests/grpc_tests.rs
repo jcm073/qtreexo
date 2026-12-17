@@ -77,10 +77,7 @@ async fn grpc_unary_core_and_l1_queries() {
 
     let grpc = spawn_grpc_server(
         "127.0.0.1:0".parse().expect("addr"),
-        GrpcState {
-            handle: handle.clone(),
-            kem_keypair: None,
-        },
+        GrpcState::new(handle.clone(), None),
     )
     .await
     .expect("spawn grpc");
@@ -267,10 +264,7 @@ async fn grpc_pqc_sealed_and_mast_binary_submission() {
     let kem_pair = Arc::new(PqKemSecretKey::generate().expect("kem keygen"));
     let grpc = spawn_grpc_server(
         "127.0.0.1:0".parse().expect("addr"),
-        GrpcState {
-            handle: handle.clone(),
-            kem_keypair: Some(kem_pair),
-        },
+        GrpcState::new(handle.clone(), Some(kem_pair)),
     )
     .await
     .expect("spawn grpc");
@@ -437,10 +431,7 @@ async fn grpc_client_and_server_streaming() {
 
     let grpc = spawn_grpc_server(
         "127.0.0.1:0".parse().expect("addr"),
-        GrpcState {
-            handle: handle.clone(),
-            kem_keypair: None,
-        },
+        GrpcState::new(handle.clone(), None),
     )
     .await
     .expect("spawn grpc");
@@ -615,10 +606,7 @@ async fn grpc_health_reflection_and_zstd_compression() {
 
     let grpc = spawn_grpc_server(
         "127.0.0.1:0".parse().expect("addr"),
-        GrpcState {
-            handle: handle.clone(),
-            kem_keypair: None,
-        },
+        GrpcState::new(handle.clone(), None),
     )
     .await
     .expect("spawn grpc");

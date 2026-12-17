@@ -1,4 +1,5 @@
 use crate::adapters::node_actor::{NodeError, NodeEvent, NodeHandle};
+use crate::adapters::observability::QtreexoMetrics;
 use crate::adapters::p2p_network::P2pHandle;
 use crate::domain::bft::{BftAction, BftEngine, BftMessage, BftStep, EquivocationEvidence};
 use crate::domain::crypto::{Hash256, MlDsaSecretSeed};
@@ -96,6 +97,7 @@ pub async fn spawn_bft_driver(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let equivocations_store = Arc::new(Mutex::new(Vec::<EquivocationEvidence>::new()));
     let equivocations_loop = equivocations_store.clone();
+    let metrics = QtreexoMetrics::from_global();
 
     tokio::spawn(async move {
         let mut last_state = (engine.height(), engine.round(), engine.step());
@@ -147,6 +149,7 @@ pub async fn spawn_bft_driver(
                                     &node_handle,
                                     &p2p_handle,
                                     &equivocations_loop,
+                                    &metrics,
                                 )
                                 .await;
                             }
@@ -170,6 +173,7 @@ pub async fn spawn_bft_driver(
                                             &node_handle,
                                             &p2p_handle,
                                             &equivocations_loop,
+                                            &metrics,
                                         )
                                         .await;
                                     }
@@ -207,12 +211,20 @@ pub async fn spawn_bft_driver(
                                 &node_handle,
                                 &p2p_handle,
                                 &equivocations_loop,
+                                &metrics,
                             )
                             .await;
                         }
                     }
                 }
                 _ = timeout_fut => {
+                    tracing::warn!(
+                        height = engine.height(),
+                        round = engine.round(),
+                        step = ?engine.step(),
+                        "BFT step timeout; advancing round"
+                    );
+                    metrics.record_bft_round_change("timeout");
                     let actions = engine.on_timeout();
                     drain_actions(
                         &mut engine,
@@ -220,6 +232,7 @@ pub async fn spawn_bft_driver(
                         &node_handle,
                         &p2p_handle,
                         &equivocations_loop,
+                        &metrics,
                     )
                     .await;
                     // Refresh deadline even if state stayed or advanced via timeout.
@@ -271,6 +284,7 @@ async fn drain_actions(
     node_handle: &NodeHandle,
     p2p_handle: &P2pHandle,
     equivocations_store: &Arc<Mutex<Vec<EquivocationEvidence>>>,
+    metrics: &QtreexoMetrics,
 ) {
     let mut queue: VecDeque<BftAction> = actions.into();
     while let Some(action) = queue.pop_front() {
@@ -286,10 +300,19 @@ async fn drain_actions(
             BftAction::CommitBlock(pkg) => {
                 let committed_h = pkg.block.header.height;
                 if node_handle.commit_bft_block(pkg).await.is_ok() {
+                    metrics.record_bft_commit();
                     engine.advance_to_height(committed_h);
+                    tracing::info!(height = committed_h, "BFT block committed by quorum");
                 }
             }
             BftAction::EquivocationDetected(ev) => {
+                metrics.record_bft_round_change("equivocation");
+                tracing::warn!(
+                    validator_index = ev.validator_index,
+                    height = ev.height,
+                    round = ev.round,
+                    "Byzantine BFT equivocation detected"
+                );
                 if let Ok(mut guard) = equivocations_store.lock()
                     && !guard.contains(&*ev)
                 {

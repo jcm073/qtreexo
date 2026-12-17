@@ -694,10 +694,7 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
     let kem_pair = Arc::new(PqKemSecretKey::generate().expect("kem"));
     let rpc = spawn_rpc_server(
         "127.0.0.1:0".parse().expect("addr"),
-        RpcState {
-            handle: node.clone(),
-            kem_keypair: Some(kem_pair),
-        },
+        RpcState::new(node.clone(), Some(kem_pair)),
     )
     .await
     .expect("spawn rpc");

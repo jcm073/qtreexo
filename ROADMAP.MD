@@ -42,7 +42,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Servidor HTTP/JSON **`axum`** (`/health`, `/blocks/{height}`, `/address/{pk_hash}/balance`, `/mempool`, `/tx`, `/kem/pubkey`, `/tx/sealed`)
 - [x] Keystore local CLI (`wallet.key`) com **`Argon2id` (64 MiB, 3 iterações, 1 thread) + `ChaCha20-Poly1305`** e parâmetros vinculados no AAD contra ataque de downgrade
 - [x] CLI completa (`keygen --out`, `start --mode bridge|validator`, `mine`, `send --wallet`, `balance`)
-- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 37 testes de integração/propriedade nas 8 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs`, `mast_bip360_tests.rs` e `grpc_tests.rs`) e `cargo audit` (0 vulnerabilidades)
+- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 41 testes de integração/propriedade nas 9 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs`, `mast_bip360_tests.rs`, `grpc_tests.rs` e `observability_tests.rs`) e `cargo audit` (0 vulnerabilidades)
 
 ## Marco 0 — Hardening do Núcleo, Escalabilidade de Disco & Baseline Git
 - [x] Blindagem do `.gitignore` (`*.redb`, `pql2_db*`, `*.key`) e commit baseline inicial da arquitetura Hexagonal
@@ -74,6 +74,11 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Submissão privada pós-quântica sobre gRPC (`GetKemPublicKey` + `SubmitSealedTransaction`) com contexto AAD isolado (`GRPC_SEALED_TX_AAD`)
 - [x] Suporte nativo a **`tonic-health`** (`grpc.health.v1.Health` para probes Kubernetes) e **`tonic-reflection` v1/v1alpha** (`FileDescriptorSet` embutido para `grpcurl`/Postman), validados em `tests/grpc_tests.rs`
 
+## Marco 3B — Observabilidade & APM OpenTelemetry (`OTLP/gRPC Zstd` + Prometheus) & Hardening de Borda (`ApiGuard`)
+- [x] Módulo central [observability.rs](src/adapters/observability.rs) unificando **Traces + Métricas + Logs estruturados (`pretty`/`json`)** via `tracing` + `opentelemetry-otlp` (`:4317`, `zstd`) e `opentelemetry-prometheus` (`GET /metrics` na API REST e listener dedicado `--metrics-listen`)
+- [x] Propagação W3C `traceparent` ponta-a-ponta do REST (`axum`) e gRPC (`tonic`) até a thread dedicada `NodeActor` (`TracedCommand`) + instrumentação em `BftDriver` e `libp2p`
+- [x] Guarda de borda compartilhada [api_guard.rs](src/adapters/api_guard.rs) (`--api-token` com comparação em tempo constante via `BLAKE3` + Token-Bucket por IP `--api-rate-limit-rps` / `--api-rate-limit-burst`), isentando `/health` e `grpc.health.v1.Health` e validada em `tests/observability_tests.rs`
+
 ## Etapa 5 — Liquidação Bitcoin L1 Real & Provas ZK-STARK
 - [x] Adaptador concreto `BitcoinEsploraSettlement` usando `rust-bitcoin` + `esplora-client` (Signet / Testnet / Regtest / Mainnet) para observar depósitos Peg-In com 6+ confirmações reais
 - [x] Ancoragem periódica de checkpoints (`utreexo_root_hash` + `l2_block_hash` + `pegout_merkle_root`) em transações **Taproot (BIP-341)** no Bitcoin L1 (`bitcoin_anchor_txid`)
@@ -83,6 +88,6 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 
 ## Etapa 6 — Benchmarks, Observabilidade & Operação em Produção
 - [ ] Suíte de benchmarks (`criterion`) medindo TPS de validação paralela `ML-DSA-65`, latência de geração de provas Utreexo e taxa de compressão `CompactBlock` + `zstd`
-- [ ] Métricas Prometheus / `tracing` estruturado + rate limiting e autenticação opcional na API RPC
+- [x] Métricas Prometheus / `tracing` estruturado + OpenTelemetry APM (`OTLP/gRPC Zstd`) + rate limiting e autenticação Bearer opcional nas APIs REST/gRPC
 - [ ] Pipeline CI/CD (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo audit`)
 - [ ] Empacotamento Docker/Systemd e testnet multi-nó (1 Bridge + 4 Validadores BFT em VMs leves)

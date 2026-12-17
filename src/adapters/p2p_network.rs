@@ -537,12 +537,14 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                             connected_peers.insert(remote_peer);
                             swarm.behaviour_mut().gossipsub.add_explicit_peer(&remote_peer);
                             let _ = peer_count_tx.send(connected_peers.len());
+                            tracing::info!(%remote_peer, peers = connected_peers.len(), "P2P peer connected");
                         }
                         SwarmEvent::ConnectionClosed { peer_id: remote_peer, num_established, .. } => {
                             if num_established == 0 {
                                 connected_peers.remove(&remote_peer);
                                 swarm.behaviour_mut().gossipsub.remove_explicit_peer(&remote_peer);
                                 let _ = peer_count_tx.send(connected_peers.len());
+                                tracing::info!(%remote_peer, peers = connected_peers.len(), "P2P peer disconnected");
                             }
                         }
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
@@ -563,19 +565,24 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                             message,
                             ..
                         })) => {
-                            if let Ok(wire_msg) = decode_wire_message(&message.data) {
-                                let source = message.source.unwrap_or(propagation_source);
-                                handle_wire_message(
-                                    &mut swarm,
-                                    &sync_topic,
-                                    &node_handle,
-                                    &bft_tx_loop,
-                                    &connected_peers,
-                                    Some(source),
-                                    kem_secret.as_deref(),
-                                    wire_msg,
-                                )
-                                .await;
+                            match decode_wire_message(&message.data) {
+                                Ok(wire_msg) => {
+                                    let source = message.source.unwrap_or(propagation_source);
+                                    handle_wire_message(
+                                        &mut swarm,
+                                        &sync_topic,
+                                        &node_handle,
+                                        &bft_tx_loop,
+                                        &connected_peers,
+                                        Some(source),
+                                        kem_secret.as_deref(),
+                                        wire_msg,
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%propagation_source, error = %err, "rejected malformed or oversized gossipsub message");
+                                }
                             }
                         }
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Sync(request_response::Event::Message {
@@ -620,6 +627,7 @@ async fn handle_sync_event(
                         .get_blocks_from(from_height, capped)
                         .await
                         .unwrap_or_default();
+                    tracing::debug!(from_height, returned = blocks.len(), "serving unicast GetBlocks sync request");
                     SyncResponse::Blocks(blocks)
                 }
                 SyncRequest::GetBlockTxs {
@@ -641,12 +649,14 @@ async fn handle_sync_event(
         }
         request_response::Message::Response { response, .. } => match response {
             SyncResponse::Blocks(mut blocks) => {
+                tracing::debug!(count = blocks.len(), "applying unicast SyncResponse::Blocks");
                 blocks.sort_by_key(|p| p.block.header.height);
                 for pkg in blocks {
                     let _ = node_handle.apply_remote_block(pkg).await;
                 }
             }
             SyncResponse::BlockTxs { block_hash, txs } => {
+                tracing::debug!(tx_count = txs.len(), "applying unicast SyncResponse::BlockTxs");
                 let _ = node_handle.complete_compact_block(block_hash, txs).await;
             }
         },

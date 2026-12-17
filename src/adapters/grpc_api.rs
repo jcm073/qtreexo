@@ -1,19 +1,26 @@
+use crate::adapters::api_guard::{ApiGuard, GuardRejection};
 use crate::adapters::mempool::MempoolError;
 use crate::adapters::node_actor::{NodeError, NodeEvent, NodeHandle, NodeMode};
+use crate::adapters::observability::{QtreexoMetrics, extract_grpc_context};
 use crate::domain::crypto::{Hash256, PqKem, PqKemPublicKey, PqKemSecretKey, PqSealedEnvelope};
 use crate::domain::l1::{L1AnchorRecord, PegOutReceipt};
 use crate::domain::model::{BlockPackage, Transaction};
 use crate::ports::settlement::SettlementError;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::codec::CompressionEncoding;
+use tonic::metadata::MetadataMap;
+use tonic::service::Interceptor;
+use tonic::service::interceptor::InterceptedService;
 use tonic::{Request, Response, Status, Streaming};
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 #[allow(clippy::all)]
 pub mod proto {
@@ -52,6 +59,55 @@ use proto::{
 pub struct GrpcState {
     pub handle: NodeHandle,
     pub kem_keypair: Option<Arc<(PqKemSecretKey, PqKemPublicKey)>>,
+    pub api_guard: Option<Arc<ApiGuard>>,
+    pub metrics: Arc<QtreexoMetrics>,
+}
+
+impl GrpcState {
+    pub fn new(
+        handle: NodeHandle,
+        kem_keypair: Option<Arc<(PqKemSecretKey, PqKemPublicKey)>>,
+    ) -> Self {
+        Self {
+            handle,
+            kem_keypair,
+            api_guard: None,
+            metrics: Arc::new(QtreexoMetrics::from_global()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GrpcAuthRateLimitInterceptor {
+    api_guard: Option<Arc<ApiGuard>>,
+    metrics: Arc<QtreexoMetrics>,
+}
+
+impl Interceptor for GrpcAuthRateLimitInterceptor {
+    fn call(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
+        let Some(ref guard) = self.api_guard else {
+            return Ok(request);
+        };
+        let client_ip = request
+            .remote_addr()
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let auth_header = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        match guard.check_request(client_ip, auth_header, true) {
+            Ok(()) => Ok(request),
+            Err(GuardRejection::Unauthorized) => {
+                self.metrics.record_api_rejected("grpc", "unauthorized");
+                Err(Status::unauthenticated("missing or invalid bearer token"))
+            }
+            Err(GuardRejection::RateLimited) => {
+                self.metrics.record_api_rejected("grpc", "rate_limited");
+                Err(Status::resource_exhausted("rate limit exceeded"))
+            }
+        }
+    }
 }
 
 pub struct GrpcServerHandle {
@@ -74,6 +130,40 @@ pub struct QtreexoGrpcService {
 impl QtreexoGrpcService {
     pub fn new(state: GrpcState) -> Self {
         Self { state }
+    }
+
+    async fn run_unary<F, T>(
+        &self,
+        method: &'static str,
+        metadata: &MetadataMap,
+        fut: F,
+    ) -> Result<Response<T>, Status>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        let start = Instant::now();
+        let parent_cx = extract_grpc_context(metadata);
+        let span = tracing::info_span!(
+            "grpc.request",
+            rpc.system = "grpc",
+            rpc.service = "qtreexo.v1.QtreexoNode",
+            rpc.method = method,
+            rpc.grpc.status_code = tracing::field::Empty
+        );
+        let _ = span.set_parent(parent_cx);
+        let res = fut.instrument(span.clone()).await;
+        let code_label = match &res {
+            Ok(_) => "OK".to_string(),
+            Err(s) => format!("{:?}", s.code()),
+        };
+        span.record("rpc.grpc.status_code", &code_label);
+        self.state.metrics.record_api_request(
+            "grpc",
+            method,
+            &code_label,
+            start.elapsed().as_secs_f64(),
+        );
+        res
     }
 }
 
@@ -268,297 +358,373 @@ async fn forward_node_events<T, F, Fut>(
 impl QtreexoNode for QtreexoGrpcService {
     async fn get_status(
         &self,
-        _request: Request<GetStatusRequest>,
+        request: Request<GetStatusRequest>,
     ) -> Result<Response<GetStatusResponse>, Status> {
-        let status = self.state.handle.status().await.map_err(map_node_error)?;
-        let tip_hash = decode_hex_bytes(&status.tip_hash, "tip_hash")?;
-        let mode = match status.mode {
-            NodeMode::Bridge => "bridge",
-            NodeMode::Validator => "validator",
-        };
-        Ok(Response::new(GetStatusResponse {
-            mode: mode.to_string(),
-            chain_id: status.chain_id,
-            height: status.height,
-            tip_hash,
-            tip_timestamp: status.tip_timestamp,
-            utxo_count: status.utxo_count,
-            mempool_size: status.mempool_size as u64,
-            committee_size: status.committee_size as u32,
-            committee_quorum: status.committee_quorum as u32,
-            l1_anchor_height: status.l1_anchor_height,
-            latest_bitcoin_anchor_txid: status.latest_bitcoin_anchor_txid,
-        }))
+        self.run_unary("GetStatus", request.metadata(), async {
+            let status = self.state.handle.status().await.map_err(map_node_error)?;
+            let tip_hash = decode_hex_bytes(&status.tip_hash, "tip_hash")?;
+            let mode = match status.mode {
+                NodeMode::Bridge => "bridge",
+                NodeMode::Validator => "validator",
+            };
+            Ok(Response::new(GetStatusResponse {
+                mode: mode.to_string(),
+                chain_id: status.chain_id,
+                height: status.height,
+                tip_hash,
+                tip_timestamp: status.tip_timestamp,
+                utxo_count: status.utxo_count,
+                mempool_size: status.mempool_size as u64,
+                committee_size: status.committee_size as u32,
+                committee_quorum: status.committee_quorum as u32,
+                l1_anchor_height: status.l1_anchor_height,
+                latest_bitcoin_anchor_txid: status.latest_bitcoin_anchor_txid,
+            }))
+        })
+        .await
     }
 
     async fn get_block(
         &self,
         request: Request<GetBlockRequest>,
     ) -> Result<Response<GetBlockResponse>, Status> {
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
-        let pkg = self
-            .state
-            .handle
-            .get_block_package(req.height)
-            .await
-            .map_err(map_node_error)?
-            .ok_or_else(|| Status::not_found(format!("block at height {} not found", req.height)))?;
+        self.run_unary("GetBlock", &metadata, async {
+            let pkg = self
+                .state
+                .handle
+                .get_block_package(req.height)
+                .await
+                .map_err(map_node_error)?
+                .ok_or_else(|| {
+                    Status::not_found(format!("block at height {} not found", req.height))
+                })?;
 
-        let data = BlockProtoData::from_package(&pkg, req.include_utreexo_proof)?;
-        Ok(Response::new(data.into()))
+            let data = BlockProtoData::from_package(&pkg, req.include_utreexo_proof)?;
+            Ok(Response::new(data.into()))
+        })
+        .await
     }
 
     async fn get_balance(
         &self,
         request: Request<GetBalanceRequest>,
     ) -> Result<Response<GetBalanceResponse>, Status> {
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
-        let pk_hash = parse_hash32(&req.pk_hash, "pk_hash")?;
-        let info = self
-            .state
-            .handle
-            .get_balance(pk_hash)
-            .await
-            .map_err(map_node_error)?;
+        self.run_unary("GetBalance", &metadata, async {
+            let pk_hash = parse_hash32(&req.pk_hash, "pk_hash")?;
+            let info = self
+                .state
+                .handle
+                .get_balance(pk_hash)
+                .await
+                .map_err(map_node_error)?;
 
-        let utxos = info
-            .utxos
-            .into_iter()
-            .map(|(op, entry)| UtxoItem {
-                txid: op.txid.to_vec(),
-                vout: op.vout,
-                value_sats: entry.value,
-                height: entry.height,
-            })
-            .collect();
+            let utxos = info
+                .utxos
+                .into_iter()
+                .map(|(op, entry)| UtxoItem {
+                    txid: op.txid.to_vec(),
+                    vout: op.vout,
+                    value_sats: entry.value,
+                    height: entry.height,
+                })
+                .collect();
 
-        Ok(Response::new(GetBalanceResponse {
-            pk_hash: pk_hash.to_vec(),
-            balance_sats: info.balance,
-            utxos,
-        }))
+            Ok(Response::new(GetBalanceResponse {
+                pk_hash: pk_hash.to_vec(),
+                balance_sats: info.balance,
+                utxos,
+            }))
+        })
+        .await
     }
 
     async fn get_mempool(
         &self,
-        _request: Request<GetMempoolRequest>,
+        request: Request<GetMempoolRequest>,
     ) -> Result<Response<GetMempoolResponse>, Status> {
-        let summary = self
-            .state
-            .handle
-            .get_mempool_info()
-            .await
-            .map_err(map_node_error)?;
-        let mut txids = Vec::with_capacity(summary.txids.len());
-        for hex_txid in &summary.txids {
-            txids.push(decode_hex_bytes(hex_txid, "mempool txid")?);
-        }
+        self.run_unary("GetMempool", request.metadata(), async {
+            let summary = self
+                .state
+                .handle
+                .get_mempool_info()
+                .await
+                .map_err(map_node_error)?;
+            let mut txids = Vec::with_capacity(summary.txids.len());
+            for hex_txid in &summary.txids {
+                txids.push(decode_hex_bytes(hex_txid, "mempool txid")?);
+            }
 
-        Ok(Response::new(GetMempoolResponse {
-            count: summary.count as u64,
-            total_fees_sats: summary.total_fees,
-            txids,
-        }))
+            Ok(Response::new(GetMempoolResponse {
+                count: summary.count as u64,
+                total_fees_sats: summary.total_fees,
+                txids,
+            }))
+        })
+        .await
     }
 
     async fn submit_transaction(
         &self,
         request: Request<SubmitTransactionRequest>,
     ) -> Result<Response<SubmitTransactionResponse>, Status> {
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
-        let tx = Transaction::deserialize(&req.tx_bytes)
-            .map_err(|e| Status::invalid_argument(format!("invalid tx encoding: {e}")))?;
-        let txid = self
-            .state
-            .handle
-            .submit_tx(tx)
-            .await
-            .map_err(map_node_error)?;
-
-        Ok(Response::new(SubmitTransactionResponse {
-            txid: txid.to_vec(),
-        }))
+        self.run_unary("SubmitTransaction", &metadata, async {
+            let tx = match Transaction::deserialize(&req.tx_bytes) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    self.state.metrics.record_tx_submitted("grpc", false, "rejected");
+                    return Err(Status::invalid_argument(format!("invalid tx encoding: {e}")));
+                }
+            };
+            match self.state.handle.submit_tx(tx).await {
+                Ok(txid) => {
+                    self.state.metrics.record_tx_submitted("grpc", false, "accepted");
+                    Ok(Response::new(SubmitTransactionResponse {
+                        txid: txid.to_vec(),
+                    }))
+                }
+                Err(err) => {
+                    self.state.metrics.record_tx_submitted("grpc", false, "rejected");
+                    Err(map_node_error(err))
+                }
+            }
+        })
+        .await
     }
 
     async fn submit_transaction_stream(
         &self,
         request: Request<Streaming<SubmitTransactionRequest>>,
     ) -> Result<Response<SubmitTransactionStreamResponse>, Status> {
+        let metadata = request.metadata().clone();
         let mut stream = request.into_inner();
-        let mut accepted = 0u64;
-        let mut rejected = 0u64;
-        let mut results = Vec::new();
-        let mut index = 0u64;
+        self.run_unary("SubmitTransactionStream", &metadata, async move {
+            let mut accepted = 0u64;
+            let mut rejected = 0u64;
+            let mut results = Vec::new();
+            let mut index = 0u64;
 
-        while let Some(item) = stream.next().await {
-            if index as usize >= MAX_STREAM_SUBMIT_TXS {
-                return Err(Status::resource_exhausted(format!(
-                    "batch stream exceeded maximum {MAX_STREAM_SUBMIT_TXS} transactions"
-                )));
-            }
+            while let Some(item) = stream.next().await {
+                if index as usize >= MAX_STREAM_SUBMIT_TXS {
+                    return Err(Status::resource_exhausted(format!(
+                        "batch stream exceeded maximum {MAX_STREAM_SUBMIT_TXS} transactions"
+                    )));
+                }
 
-            let req = item?;
-            match Transaction::deserialize(&req.tx_bytes) {
-                Ok(tx) => match self.state.handle.submit_tx(tx).await {
-                    Ok(txid) => {
-                        accepted += 1;
-                        results.push(SubmitTxItemResult {
-                            index,
-                            accepted: true,
-                            txid: txid.to_vec(),
-                            error: String::new(),
-                        });
-                    }
+                let req = item?;
+                match Transaction::deserialize(&req.tx_bytes) {
+                    Ok(tx) => match self.state.handle.submit_tx(tx).await {
+                        Ok(txid) => {
+                            accepted += 1;
+                            self.state.metrics.record_tx_submitted("grpc", false, "accepted");
+                            results.push(SubmitTxItemResult {
+                                index,
+                                accepted: true,
+                                txid: txid.to_vec(),
+                                error: String::new(),
+                            });
+                        }
+                        Err(err) => {
+                            rejected += 1;
+                            self.state.metrics.record_tx_submitted("grpc", false, "rejected");
+                            results.push(SubmitTxItemResult {
+                                index,
+                                accepted: false,
+                                txid: Vec::new(),
+                                error: err.to_string(),
+                            });
+                        }
+                    },
                     Err(err) => {
                         rejected += 1;
+                        self.state.metrics.record_tx_submitted("grpc", false, "rejected");
                         results.push(SubmitTxItemResult {
                             index,
                             accepted: false,
                             txid: Vec::new(),
-                            error: err.to_string(),
+                            error: format!("invalid tx encoding: {err}"),
                         });
                     }
-                },
-                Err(err) => {
-                    rejected += 1;
-                    results.push(SubmitTxItemResult {
-                        index,
-                        accepted: false,
-                        txid: Vec::new(),
-                        error: format!("invalid tx encoding: {err}"),
-                    });
                 }
+                index += 1;
             }
-            index += 1;
-        }
 
-        Ok(Response::new(SubmitTransactionStreamResponse {
-            accepted,
-            rejected,
-            results,
-        }))
+            Ok(Response::new(SubmitTransactionStreamResponse {
+                accepted,
+                rejected,
+                results,
+            }))
+        })
+        .await
     }
 
     async fn get_kem_public_key(
         &self,
-        _request: Request<GetKemPublicKeyRequest>,
+        request: Request<GetKemPublicKeyRequest>,
     ) -> Result<Response<GetKemPublicKeyResponse>, Status> {
-        let (_, ek) = self.state.kem_keypair.as_deref().ok_or_else(|| {
-            Status::unavailable("ML-KEM-768 sealed submission is not enabled on this node")
-        })?;
+        self.run_unary("GetKemPublicKey", request.metadata(), async {
+            let (_, ek) = self.state.kem_keypair.as_deref().ok_or_else(|| {
+                Status::unavailable("ML-KEM-768 sealed submission is not enabled on this node")
+            })?;
 
-        Ok(Response::new(GetKemPublicKeyResponse {
-            algorithm: "ML-KEM-768+BLAKE3-KDF+ChaCha20Poly1305".to_string(),
-            public_key: ek.0.to_vec(),
-            aad: GRPC_SEALED_TX_AAD.to_vec(),
-        }))
+            Ok(Response::new(GetKemPublicKeyResponse {
+                algorithm: "ML-KEM-768+BLAKE3-KDF+ChaCha20Poly1305".to_string(),
+                public_key: ek.0.to_vec(),
+                aad: GRPC_SEALED_TX_AAD.to_vec(),
+            }))
+        })
+        .await
     }
 
     async fn submit_sealed_transaction(
         &self,
         request: Request<SubmitSealedTransactionRequest>,
     ) -> Result<Response<SubmitTransactionResponse>, Status> {
-        let (dk, _) = self.state.kem_keypair.as_deref().ok_or_else(|| {
-            Status::unavailable("ML-KEM-768 sealed submission is not enabled on this node")
-        })?;
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
-        let envelope: PqSealedEnvelope = postcard::from_bytes(&req.envelope_bytes)
-            .map_err(|e| Status::invalid_argument(format!("invalid envelope encoding: {e}")))?;
+        self.run_unary("SubmitSealedTransaction", &metadata, async {
+            let Some((dk, _)) = self.state.kem_keypair.as_deref() else {
+                self.state.metrics.record_tx_submitted("grpc", true, "rejected");
+                return Err(Status::unavailable(
+                    "ML-KEM-768 sealed submission is not enabled on this node",
+                ));
+            };
+            let envelope: PqSealedEnvelope = match postcard::from_bytes(&req.envelope_bytes) {
+                Ok(env) => env,
+                Err(e) => {
+                    self.state.metrics.record_tx_submitted("grpc", true, "rejected");
+                    return Err(Status::invalid_argument(format!(
+                        "invalid envelope encoding: {e}"
+                    )));
+                }
+            };
 
-        let plaintext = PqKem::open_envelope(dk, GRPC_SEALED_TX_AAD, &envelope).map_err(|_| {
-            Status::invalid_argument("failed to decrypt or authenticate ML-KEM-768 sealed envelope")
-        })?;
+            let Ok(plaintext) = PqKem::open_envelope(dk, GRPC_SEALED_TX_AAD, &envelope) else {
+                self.state.metrics.record_tx_submitted("grpc", true, "rejected");
+                return Err(Status::invalid_argument(
+                    "failed to decrypt or authenticate ML-KEM-768 sealed envelope",
+                ));
+            };
 
-        let tx = Transaction::deserialize(&plaintext)
-            .map_err(|e| Status::invalid_argument(format!("invalid tx payload: {e}")))?;
-        let txid = self
-            .state
-            .handle
-            .submit_tx(tx)
-            .await
-            .map_err(map_node_error)?;
-
-        Ok(Response::new(SubmitTransactionResponse {
-            txid: txid.to_vec(),
-        }))
+            let tx = match Transaction::deserialize(&plaintext) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    self.state.metrics.record_tx_submitted("grpc", true, "rejected");
+                    return Err(Status::invalid_argument(format!("invalid tx payload: {e}")));
+                }
+            };
+            match self.state.handle.submit_tx(tx).await {
+                Ok(txid) => {
+                    self.state.metrics.record_tx_submitted("grpc", true, "accepted");
+                    Ok(Response::new(SubmitTransactionResponse {
+                        txid: txid.to_vec(),
+                    }))
+                }
+                Err(err) => {
+                    self.state.metrics.record_tx_submitted("grpc", true, "rejected");
+                    Err(map_node_error(err))
+                }
+            }
+        })
+        .await
     }
 
     async fn list_peg_outs(
         &self,
         request: Request<ListPegOutsRequest>,
     ) -> Result<Response<ListPegOutsResponse>, Status> {
+        let metadata = request.metadata().clone();
         let from_height = request.into_inner().from_height;
-        let receipts = self
-            .state
-            .handle
-            .list_pegouts(from_height)
-            .await
-            .map_err(map_node_error)?;
+        self.run_unary("ListPegOuts", &metadata, async {
+            let receipts = self
+                .state
+                .handle
+                .list_pegouts(from_height)
+                .await
+                .map_err(map_node_error)?;
 
-        Ok(Response::new(ListPegOutsResponse {
-            receipts: receipts.iter().map(pegout_receipt_to_proto).collect(),
-        }))
+            Ok(Response::new(ListPegOutsResponse {
+                receipts: receipts.iter().map(pegout_receipt_to_proto).collect(),
+            }))
+        })
+        .await
     }
 
     async fn get_peg_out_proof(
         &self,
         request: Request<GetPegOutProofRequest>,
     ) -> Result<Response<GetPegOutProofResponse>, Status> {
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
-        let txid = parse_hash32(&req.l2_txid, "l2_txid")?;
-        let proof = self
-            .state
-            .handle
-            .get_pegout_proof(txid, req.l2_vout)
-            .await
-            .map_err(map_node_error)?
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "peg-out receipt {}:{} not found",
-                    hex::encode(txid),
-                    req.l2_vout
-                ))
-            })?;
+        self.run_unary("GetPegOutProof", &metadata, async {
+            let txid = parse_hash32(&req.l2_txid, "l2_txid")?;
+            let proof = self
+                .state
+                .handle
+                .get_pegout_proof(txid, req.l2_vout)
+                .await
+                .map_err(map_node_error)?
+                .ok_or_else(|| {
+                    Status::not_found(format!(
+                        "peg-out receipt {}:{} not found",
+                        hex::encode(txid),
+                        req.l2_vout
+                    ))
+                })?;
 
-        let proof_bytes = postcard::to_allocvec(&proof)
-            .map_err(|e| Status::internal(format!("failed to encode peg-out burn proof: {e}")))?;
+            let proof_bytes = postcard::to_allocvec(&proof)
+                .map_err(|e| Status::internal(format!("failed to encode peg-out burn proof: {e}")))?;
 
-        Ok(Response::new(GetPegOutProofResponse {
-            receipt: Some(pegout_receipt_to_proto(&proof.receipt)),
-            forced_exit_timelock_blocks: u32::from(proof.forced_exit_timelock_blocks),
-            committee_vote_count: proof.committee_votes.len() as u32,
-            proof_bytes,
-        }))
+            Ok(Response::new(GetPegOutProofResponse {
+                receipt: Some(pegout_receipt_to_proto(&proof.receipt)),
+                forced_exit_timelock_blocks: u32::from(proof.forced_exit_timelock_blocks),
+                committee_vote_count: proof.committee_votes.len() as u32,
+                proof_bytes,
+            }))
+        })
+        .await
     }
 
     async fn list_l1_anchors(
         &self,
-        _request: Request<ListL1AnchorsRequest>,
+        request: Request<ListL1AnchorsRequest>,
     ) -> Result<Response<ListL1AnchorsResponse>, Status> {
-        let anchors = self
-            .state
-            .handle
-            .list_l1_anchors()
-            .await
-            .map_err(map_node_error)?;
+        self.run_unary("ListL1Anchors", request.metadata(), async {
+            let anchors = self
+                .state
+                .handle
+                .list_l1_anchors()
+                .await
+                .map_err(map_node_error)?;
 
-        Ok(Response::new(ListL1AnchorsResponse {
-            anchors: anchors.iter().map(l1_anchor_to_proto).collect(),
-        }))
+            Ok(Response::new(ListL1AnchorsResponse {
+                anchors: anchors.iter().map(l1_anchor_to_proto).collect(),
+            }))
+        })
+        .await
     }
 
     async fn publish_l1_anchor(
         &self,
         request: Request<PublishL1AnchorRequest>,
     ) -> Result<Response<L1AnchorRecordMsg>, Status> {
+        let metadata = request.metadata().clone();
         let height = request.into_inner().height;
-        let rec = self
-            .state
-            .handle
-            .publish_l1_anchor(height)
-            .await
-            .map_err(map_node_error)?;
-        Ok(Response::new(l1_anchor_to_proto(&rec)))
+        self.run_unary("PublishL1Anchor", &metadata, async {
+            let rec = self
+                .state
+                .handle
+                .publish_l1_anchor(height)
+                .await
+                .map_err(map_node_error)?;
+            Ok(Response::new(l1_anchor_to_proto(&rec)))
+        })
+        .await
     }
 
     type SubscribeBlocksStream = ReceiverStream<Result<BlockEvent, Status>>;
@@ -567,16 +733,25 @@ impl QtreexoNode for QtreexoGrpcService {
         &self,
         request: Request<SubscribeBlocksRequest>,
     ) -> Result<Response<Self::SubscribeBlocksStream>, Status> {
+        let parent_cx = extract_grpc_context(request.metadata());
+        let span = tracing::info_span!(
+            "grpc.stream",
+            rpc.system = "grpc",
+            rpc.service = "qtreexo.v1.QtreexoNode",
+            rpc.method = "SubscribeBlocks"
+        );
+        let _ = span.set_parent(parent_cx);
+        self.state
+            .metrics
+            .record_api_request("grpc", "SubscribeBlocks", "OK", 0.0);
+
         let include_utreexo_proof = request.into_inner().include_utreexo_proof;
         let events_rx = self.state.handle.subscribe_events();
         let handle = self.state.handle.clone();
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
-        tokio::spawn(forward_node_events(
-            events_rx,
-            tx,
-            "block",
-            move |event| {
+        tokio::spawn(
+            forward_node_events(events_rx, tx, "block", move |event| {
                 let handle = handle.clone();
                 async move {
                     if let NodeEvent::BlockCommitted { height, .. } = event
@@ -590,8 +765,9 @@ impl QtreexoNode for QtreexoGrpcService {
                     }
                     Ok(Vec::new())
                 }
-            },
-        ));
+            })
+            .instrument(span),
+        );
 
         Ok(Response::new(ReceiverStream::new(rx)))
     }
@@ -600,16 +776,25 @@ impl QtreexoNode for QtreexoGrpcService {
 
     async fn subscribe_transactions(
         &self,
-        _request: Request<SubscribeTransactionsRequest>,
+        request: Request<SubscribeTransactionsRequest>,
     ) -> Result<Response<Self::SubscribeTransactionsStream>, Status> {
+        let parent_cx = extract_grpc_context(request.metadata());
+        let span = tracing::info_span!(
+            "grpc.stream",
+            rpc.system = "grpc",
+            rpc.service = "qtreexo.v1.QtreexoNode",
+            rpc.method = "SubscribeTransactions"
+        );
+        let _ = span.set_parent(parent_cx);
+        self.state
+            .metrics
+            .record_api_request("grpc", "SubscribeTransactions", "OK", 0.0);
+
         let events_rx = self.state.handle.subscribe_events();
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
-        tokio::spawn(forward_node_events(
-            events_rx,
-            tx,
-            "transaction",
-            move |event| async move {
+        tokio::spawn(
+            forward_node_events(events_rx, tx, "transaction", move |event| async move {
                 if let NodeEvent::NewTransaction(tx_obj) = event {
                     let txid = tx_obj
                         .txid()
@@ -629,8 +814,9 @@ impl QtreexoNode for QtreexoGrpcService {
                     }]);
                 }
                 Ok(Vec::new())
-            },
-        ));
+            })
+            .instrument(span),
+        );
 
         Ok(Response::new(ReceiverStream::new(rx)))
     }
@@ -639,17 +825,26 @@ impl QtreexoNode for QtreexoGrpcService {
 
     async fn subscribe_peg_outs(
         &self,
-        _request: Request<SubscribePegOutsRequest>,
+        request: Request<SubscribePegOutsRequest>,
     ) -> Result<Response<Self::SubscribePegOutsStream>, Status> {
+        let parent_cx = extract_grpc_context(request.metadata());
+        let span = tracing::info_span!(
+            "grpc.stream",
+            rpc.system = "grpc",
+            rpc.service = "qtreexo.v1.QtreexoNode",
+            rpc.method = "SubscribePegOuts"
+        );
+        let _ = span.set_parent(parent_cx);
+        self.state
+            .metrics
+            .record_api_request("grpc", "SubscribePegOuts", "OK", 0.0);
+
         let events_rx = self.state.handle.subscribe_events();
         let handle = self.state.handle.clone();
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
-        tokio::spawn(forward_node_events(
-            events_rx,
-            tx,
-            "peg-out",
-            move |event| {
+        tokio::spawn(
+            forward_node_events(events_rx, tx, "peg-out", move |event| {
                 let handle = handle.clone();
                 async move {
                     if let NodeEvent::BlockCommitted { height, .. } = event {
@@ -665,8 +860,9 @@ impl QtreexoNode for QtreexoGrpcService {
                     }
                     Ok(Vec::new())
                 }
-            },
-        ));
+            })
+            .instrument(span),
+        );
 
         Ok(Response::new(ReceiverStream::new(rx)))
     }
@@ -702,11 +898,21 @@ pub async fn spawn_grpc_server(
             ))
         })?;
 
-    let node_service = QtreexoNodeServer::new(QtreexoGrpcService::new(state))
-        .max_decoding_message_size(MAX_GRPC_DECODING_BYTES)
-        .max_encoding_message_size(MAX_GRPC_ENCODING_BYTES)
-        .accept_compressed(CompressionEncoding::Zstd)
-        .send_compressed(CompressionEncoding::Zstd);
+    let interceptor = GrpcAuthRateLimitInterceptor {
+        api_guard: state.api_guard.clone(),
+        metrics: state.metrics.clone(),
+    };
+
+    let node_service = InterceptedService::new(
+        QtreexoNodeServer::new(QtreexoGrpcService::new(state))
+            .max_decoding_message_size(MAX_GRPC_DECODING_BYTES)
+            .max_encoding_message_size(MAX_GRPC_ENCODING_BYTES)
+            .accept_compressed(CompressionEncoding::Zstd)
+            .send_compressed(CompressionEncoding::Zstd),
+        interceptor.clone(),
+    );
+    let reflection_v1 = InterceptedService::new(reflection_v1, interceptor.clone());
+    let reflection_v1alpha = InterceptedService::new(reflection_v1alpha, interceptor);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let shutdown_reporter = health_reporter.clone();

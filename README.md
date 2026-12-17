@@ -47,8 +47,10 @@
     │   ├── node_actor.rs       # NodeActor em thread dedicada + NodeHandle (Clone + Send + Sync)
     │   ├── bft_driver.rs       # Driver assíncrono BFT (rodadas temporizadas, view-change exponencial, sync catch-up)
     │   ├── p2p_network.rs      # libp2p (Gossipsub + request_response unicast /qtreexo/sync/1.0.0 + PeerId persistente + CompactBlock + zstd)
-    │   ├── rest_api.rs         # Servidor HTTP/JSON Axum
-    │   ├── grpc_api.rs         # Servidor HTTP/2 gRPC (tonic + zstd + tonic-health + tonic-reflection)
+    │   ├── rest_api.rs         # Servidor HTTP/JSON Axum (+ GET /metrics, W3C traceparent, ApiGuard)
+    │   ├── grpc_api.rs         # Servidor HTTP/2 gRPC (tonic + zstd + health + reflection + ApiGuard)
+    │   ├── observability.rs    # Telemetria OpenTelemetry (OTLP/gRPC Zstd + Prometheus + tracing)
+    │   ├── api_guard.rs        # Autenticação Bearer em tempo constante (BLAKE3) + Rate Limiter por IP
     │   └── keystore.rs         # Keystore local Argon2id + ChaCha20-Poly1305
     ├── lib.rs
     └── main.rs                 # Composition Root CLI
@@ -127,14 +129,20 @@ cargo run -- send \
 
 ### 4. Subir nós Bridge e Validator (*stateless*) com P2P + RPC
 ```bash
-# Nó Bridge com P2P (PeerId persistente) + HTTP/JSON RPC + gRPC (HTTP/2 + Zstd + Health/Reflection)
+# Nó Bridge com P2P + REST + gRPC + OpenTelemetry APM (OTLP Zstd) + Prometheus + ApiGuard
 cargo run -- start \
   --mode bridge \
   --db-path ./pql2_bridge.redb \
   --p2p-listen /ip4/127.0.0.1/tcp/9001 \
   --p2p-key ./bridge_p2p.key \
   --rpc-listen 127.0.0.1:8080 \
-  --grpc-listen 127.0.0.1:50051
+  --grpc-listen 127.0.0.1:50051 \
+  --metrics-listen 127.0.0.1:9090 \
+  --otlp-endpoint http://127.0.0.1:4317 \
+  --log-format json \
+  --api-token "troque-este-segredo" \
+  --api-rate-limit-rps 100 \
+  --api-rate-limit-burst 200
 
 # Nó Validator 100% stateless (0 UTXOs em disco) conectado ao Bridge
 cargo run -- start \
@@ -199,7 +207,8 @@ cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network regtest --l1-o
 
 | Método & Rota | Descrição |
 | :--- | :--- |
-| `GET /health` | Status do nó (`mode`, `chain_id`, `height`, `tip_hash`, `utxo_count`, `mempool_size`, `committee_quorum`, `l1_anchor_height`, `latest_bitcoin_anchor_txid`) |
+| `GET /health` | Status do nó (sempre público para probes Kubernetes/LB, mesmo com `--api-token`) |
+| `GET /metrics` | Métricas Prometheus (`text/plain; version=0.0.4`); protegido por `--api-token` na porta REST ou aberto na porta interna `--metrics-listen` |
 | `GET /blocks/{height}` | Retorna o bloco e seu hash canônico |
 | `GET /address/{pk_hash}/balance` | Saldo total e lista de UTXOs (em nós `bridge`) |
 | `GET /mempool` | Contagem, taxas acumuladas e `txids` ordenados por fee rate |
@@ -234,13 +243,21 @@ grpcurl -plaintext 127.0.0.1:50051 qtreexo.v1.QtreexoNode/GetStatus
 
 ---
 
+## Observabilidade APM (`OpenTelemetry` + `Prometheus`) & Segurança de Borda (`ApiGuard`)
+
+- **OTLP / APM (`--otlp-endpoint`, `--otel-service-name`, `--log-format pretty|json`)**: exporta **Traces** distribuídos (com propagação **W3C `traceparent`** do HTTP/gRPC até a thread `blockchain-actor`), **Métricas** e **Logs** via OTLP/gRPC (`:4317`, compressão `zstd`), compatível com **Jaeger**, **Grafana LGTM**, **SigNoz** e **Datadog**.
+- **Prometheus (`--metrics-listen` / `GET /metrics`)**: expõe `qtreexo_chain_height`, `qtreexo_utxo_count`, `qtreexo_mempool_txs`, `qtreexo_block_commit_duration_seconds`, `qtreexo_tx_submitted_total`, `qtreexo_bft_*`, `qtreexo_l1_*`, `qtreexo_api_requests_total`, `qtreexo_api_request_duration_seconds` e `qtreexo_api_rejected_total`.
+- **Proteção de API (`--api-token`, `--api-rate-limit-rps`, `--api-rate-limit-burst`)**: verificação `Authorization: Bearer <token>` em tempo constante (`BLAKE3`) + Token-Bucket por IP (`HTTP 429` / gRPC `ResourceExhausted`), mantendo `GET /health` e `grpc.health.v1.Health` acessíveis para probes.
+
+---
+
 ## Verificação, Testes e Auditoria
 
 ```bash
 # Lint estrito (zero warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Suíte completa: testes unitários, BFT distribuído, MAST/BIP-360, L1/Taproot/Esplora, P2P/RPC, gRPC e proptest (37 testes)
+# Suíte completa: testes unitários, BFT distribuído, MAST/BIP-360, L1/Taproot/Esplora, P2P/RPC, gRPC, OpenTelemetry/ApiGuard e proptest (41 testes)
 cargo test
 
 # Auditoria contínua de vulnerabilidades (RustSec)

@@ -3,6 +3,7 @@ use crate::adapters::l1_settlement::StaticL1Settlement;
 use crate::adapters::mempool::{
     CompactBlockReconstruction, Mempool, MempoolConfig, MempoolError, MempoolSummary,
 };
+use crate::adapters::observability::QtreexoMetrics;
 use crate::adapters::redb_store::RedbStore;
 use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
@@ -28,6 +29,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -75,6 +77,7 @@ pub struct NodeConfig {
     pub committee: Option<CommitteeConfig>,
     pub mempool_config: MempoolConfig,
     pub l1_settlement: Arc<dyn L1Settlement>,
+    pub metrics: Arc<QtreexoMetrics>,
 }
 
 impl NodeConfig {
@@ -86,6 +89,7 @@ impl NodeConfig {
             committee: None,
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
+            metrics: Arc::new(QtreexoMetrics::from_global()),
         }
     }
 
@@ -97,6 +101,7 @@ impl NodeConfig {
             committee: None,
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
+            metrics: Arc::new(QtreexoMetrics::from_global()),
         }
     }
 }
@@ -249,33 +254,43 @@ enum NodeCommand {
     },
 }
 
+struct TracedCommand {
+    cmd: NodeCommand,
+    span: tracing::Span,
+}
+
 /// Async-friendly, `Clone + Send + Sync` handle to the dedicated `NodeActor` thread.
 #[derive(Clone)]
 pub struct NodeHandle {
-    tx: mpsc::Sender<NodeCommand>,
+    tx: mpsc::Sender<TracedCommand>,
     events: broadcast::Sender<NodeEvent>,
 }
 
 impl NodeHandle {
+    async fn send_cmd(&self, cmd: NodeCommand) -> Result<(), NodeError> {
+        self.tx
+            .send(TracedCommand {
+                cmd,
+                span: tracing::Span::current(),
+            })
+            .await
+            .map_err(|_| NodeError::ActorClosed)
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<NodeEvent> {
         self.events.subscribe()
     }
 
     pub async fn status(&self) -> Result<NodeStatus, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::GetStatus { reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::GetStatus { reply }).await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
     pub async fn get_block_package(&self, height: u64) -> Result<Option<BlockPackage>, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::GetBlockPackage { height, reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::GetBlockPackage { height, reply })
+            .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -284,10 +299,8 @@ impl NodeHandle {
         block_hash: Hash256,
     ) -> Result<Option<BlockPackage>, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::GetBlockByHash { block_hash, reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::GetBlockByHash { block_hash, reply })
+            .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -297,32 +310,25 @@ impl NodeHandle {
         max_blocks: u32,
     ) -> Result<Vec<BlockPackage>, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::GetBlocksFrom {
-                from_height,
-                max_blocks,
-                reply,
-            })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::GetBlocksFrom {
+            from_height,
+            max_blocks,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
     pub async fn get_balance(&self, pk_hash: Hash256) -> Result<BalanceInfo, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::GetBalance { pk_hash, reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::GetBalance { pk_hash, reply })
+            .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
     pub async fn get_mempool_info(&self) -> Result<MempoolSummary, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::GetMempoolInfo { reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::GetMempoolInfo { reply }).await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -340,14 +346,12 @@ impl NodeHandle {
         broadcast: bool,
     ) -> Result<Hash256, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::SubmitTransaction {
-                tx,
-                broadcast,
-                reply,
-            })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::SubmitTransaction {
+            tx,
+            broadcast,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -359,16 +363,14 @@ impl NodeHandle {
         fee: u64,
     ) -> Result<Transaction, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::BuildAndSubmitPayment {
-                seed,
-                recipient_pk_hash,
-                amount,
-                fee,
-                reply,
-            })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::BuildAndSubmitPayment {
+            seed,
+            recipient_pk_hash,
+            amount,
+            fee,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -381,26 +383,22 @@ impl NodeHandle {
         forced_exit: bool,
     ) -> Result<Transaction, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::BuildAndSubmitPegOut {
-                seed,
-                l1_script_pubkey,
-                amount,
-                fee,
-                forced_exit,
-                reply,
-            })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::BuildAndSubmitPegOut {
+            seed,
+            l1_script_pubkey,
+            amount,
+            fee,
+            forced_exit,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
     pub async fn list_pegouts(&self, from_height: u64) -> Result<Vec<PegOutReceipt>, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::ListPegOuts { from_height, reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::ListPegOuts { from_height, reply })
+            .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -410,14 +408,12 @@ impl NodeHandle {
         l2_vout: u32,
     ) -> Result<Option<PegOutBurnProof>, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::GetPegOutProof {
-                l2_txid,
-                l2_vout,
-                reply,
-            })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::GetPegOutProof {
+            l2_txid,
+            l2_vout,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -426,10 +422,8 @@ impl NodeHandle {
         height: Option<u64>,
     ) -> Result<L2AnchorCommitment, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::BuildAnchorCommitment { height, reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::BuildAnchorCommitment { height, reply })
+            .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -438,32 +432,26 @@ impl NodeHandle {
         height: Option<u64>,
     ) -> Result<L1AnchorRecord, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::PublishL1Anchor { height, reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::PublishL1Anchor { height, reply })
+            .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
     pub async fn list_l1_anchors(&self) -> Result<Vec<L1AnchorRecord>, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::ListL1Anchors { reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::ListL1Anchors { reply })
+            .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
     pub async fn apply_remote_block(&self, package: BlockPackage) -> Result<(), NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::ApplyBlockPackage {
-                package,
-                broadcast: false,
-                reply,
-            })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::ApplyBlockPackage {
+            package,
+            broadcast: false,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -472,10 +460,8 @@ impl NodeHandle {
         compact: CompactBlock,
     ) -> Result<CompactBlockOutcome, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::ApplyCompactBlock { compact, reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::ApplyCompactBlock { compact, reply })
+            .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -485,14 +471,12 @@ impl NodeHandle {
         txs: Vec<(u32, Transaction)>,
     ) -> Result<bool, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::CompletePendingCompactBlock {
-                block_hash,
-                txs,
-                reply,
-            })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::CompletePendingCompactBlock {
+            block_hash,
+            txs,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -505,17 +489,15 @@ impl NodeHandle {
         max_txs: usize,
     ) -> Result<BlockPackage, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::ProduceBlock {
-                reward_to,
-                extra_txs,
-                voters,
-                anchor_txid,
-                max_txs,
-                reply,
-            })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::ProduceBlock {
+            reward_to,
+            extra_txs,
+            voters,
+            anchor_txid,
+            max_txs,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -526,15 +508,13 @@ impl NodeHandle {
         max_txs: usize,
     ) -> Result<BlockPackage, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::BuildCandidatePackage {
-                reward_to,
-                anchor_txid,
-                max_txs,
-                reply,
-            })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::BuildCandidatePackage {
+            reward_to,
+            anchor_txid,
+            max_txs,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -543,35 +523,28 @@ impl NodeHandle {
         package: BlockPackage,
     ) -> Result<Hash256, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::ValidateCandidatePackage { package, reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::ValidateCandidatePackage { package, reply })
+            .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
     pub async fn commit_bft_block(&self, package: BlockPackage) -> Result<(), NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::CommitBftBlock { package, reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::CommitBftBlock { package, reply })
+            .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
     pub async fn rollback_tip(&self) -> Result<UndoData, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(NodeCommand::RollbackTip { reply })
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        self.send_cmd(NodeCommand::RollbackTip { reply }).await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
     /// Gracefully shuts down the `NodeActor` thread and waits until `redb` lock is released.
     pub async fn shutdown(&self) {
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(NodeCommand::Shutdown { reply }).await.is_ok() {
+        if self.send_cmd(NodeCommand::Shutdown { reply }).await.is_ok() {
             let _ = rx.await;
         }
     }
@@ -596,9 +569,28 @@ struct NodeActor {
     pending_compact_order: VecDeque<Hash256>,
     block_hash_index: HashMap<Hash256, u64>,
     events: broadcast::Sender<NodeEvent>,
+    metrics: Arc<QtreexoMetrics>,
 }
 
 impl NodeActor {
+    fn mode_label(&self) -> &'static str {
+        match self.mode {
+            NodeMode::Bridge => "bridge",
+            NodeMode::Validator => "validator",
+        }
+    }
+
+    fn refresh_chain_gauges(&self) {
+        let utxos = self.store.utxo_count().unwrap_or(0);
+        self.metrics.set_chain_gauges(
+            self.mode_label(),
+            self.tip.height,
+            utxos,
+            self.mempool.len() as u64,
+            self.tip.l1_anchor_height,
+        );
+    }
+
     fn handle_command(&mut self, cmd: NodeCommand) -> Option<oneshot::Sender<()>> {
         match cmd {
             NodeCommand::GetStatus { reply } => {
@@ -724,7 +716,7 @@ impl NodeActor {
                 broadcast,
                 reply,
             } => {
-                let res = self.apply_package(package, broadcast);
+                let res = self.apply_package(package, broadcast, "sync");
                 let _ = reply.send(res);
             }
             NodeCommand::ApplyCompactBlock { compact, reply } => {
@@ -767,7 +759,7 @@ impl NodeActor {
                 let res = if package.block.header.height <= self.tip.height {
                     Ok(())
                 } else {
-                    self.apply_package(package, true)
+                    self.apply_package(package, true, "bft")
                 };
                 let _ = reply.send(res);
             }
@@ -804,6 +796,12 @@ impl NodeActor {
         tx: Transaction,
         broadcast: bool,
     ) -> Result<Hash256, NodeError> {
+        let _span = tracing::info_span!(
+            "node.submit_transaction",
+            mode = self.mode_label(),
+            broadcast
+        )
+        .entered();
         let txid = match self.mode {
             NodeMode::Bridge => {
                 let bridge_ref = self.bridge.as_ref();
@@ -825,6 +823,8 @@ impl NodeActor {
             }
         };
 
+        self.metrics
+            .set_mempool_size(self.mode_label(), self.mempool.len() as u64);
         if broadcast {
             let _ = self.events.send(NodeEvent::NewTransaction(tx));
         }
@@ -999,9 +999,12 @@ impl NodeActor {
     }
 
     fn publish_l1_anchor(&self, height: Option<u64>) -> Result<L1AnchorRecord, NodeError> {
+        let _span = tracing::info_span!("node.publish_l1_anchor", ?height).entered();
         let commitment = self.build_anchor_commitment(height)?;
         let record = self.l1_settlement.publish_anchor_commitment(&commitment)?;
         self.store.save_l1_anchor(&record)?;
+        self.metrics
+            .set_l1_anchor_height(self.l1_settlement.current_l1_height());
         Ok(record)
     }
 
@@ -1022,7 +1025,23 @@ impl NodeActor {
         Ok(())
     }
 
-    fn apply_package(&mut self, package: BlockPackage, broadcast: bool) -> Result<(), NodeError> {
+    fn apply_package(
+        &mut self,
+        package: BlockPackage,
+        broadcast: bool,
+        source: &'static str,
+    ) -> Result<(), NodeError> {
+        let start = Instant::now();
+        let height = package.block.header.height;
+        let tx_count = package.block.transactions.len();
+        let _span = tracing::info_span!(
+            "node.apply_package",
+            mode = self.mode_label(),
+            source,
+            height,
+            tx_count
+        )
+        .entered();
         let proof = if package.proof_bytes.is_empty() {
             Proof::default()
         } else {
@@ -1104,6 +1123,23 @@ impl NodeActor {
             let _ = self.events.send(NodeEvent::NewBlockPackage(package));
         }
 
+        let elapsed = start.elapsed().as_secs_f64();
+        self.metrics
+            .record_block_commit(self.mode_label(), source, elapsed);
+        for receipt in &transition.pegout_receipts {
+            self.metrics.record_pegout(receipt.forced_exit);
+        }
+        self.refresh_chain_gauges();
+
+        tracing::info!(
+            mode = self.mode_label(),
+            source,
+            height = self.tip.height,
+            tx_count,
+            duration_ms = (elapsed * 1000.0) as u64,
+            "committed block"
+        );
+
         Ok(())
     }
 
@@ -1113,13 +1149,15 @@ impl NodeActor {
     ) -> Result<CompactBlockOutcome, NodeError> {
         match self.mempool.reconstruct_compact_block(&compact) {
             CompactBlockReconstruction::Complete(pkg) => {
-                self.apply_package(pkg, false)?;
+                self.apply_package(pkg, false, "compact")?;
                 Ok(CompactBlockOutcome::Applied)
             }
             CompactBlockReconstruction::MissingTxs {
                 block_hash,
                 missing_indices,
             } => {
+                self.metrics
+                    .record_compact_miss(missing_indices.len() as u64);
                 self.insert_pending_compact(block_hash, compact);
                 Ok(CompactBlockOutcome::NeedMissingTxs {
                     block_hash,
@@ -1140,7 +1178,7 @@ impl NodeActor {
         compact.prefilled_txs.extend(txs);
         match self.mempool.reconstruct_compact_block(&compact) {
             CompactBlockReconstruction::Complete(pkg) => {
-                self.apply_package(pkg, false)?;
+                self.apply_package(pkg, false, "compact")?;
                 Ok(true)
             }
             CompactBlockReconstruction::MissingTxs { .. } => {
@@ -1324,7 +1362,7 @@ impl NodeActor {
         for (validator_index, seed) in voters {
             package.block.add_validator_vote(*validator_index, seed);
         }
-        self.apply_package(package.clone(), true)?;
+        self.apply_package(package.clone(), true, "local")?;
         Ok(package)
     }
 
@@ -1344,6 +1382,13 @@ impl NodeActor {
                 &self.stump,
             )?);
         }
+
+        tracing::warn!(
+            mode = self.mode_label(),
+            height = self.tip.height,
+            "rolled back chain tip"
+        );
+        self.refresh_chain_gauges();
 
         Ok(undo)
     }
@@ -1405,7 +1450,7 @@ fn recover_bridge_at_height(
 
 /// Spawns the dedicated `NodeActor` thread isolating `!Send` Utreexo forest structures.
 pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NodeCommand>(256);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<TracedCommand>(256);
     let (events_tx, _) = broadcast::channel::<NodeEvent>(256);
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), NodeError>>();
 
@@ -1451,15 +1496,18 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     pending_compact_order: VecDeque::new(),
                     block_hash_index,
                     events: events_clone,
+                    metrics: config.metrics,
                 })
             })();
 
             match init_res {
                 Ok(mut actor) => {
+                    actor.refresh_chain_gauges();
                     let _ = init_tx.send(Ok(()));
                     let mut shutdown_reply = None;
-                    while let Some(cmd) = cmd_rx.blocking_recv() {
-                        if let Some(reply) = actor.handle_command(cmd) {
+                    while let Some(traced) = cmd_rx.blocking_recv() {
+                        let _entered = traced.span.enter();
+                        if let Some(reply) = actor.handle_command(traced.cmd) {
                             shutdown_reply = Some(reply);
                             break;
                         }

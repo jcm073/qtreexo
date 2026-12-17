@@ -1,3 +1,4 @@
+use blockchain::adapters::api_guard::{ApiGuard, ApiGuardConfig};
 use blockchain::adapters::bft_driver::{BftDriverConfig, spawn_bft_driver};
 use blockchain::adapters::bitcoin_taproot::{
     BitcoinNetwork, L1OutputMode, TaprootKeypair, derive_anchor_p2mr_output,
@@ -7,6 +8,9 @@ use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::keystore::EncryptedKeystore;
 use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
 use blockchain::adapters::node_actor::{NodeConfig, NodeEvent, NodeMode, spawn_node_actor};
+use blockchain::adapters::observability::{
+    LogFormat, TelemetryConfig, init_telemetry, spawn_metrics_server,
+};
 use blockchain::adapters::p2p_network::{P2pConfig, spawn_p2p};
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
@@ -111,6 +115,27 @@ struct StartArgs {
     /// Bitcoin L1 anchor output locking mode (`p2tr` BIP-341 or `p2mr` BIP-360)
     #[arg(long, default_value = "p2tr")]
     l1_output_mode: String,
+    /// Optional OpenTelemetry OTLP gRPC endpoint (e.g. http://127.0.0.1:4317; also reads OTEL_EXPORTER_OTLP_ENDPOINT)
+    #[arg(long)]
+    otlp_endpoint: Option<String>,
+    /// OpenTelemetry service name resource attribute (also reads OTEL_SERVICE_NAME)
+    #[arg(long)]
+    otel_service_name: Option<String>,
+    /// Structured console log format (`pretty` or `json`)
+    #[arg(long, default_value = "pretty")]
+    log_format: String,
+    /// Optional dedicated internal HTTP listen address for Prometheus `/metrics` (e.g. 127.0.0.1:9090)
+    #[arg(long)]
+    metrics_listen: Option<SocketAddr>,
+    /// Optional Bearer API token protecting REST & gRPC endpoints (also reads QTREEXO_API_TOKEN)
+    #[arg(long)]
+    api_token: Option<String>,
+    /// Per-client API rate limit in requests/sec across REST & gRPC (0 = disabled)
+    #[arg(long, default_value_t = 0)]
+    api_rate_limit_rps: u32,
+    /// Maximum burst capacity per client IP when `--api-rate-limit-rps` > 0
+    #[arg(long, default_value_t = 200)]
+    api_rate_limit_burst: u32,
 }
 
 #[derive(Subcommand)]
@@ -396,16 +421,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 l1_anchor_interval,
                 l1_poll_secs,
                 l1_output_mode,
+                otlp_endpoint,
+                otel_service_name,
+                log_format,
+                metrics_listen,
+                api_token,
+                api_rate_limit_rps,
+                api_rate_limit_burst,
             } = *args;
+            let resolved_log_format = LogFormat::from_str(&log_format)?;
+            let resolved_otlp_endpoint = otlp_endpoint.or_else(|| {
+                std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            });
+            let resolved_service_name = otel_service_name
+                .or_else(|| {
+                    std::env::var("OTEL_SERVICE_NAME")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "qtreexo-node".to_string());
+            let resolved_api_token = api_token.or_else(|| {
+                std::env::var("QTREEXO_API_TOKEN")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            });
+
+            let node_mode = NodeMode::from(mode);
+            let mode_str = match node_mode {
+                NodeMode::Bridge => "bridge",
+                NodeMode::Validator => "validator",
+            };
+            let mut telemetry_cfg =
+                TelemetryConfig::default_with_mode(mode_str, DEFAULT_CHAIN_ID);
+            telemetry_cfg.service_name = resolved_service_name;
+            telemetry_cfg.log_format = resolved_log_format;
+            telemetry_cfg.otlp_endpoint = resolved_otlp_endpoint.clone();
+            telemetry_cfg.enable_prometheus = metrics_listen.is_some() || rpc_listen.is_some();
+            let telemetry = init_telemetry(telemetry_cfg)?;
+
+            if let Some(ref ep) = resolved_otlp_endpoint {
+                tracing::info!(endpoint = %ep, "OpenTelemetry OTLP/gRPC (Zstd) exporter enabled");
+            }
+
+            let api_guard = ApiGuard::from_config(&ApiGuardConfig {
+                bearer_token: resolved_api_token,
+                rate_limit_rps: api_rate_limit_rps,
+                rate_limit_burst: api_rate_limit_burst,
+            });
+            if api_guard.is_some() {
+                tracing::info!(
+                    rate_limit_rps = api_rate_limit_rps,
+                    rate_limit_burst = api_rate_limit_burst,
+                    "REST & gRPC edge ApiGuard active"
+                );
+            }
+
             let mut pks = Vec::with_capacity(committee_pk.len());
             for pk_hex in committee_pk {
                 pks.push(MlDsaPublicKey::from_bytes(&hex::decode(pk_hex)?)?);
             }
 
-            let mut cfg = match NodeMode::from(mode) {
+            let mut cfg = match node_mode {
                 NodeMode::Bridge => NodeConfig::bridge(db_path),
                 NodeMode::Validator => NodeConfig::validator(db_path),
             };
+            cfg.metrics = telemetry.metrics.clone();
             let committee_cfg = build_committee_from_pks(&pks)?;
             cfg.committee = committee_cfg.clone();
 
@@ -424,8 +506,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let settlement_init = settlement.clone();
                 match tokio::task::spawn_blocking(move || settlement_init.refresh_tip_height()).await?
                 {
-                    Ok(tip) => println!("Connected to Bitcoin L1 Esplora (tip height: {tip})."),
-                    Err(e) => eprintln!("Warning: initial Esplora tip refresh failed: {e}"),
+                    Ok(tip) => tracing::info!(tip_height = tip, "Connected to Bitcoin L1 Esplora"),
+                    Err(e) => tracing::warn!(error = %e, "Initial Esplora tip refresh failed"),
                 }
                 l1_poller_shutdown =
                     Some(settlement.spawn_poller(Duration::from_secs(l1_poll_secs.max(1))));
@@ -434,13 +516,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let handle = spawn_node_actor(cfg)?;
             let status = handle.status().await?;
-            println!(
-                "Node initialized ({:?}) at height {}. Tip: {} (L1 anchor height: {})",
-                status.mode, status.height, status.tip_hash, status.l1_anchor_height
-            );
-            println!(
-                "UTXO index count: {} | Committee: {} (quorum {})",
-                status.utxo_count, status.committee_size, status.committee_quorum
+            tracing::info!(
+                mode = ?status.mode,
+                height = status.height,
+                tip_hash = %status.tip_hash,
+                l1_anchor_height = status.l1_anchor_height,
+                utxo_count = status.utxo_count,
+                committee_size = status.committee_size,
+                committee_quorum = status.committee_quorum,
+                "Node initialized"
             );
 
             if esplora_enabled && l1_anchor_interval > 0 {
@@ -461,12 +545,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         if height > 0 && height.is_multiple_of(l1_anchor_interval) =>
                                     {
                                         match anchor_handle.publish_l1_anchor(Some(height)).await {
-                                            Ok(rec) => println!(
-                                                "Anchored L2 block {} onto Bitcoin L1 tx {}",
-                                                height, rec.bitcoin_txid_display
+                                            Ok(rec) => tracing::info!(
+                                                l2_height = height,
+                                                bitcoin_txid = %rec.bitcoin_txid_display,
+                                                "Anchored L2 block onto Bitcoin L1"
                                             ),
-                                            Err(e) => eprintln!(
-                                                "Warning: auto L1 anchor at height {height} failed: {e}"
+                                            Err(e) => tracing::warn!(
+                                                l2_height = height,
+                                                error = %e,
+                                                "Auto L1 anchor failed"
                                             ),
                                         }
                                     }
@@ -500,7 +587,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     handle.clone(),
                 )?;
                 if let Some(bound) = p2p.wait_for_listen_addr().await {
-                    println!("P2P listening on {} (PeerId: {})", bound, p2p.peer_id);
+                    tracing::info!(%bound, peer_id = %p2p.peer_id, "P2P listening");
                 }
                 p2p_handle = Some(p2p);
             }
@@ -522,49 +609,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None => None,
                 };
                 bft_handle = Some(spawn_bft_driver(bft_cfg, handle.clone(), p2p.clone()).await?);
-                println!(
-                    "Live BFT driver active as validator #{} (propose {}ms, timeout {}ms).",
-                    val_idx, block_interval_ms, bft_timeout_ms
+                tracing::info!(
+                    validator_index = val_idx,
+                    block_interval_ms,
+                    bft_timeout_ms,
+                    "Live BFT driver active"
                 );
             }
 
             let mut rpc_handle = None;
             if let Some(rpc_addr) = rpc_listen {
-                println!("ML-KEM-768 RPC pubkey: {}", hex::encode(&kem_pair.1.0));
+                tracing::info!(kem_pubkey = %hex::encode(&kem_pair.1.0), "ML-KEM-768 RPC keypair ready");
                 let rpc = spawn_rpc_server(
                     rpc_addr,
                     RpcState {
                         handle: handle.clone(),
                         kem_keypair: Some(kem_pair.clone()),
+                        api_guard: api_guard.clone(),
+                        metrics: telemetry.metrics.clone(),
+                        prometheus_registry: telemetry.prometheus_registry.clone(),
                     },
                 )
                 .await?;
-                println!("HTTP/JSON RPC listening on http://{}", rpc.local_addr);
+                tracing::info!(addr = %rpc.local_addr, "HTTP/JSON RPC listening");
                 rpc_handle = Some(rpc);
             }
 
             let mut grpc_handle = None;
             if let Some(grpc_addr) = grpc_listen {
                 if rpc_handle.is_none() {
-                    println!("ML-KEM-768 RPC/gRPC pubkey: {}", hex::encode(&kem_pair.1.0));
+                    tracing::info!(kem_pubkey = %hex::encode(&kem_pair.1.0), "ML-KEM-768 gRPC keypair ready");
                 }
                 let grpc = spawn_grpc_server(
                     grpc_addr,
                     GrpcState {
                         handle: handle.clone(),
                         kem_keypair: Some(kem_pair.clone()),
+                        api_guard: api_guard.clone(),
+                        metrics: telemetry.metrics.clone(),
                     },
                 )
                 .await?;
-                println!(
-                    "gRPC listening on http://{} (zstd, health, reflection v1/v1alpha)",
-                    grpc.local_addr
+                tracing::info!(
+                    addr = %grpc.local_addr,
+                    "gRPC listening (zstd, health, reflection v1/v1alpha)"
                 );
                 grpc_handle = Some(grpc);
             }
 
-            if p2p_handle.is_some() || rpc_handle.is_some() || grpc_handle.is_some() {
-                println!("Node running. Press Ctrl+C to shut down gracefully.");
+            let mut metrics_handle = None;
+            if let Some(metrics_addr) = metrics_listen
+                && let Some(ref registry) = telemetry.prometheus_registry
+            {
+                let metrics_srv = spawn_metrics_server(metrics_addr, registry.clone()).await?;
+                tracing::info!(
+                    addr = %metrics_srv.local_addr,
+                    "Prometheus metrics listening on /metrics"
+                );
+                metrics_handle = Some(metrics_srv);
+            }
+
+            if p2p_handle.is_some()
+                || rpc_handle.is_some()
+                || grpc_handle.is_some()
+                || metrics_handle.is_some()
+            {
+                tracing::info!("Node running. Press Ctrl+C to shut down gracefully.");
                 tokio::signal::ctrl_c().await?;
                 if let Some(stop_tx) = l1_anchor_task {
                     let _ = stop_tx.send(true);
@@ -574,6 +684,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(bft) = bft_handle {
                     bft.shutdown();
+                }
+                if let Some(m_srv) = metrics_handle {
+                    m_srv.shutdown();
                 }
                 if let Some(grpc) = grpc_handle {
                     grpc.shutdown();
@@ -586,6 +699,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             handle.shutdown().await;
+            telemetry.shutdown();
         }
         Commands::Balance { db_path, address } => {
             let pk_hash = parse_hash32(&address, "address")?;

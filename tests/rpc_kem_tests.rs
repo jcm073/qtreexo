@@ -202,10 +202,7 @@ async fn axum_rpc_endpoints_and_sealed_tx_submission() {
     let kem_pair = PqKemSecretKey::generate().unwrap();
     let rpc = spawn_rpc_server(
         "127.0.0.1:0".parse().unwrap(),
-        RpcState {
-            handle: handle.clone(),
-            kem_keypair: Some(Arc::new(kem_pair)),
-        },
+        RpcState::new(handle.clone(), Some(Arc::new(kem_pair))),
     )
     .await
     .unwrap();
