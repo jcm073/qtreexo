@@ -1,0 +1,476 @@
+use crate::domain::crypto::Hash256;
+use crate::domain::model::{
+    BlockPackage, ChainTip, CommitteeConfig, OutPoint, UndoData, UtxoEntry,
+};
+use crate::ports::storage::{
+    AtomicBlockCommit, FOREST_CHECKPOINT_INTERVAL, MAX_UNDO_HISTORY, RepositoryError,
+    StateRepository,
+};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use rustreexo::stump::Stump;
+use std::io::Cursor;
+use std::path::Path;
+
+const BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
+const UNDO_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("undo");
+const FOREST_CHECKPOINTS_TABLE: TableDefinition<u64, &[u8]> =
+    TableDefinition::new("forest_checkpoints");
+const UTXO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("utxos");
+/// Secondary B-tree index: `pk_hash (32B) || txid (32B) || vout_be (4B)` -> `&[]`
+/// Enables O(log N + k) balance and coin-selection queries instead of O(N) full scans.
+const ADDRESS_UTXO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("address_utxos");
+const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+
+const META_KEY_STUMP: &str = "stump";
+const META_KEY_TIP: &str = "tip";
+const META_KEY_COMMITTEE: &str = "committee";
+
+const ADDR_INDEX_KEY_LEN: usize = 32 + 32 + 4;
+
+fn map_redb<E: std::fmt::Display>(err: E) -> RepositoryError {
+    RepositoryError::Backend(err.to_string())
+}
+
+fn map_ser<E: std::fmt::Display>(err: E) -> RepositoryError {
+    RepositoryError::Serialization(err.to_string())
+}
+
+#[inline]
+fn make_addr_index_key(pk_hash: &Hash256, outpoint: &OutPoint) -> [u8; ADDR_INDEX_KEY_LEN] {
+    let mut key = [0u8; ADDR_INDEX_KEY_LEN];
+    key[0..32].copy_from_slice(pk_hash);
+    key[32..64].copy_from_slice(&outpoint.txid);
+    key[64..68].copy_from_slice(&outpoint.vout.to_be_bytes());
+    key
+}
+
+#[inline]
+fn parse_outpoint_from_addr_key(key: &[u8]) -> Option<OutPoint> {
+    if key.len() != ADDR_INDEX_KEY_LEN {
+        return None;
+    }
+    let mut txid = [0u8; 32];
+    txid.copy_from_slice(&key[32..64]);
+    let vout = u32::from_be_bytes([key[64], key[65], key[66], key[67]]);
+    Some(OutPoint { txid, vout })
+}
+
+/// ACID Copy-on-Write persistence adapter backed by `redb`.
+pub struct RedbStore {
+    db: Database,
+}
+
+impl RedbStore {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, RepositoryError> {
+        let db = Database::create(path).map_err(map_redb)?;
+        let write_txn = db.begin_write().map_err(map_redb)?;
+        {
+            write_txn.open_table(BLOCKS_TABLE).map_err(map_redb)?;
+            write_txn.open_table(UNDO_TABLE).map_err(map_redb)?;
+            write_txn
+                .open_table(FOREST_CHECKPOINTS_TABLE)
+                .map_err(map_redb)?;
+            write_txn.open_table(UTXO_TABLE).map_err(map_redb)?;
+            write_txn.open_table(ADDRESS_UTXO_TABLE).map_err(map_redb)?;
+            write_txn.open_table(META_TABLE).map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(Self { db })
+    }
+
+    pub fn undo_count(&self) -> Result<u64, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(UNDO_TABLE).map_err(map_redb)?;
+        table.len().map_err(map_redb)
+    }
+
+    pub fn checkpoint_count(&self) -> Result<u64, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn
+            .open_table(FOREST_CHECKPOINTS_TABLE)
+            .map_err(map_redb)?;
+        table.len().map_err(map_redb)
+    }
+}
+
+impl StateRepository for RedbStore {
+    fn commit_block_atomic(&self, commit: &AtomicBlockCommit<'_>) -> Result<(), RepositoryError> {
+        let mut stump_bytes = Vec::new();
+        commit
+            .stump
+            .serialize(&mut stump_bytes)
+            .map_err(|e| RepositoryError::Stump(format!("{e:?}")))?;
+
+        let tip_bytes = postcard::to_allocvec(commit.tip).map_err(map_ser)?;
+        let pkg_bytes = postcard::to_allocvec(commit.package).map_err(map_ser)?;
+        let undo_bytes = postcard::to_allocvec(commit.undo_data).map_err(map_ser)?;
+
+        let mut removed_items: Vec<(OutPoint, Vec<u8>)> = Vec::new();
+        let mut added_items: Vec<(Vec<u8>, Vec<u8>, [u8; ADDR_INDEX_KEY_LEN])> = Vec::new();
+        if commit.persist_utxo_index {
+            removed_items.reserve(commit.removed_utxos.len());
+            for op in commit.removed_utxos {
+                removed_items.push((op.clone(), postcard::to_allocvec(op).map_err(map_ser)?));
+            }
+            added_items.reserve(commit.added_utxos.len());
+            for (op, entry) in commit.added_utxos {
+                added_items.push((
+                    postcard::to_allocvec(op).map_err(map_ser)?,
+                    postcard::to_allocvec(entry).map_err(map_ser)?,
+                    make_addr_index_key(&entry.recipient_pk_hash, op),
+                ));
+            }
+        }
+
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut blocks_table = write_txn.open_table(BLOCKS_TABLE).map_err(map_redb)?;
+            blocks_table
+                .insert(commit.height, pkg_bytes.as_slice())
+                .map_err(map_redb)?;
+
+            let mut undo_table = write_txn.open_table(UNDO_TABLE).map_err(map_redb)?;
+            undo_table
+                .insert(commit.height, undo_bytes.as_slice())
+                .map_err(map_redb)?;
+            // Sliding reorg window pruning: bound UNDO_TABLE to at most MAX_UNDO_HISTORY entries.
+            if commit.height > MAX_UNDO_HISTORY {
+                let expired = commit.height - MAX_UNDO_HISTORY;
+                undo_table.remove(expired).map_err(map_redb)?;
+            }
+
+            if commit.persist_utxo_index {
+                let mut utxo_table = write_txn.open_table(UTXO_TABLE).map_err(map_redb)?;
+                let mut addr_table = write_txn.open_table(ADDRESS_UTXO_TABLE).map_err(map_redb)?;
+
+                for (op, key) in &removed_items {
+                    let prev_pk_hash = {
+                        let maybe_guard = utxo_table.get(key.as_slice()).map_err(map_redb)?;
+                        if let Some(guard) = maybe_guard {
+                            let existing: UtxoEntry =
+                                postcard::from_bytes(guard.value()).map_err(map_ser)?;
+                            Some(existing.recipient_pk_hash)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(pk_hash) = prev_pk_hash {
+                        let addr_key = make_addr_index_key(&pk_hash, op);
+                        addr_table.remove(addr_key.as_slice()).map_err(map_redb)?;
+                    }
+                    utxo_table.remove(key.as_slice()).map_err(map_redb)?;
+                }
+
+                for (key, val, addr_key) in &added_items {
+                    utxo_table
+                        .insert(key.as_slice(), val.as_slice())
+                        .map_err(map_redb)?;
+                    addr_table
+                        .insert(addr_key.as_slice(), &[][..])
+                        .map_err(map_redb)?;
+                }
+            }
+
+            if let Some(cp_bytes) = commit.forest_checkpoint_bytes {
+                let mut cp_table = write_txn
+                    .open_table(FOREST_CHECKPOINTS_TABLE)
+                    .map_err(map_redb)?;
+                cp_table
+                    .insert(commit.height, cp_bytes)
+                    .map_err(map_redb)?;
+                // Prune checkpoints older than the reorg window + one checkpoint interval
+                // so rollback within MAX_UNDO_HISTORY always has an anchor checkpoint <= target.
+                let retain_floor = commit
+                    .height
+                    .saturating_sub(MAX_UNDO_HISTORY + FOREST_CHECKPOINT_INTERVAL);
+                if retain_floor > 0 {
+                    let old_keys: Vec<u64> = cp_table
+                        .range(0..retain_floor)
+                        .map_err(map_redb)?
+                        .filter_map(|res| res.ok().map(|(k, _)| k.value()))
+                        .collect();
+                    for old_h in old_keys {
+                        cp_table.remove(old_h).map_err(map_redb)?;
+                    }
+                }
+            }
+
+            let mut meta_table = write_txn.open_table(META_TABLE).map_err(map_redb)?;
+            meta_table
+                .insert(META_KEY_STUMP, stump_bytes.as_slice())
+                .map_err(map_redb)?;
+            meta_table
+                .insert(META_KEY_TIP, tip_bytes.as_slice())
+                .map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    fn rollback_tip_atomic(
+        &self,
+        restore_utxo_index: bool,
+    ) -> Result<(ChainTip, Stump, UndoData), RepositoryError> {
+        let current_tip = self.load_tip()?;
+        if current_tip.height == 0 {
+            return Err(RepositoryError::CannotRollbackGenesis);
+        }
+        let undo = self
+            .get_undo_data(current_tip.height)?
+            .ok_or(RepositoryError::UndoNotFound(current_tip.height))?;
+
+        let prev_stump = Stump::deserialize(Cursor::new(&undo.prev_stump_bytes))
+            .map_err(|e| RepositoryError::Stump(format!("{e:?}")))?;
+        let prev_tip_bytes = postcard::to_allocvec(&undo.prev_tip).map_err(map_ser)?;
+
+        let mut del_items: Vec<(OutPoint, Vec<u8>)> = Vec::new();
+        let mut restore_items: Vec<(Vec<u8>, Vec<u8>, [u8; ADDR_INDEX_KEY_LEN])> = Vec::new();
+        if restore_utxo_index {
+            for op in &undo.created_outpoints {
+                del_items.push((op.clone(), postcard::to_allocvec(op).map_err(map_ser)?));
+            }
+            for su in &undo.spent_utxos {
+                restore_items.push((
+                    postcard::to_allocvec(&su.outpoint).map_err(map_ser)?,
+                    postcard::to_allocvec(&su.entry).map_err(map_ser)?,
+                    make_addr_index_key(&su.entry.recipient_pk_hash, &su.outpoint),
+                ));
+            }
+        }
+
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut blocks_table = write_txn.open_table(BLOCKS_TABLE).map_err(map_redb)?;
+            blocks_table.remove(current_tip.height).map_err(map_redb)?;
+
+            let mut undo_table = write_txn.open_table(UNDO_TABLE).map_err(map_redb)?;
+            undo_table.remove(current_tip.height).map_err(map_redb)?;
+
+            let mut cp_table = write_txn
+                .open_table(FOREST_CHECKPOINTS_TABLE)
+                .map_err(map_redb)?;
+            cp_table.remove(current_tip.height).map_err(map_redb)?;
+
+            if restore_utxo_index {
+                let mut utxo_table = write_txn.open_table(UTXO_TABLE).map_err(map_redb)?;
+                let mut addr_table = write_txn.open_table(ADDRESS_UTXO_TABLE).map_err(map_redb)?;
+
+                for (op, k) in &del_items {
+                    let prev_pk_hash = {
+                        let maybe_guard = utxo_table.get(k.as_slice()).map_err(map_redb)?;
+                        if let Some(guard) = maybe_guard {
+                            let existing: UtxoEntry =
+                                postcard::from_bytes(guard.value()).map_err(map_ser)?;
+                            Some(existing.recipient_pk_hash)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(pk_hash) = prev_pk_hash {
+                        let addr_key = make_addr_index_key(&pk_hash, op);
+                        addr_table.remove(addr_key.as_slice()).map_err(map_redb)?;
+                    }
+                    utxo_table.remove(k.as_slice()).map_err(map_redb)?;
+                }
+
+                for (k, v, addr_key) in &restore_items {
+                    utxo_table
+                        .insert(k.as_slice(), v.as_slice())
+                        .map_err(map_redb)?;
+                    addr_table
+                        .insert(addr_key.as_slice(), &[][..])
+                        .map_err(map_redb)?;
+                }
+            }
+
+            let mut meta_table = write_txn.open_table(META_TABLE).map_err(map_redb)?;
+            meta_table
+                .insert(META_KEY_TIP, prev_tip_bytes.as_slice())
+                .map_err(map_redb)?;
+            meta_table
+                .insert(META_KEY_STUMP, undo.prev_stump_bytes.as_slice())
+                .map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+
+        Ok((undo.prev_tip.clone(), prev_stump, undo))
+    }
+
+    fn load_tip(&self) -> Result<ChainTip, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(META_TABLE).map_err(map_redb)?;
+        if let Some(guard) = table.get(META_KEY_TIP).map_err(map_redb)? {
+            postcard::from_bytes(guard.value()).map_err(map_ser)
+        } else {
+            Ok(ChainTip::default())
+        }
+    }
+
+    fn load_stump(&self) -> Result<Stump, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(META_TABLE).map_err(map_redb)?;
+        if let Some(guard) = table.get(META_KEY_STUMP).map_err(map_redb)? {
+            Stump::deserialize(Cursor::new(guard.value()))
+                .map_err(|e| RepositoryError::Stump(format!("{e:?}")))
+        } else {
+            Ok(Stump::new())
+        }
+    }
+
+    fn load_committee(&self) -> Result<Option<CommitteeConfig>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(META_TABLE).map_err(map_redb)?;
+        if let Some(guard) = table.get(META_KEY_COMMITTEE).map_err(map_redb)? {
+            let cfg: CommitteeConfig = postcard::from_bytes(guard.value()).map_err(map_ser)?;
+            Ok(Some(cfg))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn save_committee(&self, committee: &CommitteeConfig) -> Result<(), RepositoryError> {
+        let bytes = postcard::to_allocvec(committee).map_err(map_ser)?;
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut table = write_txn.open_table(META_TABLE).map_err(map_redb)?;
+            table
+                .insert(META_KEY_COMMITTEE, bytes.as_slice())
+                .map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    fn get_block_package(&self, height: u64) -> Result<Option<BlockPackage>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(BLOCKS_TABLE).map_err(map_redb)?;
+        if let Some(guard) = table.get(height).map_err(map_redb)? {
+            let pkg: BlockPackage = postcard::from_bytes(guard.value()).map_err(map_ser)?;
+            Ok(Some(pkg))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn get_undo_data(&self, height: u64) -> Result<Option<UndoData>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(UNDO_TABLE).map_err(map_redb)?;
+        if let Some(guard) = table.get(height).map_err(map_redb)? {
+            let undo: UndoData = postcard::from_bytes(guard.value()).map_err(map_ser)?;
+            Ok(Some(undo))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn get_utxo(&self, outpoint: &OutPoint) -> Result<Option<UtxoEntry>, RepositoryError> {
+        let key_bytes = postcard::to_allocvec(outpoint).map_err(map_ser)?;
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(UTXO_TABLE).map_err(map_redb)?;
+        if let Some(guard) = table.get(key_bytes.as_slice()).map_err(map_redb)? {
+            let entry: UtxoEntry = postcard::from_bytes(guard.value()).map_err(map_ser)?;
+            Ok(Some(entry))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn utxo_count(&self) -> Result<u64, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(UTXO_TABLE).map_err(map_redb)?;
+        table.len().map_err(map_redb)
+    }
+
+    fn all_utxos(&self) -> Result<Vec<(OutPoint, UtxoEntry)>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(UTXO_TABLE).map_err(map_redb)?;
+        let mut out = Vec::new();
+        for item in table.iter().map_err(map_redb)? {
+            let (k, v) = item.map_err(map_redb)?;
+            let op: OutPoint = postcard::from_bytes(k.value()).map_err(map_ser)?;
+            let entry: UtxoEntry = postcard::from_bytes(v.value()).map_err(map_ser)?;
+            out.push((op, entry));
+        }
+        Ok(out)
+    }
+
+    /// O(log N + k) B-tree prefix range scan over `ADDRESS_UTXO_TABLE`.
+    fn get_utxos_by_pk_hash(
+        &self,
+        pk_hash: &Hash256,
+    ) -> Result<Vec<(OutPoint, UtxoEntry)>, RepositoryError> {
+        let mut start_key = [0u8; ADDR_INDEX_KEY_LEN];
+        start_key[0..32].copy_from_slice(pk_hash);
+
+        let mut end_key = [0xFFu8; ADDR_INDEX_KEY_LEN];
+        end_key[0..32].copy_from_slice(pk_hash);
+
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let addr_table = read_txn.open_table(ADDRESS_UTXO_TABLE).map_err(map_redb)?;
+        let utxo_table = read_txn.open_table(UTXO_TABLE).map_err(map_redb)?;
+
+        let mut owned = Vec::new();
+        for item in addr_table
+            .range(start_key.as_slice()..=end_key.as_slice())
+            .map_err(map_redb)?
+        {
+            let (k, _) = item.map_err(map_redb)?;
+            if let Some(op) = parse_outpoint_from_addr_key(k.value()) {
+                let utxo_key = postcard::to_allocvec(&op).map_err(map_ser)?;
+                if let Some(guard) = utxo_table.get(utxo_key.as_slice()).map_err(map_redb)? {
+                    let entry: UtxoEntry = postcard::from_bytes(guard.value()).map_err(map_ser)?;
+                    owned.push((op, entry));
+                }
+            }
+        }
+        Ok(owned)
+    }
+
+    fn save_forest_checkpoint(
+        &self,
+        height: u64,
+        forest_bytes: &[u8],
+    ) -> Result<(), RepositoryError> {
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut cp_table = write_txn
+                .open_table(FOREST_CHECKPOINTS_TABLE)
+                .map_err(map_redb)?;
+            cp_table.insert(height, forest_bytes).map_err(map_redb)?;
+
+            let retain_floor = height.saturating_sub(MAX_UNDO_HISTORY + FOREST_CHECKPOINT_INTERVAL);
+            if retain_floor > 0 {
+                let old_keys: Vec<u64> = cp_table
+                    .range(0..retain_floor)
+                    .map_err(map_redb)?
+                    .filter_map(|res| res.ok().map(|(k, _)| k.value()))
+                    .collect();
+                for old_h in old_keys {
+                    cp_table.remove(old_h).map_err(map_redb)?;
+                }
+            }
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    fn load_latest_forest_checkpoint_at_or_below(
+        &self,
+        target_height: u64,
+    ) -> Result<Option<(u64, Vec<u8>)>, RepositoryError> {
+        if target_height == 0 {
+            return Ok(None);
+        }
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let cp_table = read_txn
+            .open_table(FOREST_CHECKPOINTS_TABLE)
+            .map_err(map_redb)?;
+        let mut range = cp_table.range(1..=target_height).map_err(map_redb)?;
+        if let Some(item) = range.next_back() {
+            let (k, v) = item.map_err(map_redb)?;
+            Ok(Some((k.value(), v.value().to_vec())))
+        } else {
+            Ok(None)
+        }
+    }
+}

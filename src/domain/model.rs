@@ -1,0 +1,496 @@
+use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSecretSeed, MlDsaSignature, hash};
+use crate::domain::error::DomainError;
+use rustreexo::node_hash::BitcoinNodeHash;
+use rustreexo::stump::Stump;
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u8 = 1;
+/// Default Chain ID ("BTPQ" in ASCII) protecting against cross-chain replay attacks.
+pub const DEFAULT_CHAIN_ID: u32 = 0x4254_5051;
+/// Minimum Bitcoin L1 confirmations required before a Peg-In UTXO is accepted by L2 consensus.
+pub const MIN_L1_CONFIRMATIONS: u64 = 6;
+
+/// Consensus resource bounds protecting nodes against CPU/memory exhaustion attacks.
+pub const MAX_TXS_PER_BLOCK: usize = 2_048;
+pub const MAX_INPUTS_PER_TX: usize = 256;
+pub const MAX_OUTPUTS_PER_TX: usize = 256;
+pub const MAX_INPUTS_PER_BLOCK: usize = 4_000;
+
+/// Initial block subsidy: 50 BTC in satoshis.
+pub const INITIAL_BLOCK_SUBSIDY: u64 = 50 * 100_000_000;
+/// Halving interval in blocks.
+pub const HALVING_INTERVAL: u64 = 210_000;
+
+/// Compute the maximum allowed coinbase subsidy for a given block height.
+pub fn block_subsidy(height: u64) -> u64 {
+    if height == 0 {
+        return 0;
+    }
+    let halvings = (height - 1) / HALVING_INTERVAL;
+    if halvings >= 64 {
+        0
+    } else {
+        INITIAL_BLOCK_SUBSIDY >> halvings
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OutPoint {
+    pub txid: Hash256,
+    pub vout: u32,
+}
+
+/// Reference to a Bitcoin Layer 1 Taproot Peg-In deposit UTXO.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct BitcoinL1Origin {
+    pub l1_txid: Hash256,
+    pub l1_vout: u32,
+    pub l1_block_height: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TxOut {
+    pub value: u64,
+    pub recipient_pk_hash: Hash256,
+    /// Present only on Bitcoin L1 Peg-In minting transactions; forbidden on standard transfers.
+    pub origin_l1: Option<BitcoinL1Origin>,
+}
+
+impl TxOut {
+    pub fn standard(value: u64, recipient_pk_hash: Hash256) -> Self {
+        Self {
+            value,
+            recipient_pk_hash,
+            origin_l1: None,
+        }
+    }
+
+    pub fn pegin(value: u64, recipient_pk_hash: Hash256, origin: BitcoinL1Origin) -> Self {
+        Self {
+            value,
+            recipient_pk_hash,
+            origin_l1: Some(origin),
+        }
+    }
+}
+
+/// Non-malleable witness-stripped transaction body.
+/// Separating `TxBody` from `Vec<InputWitness>` makes `txid` non-malleable by construction.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TxBody {
+    pub version: u8,
+    pub chain_id: u32,
+    pub inputs: Vec<OutPoint>,
+    pub outputs: Vec<TxOut>,
+    /// For coinbase transactions, commits to the block height (BIP-34) to prevent duplicate txids.
+    pub coinbase_height: Option<u64>,
+}
+
+/// Detached post-quantum witness for a single input (full ML-DSA-65 PK + signature for 100% stateless validation).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InputWitness {
+    pub public_key: MlDsaPublicKey,
+    pub signature: MlDsaSignature,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Transaction {
+    pub body: TxBody,
+    pub witnesses: Vec<InputWitness>,
+}
+
+impl Transaction {
+    /// Builds a coinbase transaction for `height` on `chain_id`.
+    pub fn coinbase(chain_id: u32, height: u64, outputs: Vec<TxOut>) -> Self {
+        Self {
+            body: TxBody {
+                version: PROTOCOL_VERSION,
+                chain_id,
+                inputs: Vec::new(),
+                outputs,
+                coinbase_height: Some(height),
+            },
+            witnesses: Vec::new(),
+        }
+    }
+
+    /// Builds a Bitcoin L1 Peg-In mint transaction (outputs must carry `origin_l1: Some(...)`).
+    pub fn pegin(chain_id: u32, outputs: Vec<TxOut>) -> Self {
+        Self {
+            body: TxBody {
+                version: PROTOCOL_VERSION,
+                chain_id,
+                inputs: Vec::new(),
+                outputs,
+                coinbase_height: None,
+            },
+            witnesses: Vec::new(),
+        }
+    }
+
+    /// Builds an unsigned standard transfer transaction.
+    pub fn unsigned(chain_id: u32, inputs: Vec<OutPoint>, outputs: Vec<TxOut>) -> Self {
+        Self {
+            body: TxBody {
+                version: PROTOCOL_VERSION,
+                chain_id,
+                inputs,
+                outputs,
+                coinbase_height: None,
+            },
+            witnesses: Vec::new(),
+        }
+    }
+
+    pub fn is_coinbase(&self) -> bool {
+        self.body.inputs.is_empty() && self.body.coinbase_height.is_some()
+    }
+
+    pub fn is_pegin(&self) -> bool {
+        self.body.inputs.is_empty()
+            && self.body.coinbase_height.is_none()
+            && !self.body.outputs.is_empty()
+            && self.body.outputs.iter().all(|o| o.origin_l1.is_some())
+    }
+
+    /// Canonical non-malleable `txid` derived exclusively from `TxBody`.
+    pub fn txid(&self) -> Result<Hash256, DomainError> {
+        let canonical = postcard::to_allocvec(&self.body)?;
+        Ok(hash::tx_id(&canonical))
+    }
+
+    /// Witness transaction ID committing to both `txid` and all `InputWitness` entries.
+    pub fn wtxid(&self) -> Result<Hash256, DomainError> {
+        let txid = self.txid()?;
+        let mut buf = Vec::with_capacity(
+            32 + 4 + self.witnesses.len() * (crate::domain::crypto::MLDSA65_PK_SIZE + crate::domain::crypto::MLDSA65_SIG_SIZE),
+        );
+        buf.extend_from_slice(&txid);
+        buf.extend_from_slice(&(self.witnesses.len() as u32).to_le_bytes());
+        for w in &self.witnesses {
+            buf.extend_from_slice(w.public_key.as_bytes());
+            buf.extend_from_slice(w.signature.as_bytes());
+        }
+        Ok(hash::wtx_id(&buf))
+    }
+
+    /// Computes the BIP-143-style canonical sighash for `input_index`, committing to
+    /// `txid` (including `version` and `chain_id`), `input_index`, and the spent UTXO's
+    /// `value` and `recipient_pk_hash`.
+    pub fn signing_digest(
+        &self,
+        input_index: usize,
+        prev_value: u64,
+        prev_recipient_pk_hash: &Hash256,
+    ) -> Result<Hash256, DomainError> {
+        if self.body.inputs.is_empty() {
+            return Err(DomainError::CannotSignMintTransaction);
+        }
+        if input_index >= self.body.inputs.len() {
+            return Err(DomainError::InputIndexOutOfBounds {
+                index: input_index,
+                len: self.body.inputs.len(),
+            });
+        }
+        let txid = self.txid()?;
+        let mut material = [0u8; 32 + 4 + 8 + 32];
+        material[0..32].copy_from_slice(&txid);
+        material[32..36].copy_from_slice(&(input_index as u32).to_le_bytes());
+        material[36..44].copy_from_slice(&prev_value.to_le_bytes());
+        material[44..76].copy_from_slice(prev_recipient_pk_hash);
+        Ok(hash::tx_sighash(&material))
+    }
+
+    /// Signs all inputs in order using the provided `(secret_seed, spent_entry)` pairs.
+    pub fn sign_all_inputs(
+        &mut self,
+        signers: &[(&MlDsaSecretSeed, &UtxoEntry)],
+    ) -> Result<(), DomainError> {
+        if self.body.inputs.is_empty() {
+            return Err(DomainError::CannotSignMintTransaction);
+        }
+        if signers.len() != self.body.inputs.len() {
+            return Err(DomainError::WitnessCountMismatch {
+                tx_index: 0,
+                inputs: self.body.inputs.len(),
+                witnesses: signers.len(),
+            });
+        }
+        let mut witnesses = Vec::with_capacity(signers.len());
+        for (idx, (seed, entry)) in signers.iter().enumerate() {
+            let pk = seed.public_key();
+            if pk.to_pubkey_hash() != entry.recipient_pk_hash {
+                return Err(DomainError::PublicKeyHashMismatch {
+                    tx_index: 0,
+                    in_index: idx,
+                });
+            }
+            let digest = self.signing_digest(idx, entry.value, &entry.recipient_pk_hash)?;
+            let signature = seed.sign(&digest);
+            witnesses.push(InputWitness {
+                public_key: pk,
+                signature,
+            });
+        }
+        self.witnesses = witnesses;
+        Ok(())
+    }
+
+    pub fn serialize(&self) -> Result<Vec<u8>, DomainError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, DomainError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UtxoEntry {
+    pub value: u64,
+    pub recipient_pk_hash: Hash256,
+    pub height: u64,
+}
+
+/// Spent UTXO leaf bundled with a block so `Validator` nodes can verify blocks
+/// 100% statelessly against the Utreexo `Stump` without storing a local `UTXO_TABLE`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpentUtxo {
+    pub outpoint: OutPoint,
+    pub entry: UtxoEntry,
+}
+
+/// Computes the domain-separated Utreexo leaf hash committing to every field of the UTXO.
+pub fn hash_utxo(outpoint: &OutPoint, entry: &UtxoEntry) -> BitcoinNodeHash {
+    let mut data = [0u8; 32 + 4 + 8 + 32 + 8];
+    data[0..32].copy_from_slice(&outpoint.txid);
+    data[32..36].copy_from_slice(&outpoint.vout.to_le_bytes());
+    data[36..44].copy_from_slice(&entry.value.to_le_bytes());
+    data[44..76].copy_from_slice(&entry.recipient_pk_hash);
+    data[76..84].copy_from_slice(&entry.height.to_le_bytes());
+    BitcoinNodeHash::from(hash::utreexo_leaf(&data))
+}
+
+// ============================================================================
+// BFT Committee Quorum & Block Structures
+// ============================================================================
+
+/// Federated BFT Committee configuration (`N >= 4`, tolerance `f < N/3`, quorum `>= 2N/3 + 1`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitteeConfig {
+    pub members: Vec<MlDsaPublicKey>,
+    pub quorum_threshold: usize,
+}
+
+impl CommitteeConfig {
+    /// Creates a production BFT federated committee (`N >= 4`, quorum = `floor(2N/3) + 1`).
+    pub fn bft(members: Vec<MlDsaPublicKey>) -> Result<Self, DomainError> {
+        let n = members.len();
+        if n < 4 {
+            return Err(DomainError::InvalidCommitteeConfig(
+                "BFT committee requires at least 4 validators (N >= 4 for f < N/3)",
+            ));
+        }
+        if n > u16::MAX as usize {
+            return Err(DomainError::InvalidCommitteeConfig(
+                "committee exceeds u16::MAX members",
+            ));
+        }
+        let quorum_threshold = (2 * n) / 3 + 1;
+        Ok(Self {
+            members,
+            quorum_threshold,
+        })
+    }
+
+    /// Single-validator configuration for local dev/single-sequencer setups.
+    pub fn single_dev(member: MlDsaPublicKey) -> Self {
+        Self {
+            members: vec![member],
+            quorum_threshold: 1,
+        }
+    }
+
+    /// Open configuration (quorum 0) for isolated unit tests focusing on non-BFT rules.
+    pub fn open_test() -> Self {
+        Self {
+            members: Vec::new(),
+            quorum_threshold: 0,
+        }
+    }
+
+    pub fn is_enforced(&self) -> bool {
+        self.quorum_threshold > 0
+    }
+}
+
+/// Compact validator vote referencing the member by 2-byte committee index instead of repeating 1,952-byte PKs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidatorVote {
+    pub validator_index: u16,
+    pub signature: MlDsaSignature,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockHeader {
+    pub height: u64,
+    pub prev_block_hash: Hash256,
+    pub merkle_root: Hash256,
+    pub utreexo_root_hash: Hash256,
+    pub bitcoin_anchor_txid: Hash256,
+    /// Monotonic Bitcoin L1 height anchored by this L2 block (bounds deterministic Peg-In maturity & anti-replay).
+    pub l1_anchor_height: u64,
+    pub timestamp: u64,
+}
+
+impl BlockHeader {
+    /// Canonical domain-separated BLAKE3 hash of the block header.
+    pub fn hash(&self) -> Hash256 {
+        let mut buf = [0u8; 8 + 32 * 4 + 8 + 8];
+        buf[0..8].copy_from_slice(&self.height.to_le_bytes());
+        buf[8..40].copy_from_slice(&self.prev_block_hash);
+        buf[40..72].copy_from_slice(&self.merkle_root);
+        buf[72..104].copy_from_slice(&self.utreexo_root_hash);
+        buf[104..136].copy_from_slice(&self.bitcoin_anchor_txid);
+        buf[136..144].copy_from_slice(&self.l1_anchor_height.to_le_bytes());
+        buf[144..152].copy_from_slice(&self.timestamp.to_le_bytes());
+        hash::block_header(&buf)
+    }
+
+    /// Domain-separated digest signed by BFT committee validators.
+    pub fn vote_digest(&self) -> Hash256 {
+        hash::block_vote(&self.hash())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Block {
+    pub header: BlockHeader,
+    pub transactions: Vec<Transaction>,
+    /// BFT committee ML-DSA-65 votes over `header.vote_digest()`.
+    pub committee_votes: Vec<ValidatorVote>,
+}
+
+impl Block {
+    pub fn hash(&self) -> Hash256 {
+        self.header.hash()
+    }
+
+    /// Adds a BFT validator vote for `validator_index` using `seed`.
+    pub fn add_validator_vote(&mut self, validator_index: u16, seed: &MlDsaSecretSeed) {
+        let digest = self.header.vote_digest();
+        let signature = seed.sign(&digest);
+        self.committee_votes.push(ValidatorVote {
+            validator_index,
+            signature,
+        });
+    }
+}
+
+/// Complete self-contained block package allowing 100% stateless validation against a `Stump`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockPackage {
+    pub block: Block,
+    pub spent_utxos: Vec<SpentUtxo>,
+    pub proof_bytes: Vec<u8>,
+}
+
+/// Compact Block representation for P2P relay (avoids retransmitting 5.2 KB/input ML-DSA-65
+/// witnesses already present in peers' mempools).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompactBlock {
+    pub header: BlockHeader,
+    pub committee_votes: Vec<ValidatorVote>,
+    /// Short 8-byte IDs for every transaction in `block.transactions` (index-aligned).
+    pub short_txids: Vec<[u8; 8]>,
+    /// Transactions always sent inline (e.g., coinbase at index 0 and any peg-in txs).
+    pub prefilled_txs: Vec<(u32, Transaction)>,
+    pub spent_utxos: Vec<SpentUtxo>,
+    pub proof_bytes: Vec<u8>,
+}
+
+impl CompactBlock {
+    /// Converts a full [`BlockPackage`] into a [`CompactBlock`], prefilling coinbase/peg-in txs
+    /// and replacing mempool-propagated regular txs with 8-byte short IDs.
+    pub fn from_package(pkg: &BlockPackage) -> Result<Self, DomainError> {
+        let header_hash = pkg.block.header.hash();
+        let mut short_txids = Vec::with_capacity(pkg.block.transactions.len());
+        let mut prefilled_txs = Vec::new();
+
+        for (idx, tx) in pkg.block.transactions.iter().enumerate() {
+            let wtxid = tx.wtxid()?;
+            short_txids.push(hash::compact_short_id(&header_hash, &wtxid));
+            if tx.is_coinbase() || tx.is_pegin() {
+                prefilled_txs.push((idx as u32, tx.clone()));
+            }
+        }
+
+        Ok(Self {
+            header: pkg.block.header.clone(),
+            committee_votes: pkg.block.committee_votes.clone(),
+            short_txids,
+            prefilled_txs,
+            spent_utxos: pkg.spent_utxos.clone(),
+            proof_bytes: pkg.proof_bytes.clone(),
+        })
+    }
+}
+
+/// Persisted chain tip metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainTip {
+    pub height: u64,
+    pub tip_hash: Hash256,
+    pub tip_timestamp: u64,
+    pub l1_anchor_height: u64,
+}
+
+/// Reversible block state delta persisted to support atomic reorgs (`Stump::undo`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UndoData {
+    pub height: u64,
+    pub prev_tip: ChainTip,
+    pub prev_stump_bytes: Vec<u8>,
+    /// Historical UTXOs removed from storage by this block (to restore on rollback).
+    pub spent_utxos: Vec<SpentUtxo>,
+    /// Net newly created UTXOs inserted into storage by this block (to delete on rollback).
+    pub created_outpoints: Vec<OutPoint>,
+}
+
+/// Non-malleable binary Merkle root over transactions' `wtxid`s.
+/// Uses distinct BLAKE3 contexts for leaves vs. internal nodes and promotes odd trailing nodes
+/// rather than duplicating them (immune to CVE-2012-2459).
+pub fn compute_merkle_root(transactions: &[Transaction]) -> Result<Hash256, DomainError> {
+    if transactions.is_empty() {
+        return Ok([0u8; 32]);
+    }
+
+    let mut level: Vec<Hash256> = Vec::with_capacity(transactions.len());
+    for tx in transactions {
+        let wtxid = tx.wtxid()?;
+        level.push(hash::merkle_leaf(&wtxid));
+    }
+
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            if pair.len() == 2 {
+                next.push(hash::merkle_node(&pair[0], &pair[1]));
+            } else {
+                next.push(pair[0]);
+            }
+        }
+        level = next;
+    }
+
+    Ok(level[0])
+}
+
+/// Deterministic domain-separated commitment hash of a Utreexo `Stump`.
+pub fn compute_stump_hash(stump: &Stump) -> Result<Hash256, DomainError> {
+    let mut bytes = Vec::new();
+    stump
+        .serialize(&mut bytes)
+        .map_err(|e| DomainError::InvalidUtreexoProof(format!("{e:?}")))?;
+    Ok(hash::utreexo_stump(&bytes))
+}

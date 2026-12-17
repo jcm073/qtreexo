@@ -1,0 +1,175 @@
+# Topologia da Rede, Portas e Comunicação com o Banco de Dados (`blockchain`)
+
+Este documento detalha a topologia distribuída do projeto **`blockchain`**, como os nós **Bridge** e **Validator** conversam entre si, todas as portas e protocolos utilizados e como ocorre a comunicação interna com o banco de dados ACID embutido **`redb`**.
+
+---
+
+## 1. Topologia Geral da Rede
+
+O sistema adota uma topologia dual inspirada em Utreexo + BFT Federado:
+
+- **Bridge Node (`--mode bridge`)**: Mantém o acumulador completo (`MemForest`), índice $O(1)$ anti-DoS pré-assinatura, `UTXO_TABLE` para consultas de saldo e gera provas Utreexo + `spent_utxos` ao produzir blocos.
+- **Validator Node (`--mode validator`)**: Nó **100% *stateless*** que valida blocos apenas com o `Stump` Utreexo (kilobytes de RAM), quórum BFT ($N \ge 4$, verificação paralela via `rayon`) e `0` registros na `UTXO_TABLE`.
+- **Cliente / Wallet CLI**: Interage via API HTTP/JSON (`axum`) ou diretamente sobre o banco local quando offline, utilizando `wallet.key` cifrado com `Argon2id` + `ChaCha20-Poly1305`.
+
+```mermaid
+flowchart TD
+    Client["Cliente / Wallet CLI (ML-DSA-65 + ML-KEM-768)"]
+
+    subgraph BridgeNode["Bridge Node (--mode bridge)"]
+        BRPC["Axum HTTP/JSON RPC (TCP ex: 8080)"]
+        BP2P["libp2p Swarm (TCP ex: 9001 + UDP mDNS 5353)"]
+        BActor["NodeActor (Thread dedicada)"]
+        BDB[("redb Embutido (bridge.redb - SEM porta TCP)")]
+        BRPC -- "mpsc/oneshot" --> BActor
+        BP2P <-- "mpsc + broadcast" --> BActor
+        BActor -- "Transacao ACID in-process" --> BDB
+    end
+
+    subgraph ValNode1["Validator Node 1 (--mode validator - Stateless)"]
+        VRPC1["Axum HTTP/JSON RPC (TCP ex: 8081)"]
+        VP2P1["libp2p Swarm (TCP ex: 9002 + UDP mDNS 5353)"]
+        VActor1["NodeActor (Thread dedicada)"]
+        VDB1[("redb Embutido (val1.redb - UTXO_TABLE = 0)")]
+        VRPC1 -- "mpsc/oneshot" --> VActor1
+        VP2P1 <-- "mpsc + broadcast" --> VActor1
+        VActor1 -- "Transacao ACID in-process" --> VDB1
+    end
+
+    subgraph ValNode2["Validator Node 2..N (--mode validator - Stateless)"]
+        VP2P2["libp2p Swarm (TCP ex: 9003 + UDP mDNS 5353)"]
+        VActor2["NodeActor (Thread dedicada)"]
+        VDB2[("redb Embutido (valN.redb - UTXO_TABLE = 0)")]
+        VP2P2 <-- "mpsc + broadcast" --> VActor2
+        VActor2 -- "Transacao ACID in-process" --> VDB2
+    end
+
+    Client -- "HTTP/JSON (POST /tx ou /tx/sealed)" --> BRPC
+    Client -- "HTTP/JSON (GET /health, /blocks)" --> VRPC1
+    BP2P <-- "Gossipsub + zstd + CompactBlock (TCP Noise/Yamux)" --> VP2P1
+    BP2P <-- "Gossipsub + zstd + CompactBlock (TCP Noise/Yamux)" --> VP2P2
+    VP2P1 <-- "Gossipsub + zstd + Sync (TCP Noise/Yamux)" --> VP2P2
+```
+
+---
+
+## 2. Portas, Protocolos e Tópicos de Rede
+
+Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis via CLI em [src/main.rs](file:///home/jc/Projetos/Rust/blockchain/src/main.rs). Abaixo estão os padrões do código e a convenção recomendada para operação multi-nó:
+
+| Serviço / Camada | Protocolo / Transporte | Porta Padrão / Configurável | Flag CLI | Finalidade |
+| :--- | :--- | :--- | :--- | :--- |
+| **P2P Swarm (`libp2p`)** | `TCP` + `Noise` + `Yamux` + `Gossipsub` | `/ip4/0.0.0.0/tcp/0` (efêmera se omitida); recomendado **`9001`..`900N`** | `--p2p-listen` / `--bootstrap-peer` | Propagação de transações, `CompactBlock` Relay, recuperação de txs faltantes e sync de blocos |
+| **Descoberta LAN (`mDNS`)** | `UDP` Multicast (`224.0.0.251` / `ff02::fb`) | **`5353/UDP`** (padrão `libp2p::mdns`) | Automática quando P2P está ativo | Descoberta zero-config de peers na mesma rede local (opcional em WAN, onde se usa `--bootstrap-peer`) |
+| **API HTTP/JSON (`axum`)** | `TCP` / `HTTP/1.1` + `JSON` | Desativada por padrão; recomendado **`8080`** (Bridge), **`8081`+** (Validators) | `--rpc-listen` | Consulta de estado (`/health`, `/blocks/{height}`, `/address/{pk}/balance`, `/mempool`) e envio de txs (`/tx`, `/kem/pubkey`, `/tx/sealed`) |
+| **Banco de Dados (`redb`)** | **Embutido (*in-process*, arquivo local)** | **Nenhuma porta de rede** (sem socket TCP/UDP) | `--db-path` | Persistência ACID Copy-on-Write direta em arquivo local com lock exclusivo do processo |
+
+### Tópicos `Gossipsub` e Framing (`zstd` + `postcard`)
+
+Definidos em [src/adapters/p2p_network.rs](file:///home/jc/Projetos/Rust/blockchain/src/adapters/p2p_network.rs):
+
+| Tópico `Gossipsub` | Mensagens (`WireMessage`) | Proteção & Compressão |
+| :--- | :--- | :--- |
+| `blockchain/tx/v1` | `NewTransaction(Transaction)`, `Sealed(PqSealedEnvelope)` | `postcard` → `zstd` (nível 3); descompressão em streaming com teto rígido de **4 MiB** anti-zip-bomb |
+| `blockchain/blocks/v1` | `CompactBlock(CompactBlock)`, `FullBlock(BlockPackage)` | `CompactBlock` envia apenas *short txids* de 8 bytes (evita retransmitir witnesses `ML-DSA-65` de 5.261 B/input, reduzindo banda em **>90%**) |
+| `blockchain/sync/v1` | `GetBlockTxs`, `BlockTxs`, `SyncRequest`, `SyncResponse` | Deduplicação por `MessageId = BLAKE3(payload)` + `ValidationMode::Strict` assinado pelo `PeerId` |
+
+> **Sigilo Pós-Quântico na Camada de Aplicação:**
+> Embora o transporte `libp2p-noise` utilize X25519 clássico, cargas sensíveis podem trafegar encapsuladas em `WireMessage::Sealed(PqSealedEnvelope)` (no P2P) e `POST /tx/sealed` (no RPC) usando **ML-KEM-768 (FIPS 203) + BLAKE3-KDF (256 bits) + ChaCha20-Poly1305 (RFC 8439)**.
+
+---
+
+## 3. Fluxo de Conversa entre Nós (Sequência Completa)
+
+```mermaid
+sequenceDiagram
+    participant C as Cliente / Wallet
+    participant B as Bridge Node (RPC:8080 / P2P:9001)
+    participant V as Validator Node (P2P:9002 / Stateless)
+
+    Note over C,B: 1. Submissao privada pos-quantica
+    C->>B: GET /kem/pubkey (HTTP TCP 8080)
+    B-->>C: ML-KEM-768 Public Key
+    C->>B: POST /tx/sealed (PqSealedEnvelope: ML-KEM-768 + ChaCha20Poly1305)
+    B->>B: Decapsula + Filtro anti-DoS O(1) + Verifica ML-DSA-65 + Insere Mempool
+    B-->>C: 200 OK { txid }
+
+    Note over B,V: 2. Propagacao da transacao na rede P2P
+    B->>V: Gossipsub [blockchain/tx/v1] NewTransaction (zstd)
+    V->>V: Armazena tx na mempool de relay (para CompactBlock)
+
+    Note over B,V: 3. Producao de bloco + CompactBlock Relay
+    B->>B: Monta bloco + Prova Utreexo (MemForest) + Quorum BFT + Commit ACID redb
+    B->>V: Gossipsub [blockchain/blocks/v1] CompactBlock (short_txids 8B + spent_utxos + proof_bytes)
+    V->>V: Reconstroi bloco usando txs ja em cache na mempool
+
+    alt Alguma transacao faltou na mempool do Validator
+        V->>B: Gossipsub [blockchain/sync/v1] GetBlockTxs { block_hash, missing_indices }
+        B->>V: Gossipsub [blockchain/sync/v1] BlockTxs { block_hash, txs }
+    end
+
+    V->>V: StumpValidator stateless (rayon BFT + ML-DSA-65 + Stump::modify)
+    V->>V: Commit ACID no redb (UTXO_TABLE permanece vazia = 0 linhas)
+
+    Note over B,V: 4. Catch-up automatico se Validator estiver atrasado
+    opt Altura recebida > altura local + 1
+        V->>B: Gossipsub [blockchain/sync/v1] SyncRequest { from_height, max_blocks: 64 }
+        B->>V: Gossipsub [blockchain/sync/v1] SyncResponse { blocks: Vec<BlockPackage> }
+    end
+```
+
+---
+
+## 4. Comunicação Interna e Arquitetura do Banco de Dados (`redb`)
+
+Diferente de bancos cliente-servidor (PostgreSQL/MySQL), o **`redb` roda embutido no mesmo processo do nó**, sem tráfego de rede e sem driver TCP.
+
+### 4.1. Isolamento por Padrão Actor (`NodeActor` + `NodeHandle`)
+
+Para lidar com concorrência assíncrona (`tokio`) sem locks bloqueantes e respeitar o fato de o `MemForest` (`rustreexo`) ser `!Send`, **apenas a thread dedicada `"blockchain-actor"` acessa o `RedbStore` diretamente** ([src/adapters/node_actor.rs](file:///home/jc/Projetos/Rust/blockchain/src/adapters/node_actor.rs)):
+
+```mermaid
+flowchart LR
+    RPC["Axum Handlers (Tokio Multi-Thread)"] -- "NodeHandle (Clone+Send+Sync)" --> Ch["mpsc::channel(256) (NodeCommand + oneshot reply)"]
+    P2P["libp2p Swarm Task (Tokio)"] -- "NodeHandle" --> Ch
+    CLI["Comandos CLI (mine / send / balance)"] -- "NodeHandle" --> Ch
+
+    Ch --> Actor["Thread 'blockchain-actor' (Dona exclusiva de RedbStore + Mempool + BridgeService)"]
+    Actor -- "broadcast::channel(256) (NodeEvent)" --> P2P
+    Actor -- "trait StateRepository (ACID)" --> Redb["RedbStore (src/adapters/redb_store.rs)"]
+    Redb -- "File I/O + Lock exclusivo" --> Disk[("Arquivo .redb em disco")]
+```
+
+**Garantias desse desenho:**
+1. **Linearizabilidade total**: `apply_package`, `produce_block`, `submit_transaction` e `rollback_tip` executam em ordem estrita, sem *race conditions* entre P2P e RPC.
+2. **Shutdown gracioso determinístico**: `handle.shutdown().await` só retorna **após** a thread do `NodeActor` dropar o `RedbStore` e liberar o *file lock* do `redb` (evitando `DatabaseAlreadyOpen` em reinícios rápidos).
+3. **Strong exception safety**: toda a validação do `StumpValidator` (`domain/state.rs`) e a pré-serialização do `RedbStore` ocorrem em memória **antes** de `commit()` — se qualquer regra falhar, nada é gravado em disco nem alterado na memória.
+
+### 4.2. Esquema das Tabelas `redb` e Atomicidade
+
+Definidas em [src/adapters/redb_store.rs](file:///home/jc/Projetos/Rust/blockchain/src/adapters/redb_store.rs):
+
+| Tabela `redb` | Chave → Valor | Modo `Bridge` | Modo `Validator` (*Stateless*) | Uso |
+| :--- | :--- | :---: | :---: | :--- |
+| `blocks` | `u64 (height)` → `postcard(BlockPackage)` | Gravada | Gravada | Histórico de blocos completos com `spent_utxos` e `proof_bytes` (serve `SyncResponse` e `GET /blocks/{height}`) |
+| `undo` | `u64 (height)` → `postcard(UndoData)` | Gravada (janela 128) | Gravada (janela 128) | Snapshot reversível (`prev_tip`, `prev_stump_bytes`, `spent_utxos`, `created_outpoints`) podado automaticamente (`MAX_UNDO_HISTORY = 128`) |
+| `forest_checkpoints` | `u64 (height)` → `bytes(MemForest)` | Checkpoints a cada 32 blocos + shutdown | Não usada | Checkpoints periódicos auto-recuperáveis com replay rápido (< 32 blocos) em boot/rollback |
+| `utxos` | `postcard(OutPoint)` → `postcard(UtxoEntry)` | **Populada** | **Vazia (0 linhas)** | Índice primário de UTXOs vivos no Bridge |
+| `address_utxos` | `pk_hash (32B) \|\| txid (32B) \|\| vout_be (4B)` → `&[]` | **Populada** | **Vazia (0 linhas)** | Índice secundário B-tree para `/balance` e `send` em **$O(\log N + k)$** |
+| `meta` | `&str` → `bytes` (`tip`, `stump`, `committee`) | `tip`, `stump`, `committee` | `tip`, `stump`, `committee` | Metadados de ponta da cadeia, raízes Utreexo e configuração do comitê BFT |
+
+### 4.3. Ciclo de Transação ACID por Bloco
+
+- **Aplicação (`commit_block_atomic`)**: abre **1 única transação `db.begin_write()`**, atualiza simultaneamente `blocks`, `undo`, `utxos` (apenas no Bridge), `forest_undo`/`meta.forest` (apenas no Bridge), `meta.stump` e `meta.tip`, e executa `write_txn.commit()`.
+- **Rollback de Reorg (`rollback_tip_atomic`)**: em **1 única transação `db.begin_write()`**, remove `blocks[h]`, `undo[h]` e `forest_undo[h]`, desfaz o delta em `utxos` (no Bridge), restaura `meta.tip`, `meta.stump` e `meta.forest` para `h - 1`.
+
+---
+
+## 5. Regras de Firewall Recomendadas (Deploy Multi-Nó / VMs)
+
+| Direção | Porta | Protocolo | Origem / Destino | Observação |
+| :--- | :---: | :---: | :--- | :--- |
+| **Inbound / Outbound** | `9001` (ou porta `--p2p-listen`) | TCP | Outros nós da rede (`Bridge` / `Validators`) | Comunicação `libp2p` (`Noise` + `Yamux` + `Gossipsub`) |
+| **LAN apenas** | `5353` | UDP | Rede local (multicast) | Opcional; em nuvem/WAN use `--bootstrap-peer` |
+| **Inbound (restrito)** | `8080` (ou porta `--rpc-listen`) | TCP | Clientes autorizados / Reverse Proxy TLS | Recomenda-se `127.0.0.1:8080` atrás de Nginx/Caddy com TLS em produção |
+| **Nenhuma** | — | — | — | `redb` é local em disco (proteger permissões do arquivo `.redb` e do `wallet.key` com `chmod 600`) |

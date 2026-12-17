@@ -1,0 +1,83 @@
+use crate::domain::crypto::Hash256;
+use crate::domain::model::{
+    BlockPackage, ChainTip, CommitteeConfig, OutPoint, UndoData, UtxoEntry,
+};
+use rustreexo::stump::Stump;
+use thiserror::Error;
+
+/// Sliding window of reversible blocks retained in `UNDO_TABLE` for reorg handling.
+pub const MAX_UNDO_HISTORY: u64 = 128;
+
+/// Interval (in blocks) between full Utreexo `MemForest` disk checkpoints in Bridge mode.
+pub const FOREST_CHECKPOINT_INTERVAL: u64 = 32;
+
+#[derive(Debug, Error)]
+pub enum RepositoryError {
+    #[error("storage backend error: {0}")]
+    Backend(String),
+    #[error("serialization error: {0}")]
+    Serialization(String),
+    #[error("utreexo stump serialization error: {0}")]
+    Stump(String),
+    #[error("no undo data available for block height {0} (pruned or missing)")]
+    UndoNotFound(u64),
+    #[error("cannot rollback genesis block (height 0)")]
+    CannotRollbackGenesis,
+}
+
+/// Atomic state transition committed in a single ACID transaction.
+pub struct AtomicBlockCommit<'a> {
+    pub height: u64,
+    pub tip: &'a ChainTip,
+    pub package: &'a BlockPackage,
+    pub added_utxos: &'a [(OutPoint, UtxoEntry)],
+    pub removed_utxos: &'a [OutPoint],
+    pub stump: &'a Stump,
+    pub undo_data: &'a UndoData,
+    /// When `false` (Validator stateless mode), `UTXO_TABLE` and `ADDRESS_UTXO_TABLE` remain empty.
+    pub persist_utxo_index: bool,
+    /// Optional periodic serialized bridge forest checkpoint (`Some` every `FOREST_CHECKPOINT_INTERVAL` blocks).
+    pub forest_checkpoint_bytes: Option<&'a [u8]>,
+}
+
+/// Hexagonal storage port abstracting ACID persistence, O(log N) address UTXO index,
+/// periodic bridge checkpoints, and bounded UndoData reorgs.
+pub trait StateRepository {
+    fn commit_block_atomic(&self, commit: &AtomicBlockCommit<'_>) -> Result<(), RepositoryError>;
+
+    /// Atomically rolls back the current tip block using its persisted [`UndoData`],
+    /// returning the restored `(ChainTip, Stump, UndoData)`.
+    fn rollback_tip_atomic(
+        &self,
+        restore_utxo_index: bool,
+    ) -> Result<(ChainTip, Stump, UndoData), RepositoryError>;
+
+    fn load_tip(&self) -> Result<ChainTip, RepositoryError>;
+    fn load_stump(&self) -> Result<Stump, RepositoryError>;
+    fn load_committee(&self) -> Result<Option<CommitteeConfig>, RepositoryError>;
+    fn save_committee(&self, committee: &CommitteeConfig) -> Result<(), RepositoryError>;
+
+    fn get_block_package(&self, height: u64) -> Result<Option<BlockPackage>, RepositoryError>;
+    fn get_undo_data(&self, height: u64) -> Result<Option<UndoData>, RepositoryError>;
+
+    fn get_utxo(&self, outpoint: &OutPoint) -> Result<Option<UtxoEntry>, RepositoryError>;
+    fn utxo_count(&self) -> Result<u64, RepositoryError>;
+    fn all_utxos(&self) -> Result<Vec<(OutPoint, UtxoEntry)>, RepositoryError>;
+    fn get_utxos_by_pk_hash(
+        &self,
+        pk_hash: &Hash256,
+    ) -> Result<Vec<(OutPoint, UtxoEntry)>, RepositoryError>;
+
+    /// Persists an explicit bridge `MemForest` checkpoint at `height` (e.g. on graceful shutdown).
+    fn save_forest_checkpoint(
+        &self,
+        height: u64,
+        forest_bytes: &[u8],
+    ) -> Result<(), RepositoryError>;
+
+    /// Finds the highest persisted bridge `MemForest` checkpoint with `cp_height <= target_height`.
+    fn load_latest_forest_checkpoint_at_or_below(
+        &self,
+        target_height: u64,
+    ) -> Result<Option<(u64, Vec<u8>)>, RepositoryError>;
+}

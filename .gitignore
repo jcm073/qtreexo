@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target
+
+# Local redb database files
+*.redb
+/pql2_db*
+
+# Local wallet keystores & secret keys (never commit!)
+*.key
+*.pem
+*.seed
+
+# OS / Editor files
+.DS_Store
+*.swp
+*~

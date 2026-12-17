@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "skills": {
+    "rust-skills": {
+      "version": "1.0.2",
+      "installedAt": "2026-12-17T12:58:46.689Z",
+      "platform": "zed"
+    },
+    "wshobson-agents-rust-async-patterns": {
+      "version": "1.0.0",
+      "installedAt": "2026-12-17T13:00:00.112Z",
+      "platform": "zed",
+      "contentHash": "204279434740b818756e4806ea2ad1e4af2965abf1c18c3c3b5879c1df001fde"
+    },
+    "beagle-rust-testing-code-review": {
+      "version": "1.0.0",
+      "installedAt": "2026-12-17T13:01:05.343Z",
+      "platform": "zed"
+    },
+    "claude-night-market-rust-review-playbook": {
+      "version": "1.0.1",
+      "installedAt": "2026-12-17T13:12:03.364Z",
+      "platform": "zed"
+    }
+  }
+}
