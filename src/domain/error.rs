@@ -64,6 +64,21 @@ pub enum DomainError {
     ZeroAmountNotAllowed { tx_index: usize, out_index: usize },
     #[error("standard transaction {tx_index} cannot mint Bitcoin L1 Peg-In outputs")]
     UnauthorizedPegInMint { tx_index: usize },
+    #[error("invalid Bitcoin L1 Peg-Out output in tx {tx_index} output {out_index}: {reason}")]
+    InvalidPegOutOutput {
+        tx_index: usize,
+        out_index: usize,
+        reason: &'static str,
+    },
+    #[error(
+        "Peg-Out output amount {value} sats in tx {tx_index} output {out_index} is below dust minimum {minimum} sats"
+    )]
+    PegOutBelowMinimum {
+        tx_index: usize,
+        out_index: usize,
+        value: u64,
+        minimum: u64,
+    },
     #[error(
         "L1 Peg-In output in tx {tx_index} has only {confirmations} confirmations (minimum required: {required})"
     )]
@@ -139,6 +154,10 @@ pub enum DomainError {
     TimestampRegression { previous: u64, actual: u64 },
     #[error("merkle root mismatch: expected {expected}, got {actual}")]
     MerkleRootMismatch { expected: String, actual: String },
+    #[error("invalid Merkle inclusion proof")]
+    InvalidMerkleProof,
+    #[error("invalid Peg-Out burn proof: {0}")]
+    InvalidPegOutProof(&'static str),
     #[error("utreexo root hash mismatch: expected {expected}, got {actual}")]
     UtreexoRootMismatch { expected: String, actual: String },
     #[error("invalid Utreexo inclusion proof or accumulator update failed: {0}")]

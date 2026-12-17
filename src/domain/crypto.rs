@@ -40,6 +40,9 @@ const CTX_MERKLE_NODE: &str = "blockchain v1 merkle-node";
 const CTX_UTREEXO_STUMP: &str = "blockchain v1 utreexo-stump";
 const CTX_COMPACT_SHORT_ID: &str = "blockchain v1 compact-block-short-txid";
 const CTX_MLKEM_ENVELOPE: &str = "blockchain v1 ml-kem-768 chacha20poly1305 envelope";
+const CTX_PEGOUT_BURN: &str = "blockchain v1 pegout-burn-address";
+const CTX_PEGOUT_RECEIPT: &str = "blockchain v1 pegout-receipt";
+const CTX_L1_ANCHOR_COMMITMENT: &str = "blockchain v1 l1-taproot-anchor";
 
 /// Native `blake3::derive_key` domain-separated hashing helpers.
 pub mod hash {
@@ -155,6 +158,24 @@ pub mod hash {
     #[inline]
     pub fn raw(data: &[u8]) -> Hash256 {
         blake3::hash(data).into()
+    }
+
+    #[inline]
+    pub fn pegout_burn(l1_script_pubkey: &[u8], forced_exit: bool) -> Hash256 {
+        let mut buf = Vec::with_capacity(1 + l1_script_pubkey.len());
+        buf.push(u8::from(forced_exit));
+        buf.extend_from_slice(l1_script_pubkey);
+        blake3::derive_key(CTX_PEGOUT_BURN, &buf)
+    }
+
+    #[inline]
+    pub fn pegout_receipt(data: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_PEGOUT_RECEIPT, data)
+    }
+
+    #[inline]
+    pub fn l1_anchor_commitment(data: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_L1_ANCHOR_COMMITMENT, data)
     }
 }
 

@@ -13,8 +13,8 @@
 | **Hashing & Anti-Replay** | `blake3::derive_key` com contextos de domínio dedicados, `TxBody` separado de `InputWitness` (`txid` não-maleável), `wtxid`, `version`, `chain_id`, sighash estilo BIP-143 e Merkle root imune a CVE-2012-2459 |
 | **Escalabilidade de Estado (Utreexo)** | **Validator Node** 100% *stateless* (`Stump` em KB, `0` registros na `UTXO_TABLE`) + **Bridge Node** (`MemForest` persistido atomicamente + filtro anti-DoS $O(1)$ pré-assinatura + `Batch Proof Cache`) |
 | **Consenso & Performance** | **Protocolo BFT Distribuído ao Vivo** ($N \ge 4$, $f < N/3$, quórum $\ge \lfloor 2N/3 \rfloor + 1$): `Propose → Prevote → Precommit`, rotação *round-robin*, *locking/unlocking* estilo Tendermint, *view-change* exponencial, `EquivocationEvidence` e verificação paralela via **`rayon`** |
-| **Persistência ACID & Reorgs** | **`redb`** Copy-on-Write em transação atômica única por bloco + **`UndoData`** com poda deslizante (`MAX_UNDO_HISTORY = 128`), índice **`ADDRESS_UTXO_TABLE`** ($O(\log N + k)$) e checkpoints periódicos de `MemForest` (`FOREST_CHECKPOINT_INTERVAL = 32` + flush no shutdown) |
-| **Segurança Peg-In Bitcoin L1** | **`MIN_L1_CONFIRMATIONS = 6`**, anti-replay *cross-block* *stateless* via `l1_anchor_height` monotônico (`StaleOrReplayedPegInOrigin`), detecção de `(l1_txid, l1_vout)` e limites anti-DoS (`MAX_TXS_PER_BLOCK = 2048`, `MAX_INPUTS_PER_TX = 256`, `MAX_OUTPUTS_PER_TX = 256`, `MAX_INPUTS_PER_BLOCK = 4000`) |
+| **Persistência ACID & Reorgs** | **`redb`** Copy-on-Write em transação atômica única por bloco + **`UndoData`** com poda deslizante (`MAX_UNDO_HISTORY = 128`), índice **`ADDRESS_UTXO_TABLE`** ($O(\log N + k)$), checkpoints periódicos de `MemForest` (`FOREST_CHECKPOINT_INTERVAL = 32`) e tabelas `pegouts` e `l1_anchors` com rollback ACID |
+| **Liquidação Bitcoin L1 (Peg-In, Peg-Out & Taproot)** | **`BitcoinEsploraSettlement`** (`rust-bitcoin` + `esplora-client`), auto-descoberta de depósitos `OP_RETURN "QPI1"` com `MIN_L1_CONFIRMATIONS = 6`, anti-replay *stateless* via `l1_anchor_height`, **`TxOut::pegout`** (queima permanente fora do Utreexo, `MIN_PEGOUT_SATS = 546`), **`PegOutBurnProof`** (Merkle + BFT), **`TaprootVault`** (`key-path` + *Forced Exit* `OP_CSV` 144 blocos), ancoragem **BIP-341** (`L2AnchorCommitment`) e limites anti-DoS (`MAX_TXS_PER_BLOCK = 2048`, `MAX_INPUTS_PER_BLOCK = 4000`) |
 | **Rede P2P** | **`libp2p`** (`tcp` + `noise` + `yamux` + `gossipsub` + `mdns` + `request_response` unicast `/qtreexo/sync/1.0.0`), tópico BFT `blockchain/bft/v1`, `PeerId` Ed25519 persistente (`--p2p-key`, `0o600`), **`CompactBlock` Relay** (short txids 8 B, cache limitado `MAX_PENDING_COMPACT_BLOCKS = 16`) e `zstd` streaming anti-zip-bomb (4 MiB) |
 | **Keystore Local CLI** | `wallet.key` cifrado com **`Argon2id` (64 MiB, 3 iterações, 1 thread)** + **`ChaCha20-Poly1305`** (parâmetros vinculados no AAD, isolado fora do consenso) |
 
@@ -27,7 +27,8 @@ src/
 ├── domain/                 # Núcleo 100% puro (zero I/O, determinístico)
 │   ├── error.rs            # DomainError tipado (thiserror)
 │   ├── crypto.rs           # ML-DSA-65 ([u8; N]), ML-KEM-768, ChaCha20-Poly1305, BLAKE3 derive_key
-│   ├── model.rs            # TxBody, InputWitness, BitcoinL1Origin, BFT Block, CompactBlock, UndoData
+│   ├── model.rs            # TxBody, InputWitness, BitcoinL1Origin, BitcoinL1PegOut, MerkleInclusionProof, Block
+│   ├── l1.rs               # PegOutReceipt, PegOutBurnProof, L2AnchorCommitment, L1AnchorRecord
 │   ├── state.rs            # StumpValidator 100% stateless + verificação paralela via rayon
 │   └── bft.rs              # Máquina de estados BFT pura (Propose/Prevote/Precommit, locking, equivocação)
 ├── ports/                  # Contratos (Traits de entrada/saída)
@@ -35,10 +36,11 @@ src/
 │   ├── proof_provider.rs   # Trait ProofService (filtro O(1) + Batch Proof Cache)
 │   └── settlement.rs       # Trait L1Settlement (observação Bitcoin L1)
 ├── adapters/               # Infraestrutura concreta
-│   ├── redb_store.rs       # Persistência ACID em redb (blocks, undo, forest_checkpoints, utxos, address_utxos, meta)
+│   ├── redb_store.rs       # Persistência ACID em redb (blocks, undo, forest_checkpoints, utxos, address_utxos, pegouts, l1_anchors, meta)
 │   ├── bridge_service.rs   # Bridge Utreexo (MemForest + filtro anti-DoS O(1) + Batch Proof Cache)
 │   ├── mempool.rs          # Mempool ordenada por fee/byte + reconstrução de CompactBlock
-│   ├── l1_settlement.rs    # Adaptador L1 local (pronto para rust-bitcoin / bdk_esplora)
+│   ├── bitcoin_taproot.rs  # Motor Taproot BIP-341 (TaprootVault key-path + OP_CSV Forced Exit + âncoras Schnorr)
+│   ├── l1_settlement.rs    # BitcoinEsploraSettlement (rust-bitcoin + esplora-client) + StaticL1Settlement
 │   ├── node_actor.rs       # NodeActor em thread dedicada + NodeHandle (Clone + Send + Sync)
 │   ├── bft_driver.rs       # Driver assíncrono BFT (rodadas temporizadas, view-change exponencial, sync catch-up)
 │   ├── p2p_network.rs      # libp2p (Gossipsub + request_response unicast /qtreexo/sync/1.0.0 + PeerId persistente + CompactBlock + zstd)
@@ -118,6 +120,37 @@ cargo run -- start \
   --block-interval-ms 2000 \
   --bft-timeout-ms 3000 \
   --reward-to <VAL0_PK_HASH_HEX>
+
+# Nó Bridge conectado ao Bitcoin L1 Signet via Esplora (auto Peg-In + ancoragem Taproot a cada 10 blocos)
+cargo run -- start \
+  --mode bridge \
+  --db-path ./pql2_bridge.redb \
+  --rpc-listen 127.0.0.1:8080 \
+  --btc-network signet \
+  --esplora-url https://mempool.space/signet/api \
+  --l1-vault-address tb1p... \
+  --l1-anchor-sk <L1_SECP256K1_32B_HEX> \
+  --l1-anchor-interval 10
+```
+
+### 5. Liquidação Bitcoin L1: Peg-Out, Prova de Queima & Âncora Taproot (`anchor-l1`)
+```bash
+# Submete transação Peg-Out burn na L2 para endereço Bitcoin destino (opcional: --forced-exit)
+cargo run -- peg-out \
+  --db-path ./pql2_bridge.redb \
+  --wallet alice.key \
+  --password "sua-senha-forte" \
+  --btc-address tb1p... \
+  --btc-network signet \
+  --amount 60000 \
+  --fee 1000 \
+  --mine-now
+
+# Exporta a prova criptográfica autossuficiente (Merkle + quórum BFT) do Peg-Out
+cargo run -- peg-out-proof --db-path ./pql2_bridge.redb --txid <L2_TXID_HEX> --vout 0
+
+# Inspeciona o compromisso Taproot BIP-341 sem transmitir (--dry-run)
+cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network signet --l1-anchor-sk <L1_SK_HEX> --dry-run
 ```
 
 ---
@@ -126,13 +159,17 @@ cargo run -- start \
 
 | Método & Rota | Descrição |
 | :--- | :--- |
-| `GET /health` | Status do nó (`mode`, `chain_id`, `height`, `tip_hash`, `utxo_count`, `mempool_size`, `committee_quorum`) |
+| `GET /health` | Status do nó (`mode`, `chain_id`, `height`, `tip_hash`, `utxo_count`, `mempool_size`, `committee_quorum`, `l1_anchor_height`, `latest_bitcoin_anchor_txid`) |
 | `GET /blocks/{height}` | Retorna o bloco e seu hash canônico |
 | `GET /address/{pk_hash}/balance` | Saldo total e lista de UTXOs (em nós `bridge`) |
 | `GET /mempool` | Contagem, taxas acumuladas e `txids` ordenados por fee rate |
 | `POST /tx` | Submete transação (`{"tx_hex": "..."}`) para validação na mempool e propagação P2P |
 | `GET /kem/pubkey` | Retorna a chave pública **ML-KEM-768** do nó (`ML-KEM-768+BLAKE3-KDF+ChaCha20Poly1305`) |
 | `POST /tx/sealed` | Recebe envelope cifrado `PqSealedEnvelope` (`{"envelope_hex": "..."}`), decapsula em memória e submete a transação |
+| `GET /l1/pegouts` | Lista os recibos de queima Peg-Out (`PegOutReceipt`) persistidos |
+| `GET /l1/pegouts/{txid}/{vout}/proof` | Exporta a prova criptográfica `PegOutBurnProof` (Merkle + quórum BFT) |
+| `GET /l1/anchors` | Lista os registros de ancoragem Taproot L1 (`L1AnchorRecord`) persistidos |
+| `POST /l1/anchor` | Assina e transmite âncora **BIP-341 Taproot** da ponta atual via Esplora (`503` se L1 não configurada) |
 
 ---
 
@@ -142,7 +179,7 @@ cargo run -- start \
 # Lint estrito (zero warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Suíte completa: testes unitários, BFT distribuído, integração P2P/RPC e proptest (25 testes)
+# Suíte completa: testes unitários, BFT distribuído, L1/Taproot/Esplora, P2P/RPC e proptest (29 testes)
 cargo test
 
 # Auditoria contínua de vulnerabilidades (RustSec)

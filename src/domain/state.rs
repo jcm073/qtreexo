@@ -1,5 +1,6 @@
 use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSignature};
 use crate::domain::error::DomainError;
+use crate::domain::l1::PegOutReceipt;
 use crate::domain::model::{
     Block, BlockHeader, ChainTip, CommitteeConfig, MAX_INPUTS_PER_BLOCK, MAX_INPUTS_PER_TX,
     MAX_OUTPUTS_PER_TX, MAX_TXS_PER_BLOCK, MIN_L1_CONFIRMATIONS, OutPoint, PROTOCOL_VERSION,
@@ -20,6 +21,7 @@ pub struct ValidatedBlockTransition {
     pub removed_utxos: Vec<OutPoint>,
     pub utreexo_adds: Vec<BitcoinNodeHash>,
     pub utreexo_spends: Vec<BitcoinNodeHash>,
+    pub pegout_receipts: Vec<PegOutReceipt>,
     pub undo_data: UndoData,
 }
 
@@ -140,6 +142,9 @@ impl StumpValidator {
         for (out_index, out) in tx.body.outputs.iter().enumerate() {
             if out.origin_l1.is_some() {
                 return Err(DomainError::UnauthorizedPegInMint { tx_index: 0 });
+            }
+            if out.is_pegout() {
+                out.validate_pegout_output(0, out_index)?;
             }
             if out.value == 0 {
                 return Err(DomainError::ZeroAmountNotAllowed {
@@ -305,6 +310,8 @@ impl StumpValidator {
         let mut total_fees: u64 = 0;
         let mut total_block_inputs: usize = 0;
         let mut coinbase_value: Option<u64> = None;
+        let mut pegout_receipts: Vec<PegOutReceipt> = Vec::new();
+        let block_hash = block.hash();
 
         for (tx_index, tx) in block.transactions.iter().enumerate() {
             if tx.body.version != PROTOCOL_VERSION {
@@ -380,8 +387,17 @@ impl StumpValidator {
                         reason: "coinbase_height must match block height",
                     });
                 }
-                if tx.body.outputs.iter().any(|o| o.origin_l1.is_some()) {
-                    return Err(DomainError::UnauthorizedPegInMint { tx_index });
+                for (out_index, out) in tx.body.outputs.iter().enumerate() {
+                    if out.origin_l1.is_some() {
+                        return Err(DomainError::UnauthorizedPegInMint { tx_index });
+                    }
+                    if out.is_pegout() {
+                        return Err(DomainError::InvalidPegOutOutput {
+                            tx_index,
+                            out_index,
+                            reason: "coinbase cannot create peg-out burn output",
+                        });
+                    }
                 }
                 coinbase_value = Some(output_sum);
             } else if tx.body.inputs.is_empty() {
@@ -394,7 +410,14 @@ impl StumpValidator {
                         witnesses: tx.witnesses.len(),
                     });
                 }
-                for out in &tx.body.outputs {
+                for (out_index, out) in tx.body.outputs.iter().enumerate() {
+                    if out.is_pegout() {
+                        return Err(DomainError::InvalidPegOutOutput {
+                            tx_index,
+                            out_index,
+                            reason: "peg-in transaction cannot create peg-out burn output",
+                        });
+                    }
                     let origin = out
                         .origin_l1
                         .as_ref()
@@ -440,8 +463,13 @@ impl StumpValidator {
                         witnesses: tx.witnesses.len(),
                     });
                 }
-                if tx.body.outputs.iter().any(|o| o.origin_l1.is_some()) {
-                    return Err(DomainError::UnauthorizedPegInMint { tx_index });
+                for (out_index, out) in tx.body.outputs.iter().enumerate() {
+                    if out.origin_l1.is_some() {
+                        return Err(DomainError::UnauthorizedPegInMint { tx_index });
+                    }
+                    if out.is_pegout() {
+                        out.validate_pegout_output(tx_index, out_index)?;
+                    }
                 }
 
                 let mut input_sum: u64 = 0;
@@ -502,8 +530,20 @@ impl StumpValidator {
                     .ok_or(DomainError::ArithmeticOverflow)?;
             }
 
-            // Stage newly created outputs.
+            // Stage newly created outputs (or emit Peg-Out burn receipts outside Utreexo).
             for (vout, out) in tx.body.outputs.iter().enumerate() {
+                if let Some(ref pegout) = out.pegout_l1 {
+                    pegout_receipts.push(PegOutReceipt {
+                        l2_txid: txid,
+                        l2_vout: vout as u32,
+                        l2_block_height: block.header.height,
+                        l2_block_hash: block_hash,
+                        amount_sats: out.value,
+                        l1_script_pubkey: pegout.l1_script_pubkey.clone(),
+                        forced_exit: pegout.forced_exit,
+                    });
+                    continue;
+                }
                 let outpoint = OutPoint {
                     txid,
                     vout: vout as u32,
@@ -601,6 +641,7 @@ impl StumpValidator {
             removed_utxos,
             utreexo_adds,
             utreexo_spends,
+            pegout_receipts,
             undo_data,
         })
     }
@@ -694,6 +735,9 @@ impl StumpValidator {
                 }
             }
             for (vout, out) in tx.body.outputs.iter().enumerate() {
+                if out.is_pegout() {
+                    continue;
+                }
                 let op = OutPoint {
                     txid,
                     vout: vout as u32,

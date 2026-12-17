@@ -1,14 +1,20 @@
 use blockchain::adapters::bft_driver::{BftDriverConfig, spawn_bft_driver};
+use blockchain::adapters::bitcoin_taproot::{
+    BitcoinNetwork, TaprootKeypair, derive_anchor_taproot_output, parse_bitcoin_address_script,
+};
 use blockchain::adapters::keystore::EncryptedKeystore;
-use blockchain::adapters::node_actor::{NodeConfig, NodeMode, spawn_node_actor};
+use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
+use blockchain::adapters::node_actor::{NodeConfig, NodeEvent, NodeMode, spawn_node_actor};
 use blockchain::adapters::p2p_network::{P2pConfig, spawn_p2p};
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
-use blockchain::domain::model::CommitteeConfig;
+use blockchain::domain::model::{CommitteeConfig, DEFAULT_CHAIN_ID};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum CliMode {
@@ -93,6 +99,24 @@ enum Commands {
         /// Optional coinbase recipient PK hash (hex) when proposing blocks
         #[arg(long)]
         reward_to: Option<String>,
+        /// Optional Bitcoin L1 Esplora HTTP API URL for real Peg-In observation & Taproot anchoring
+        #[arg(long)]
+        esplora_url: Option<String>,
+        /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
+        #[arg(long, default_value = "signet")]
+        btc_network: String,
+        /// Optional Bitcoin L1 Taproot vault address monitored for Peg-In deposits
+        #[arg(long)]
+        l1_vault_address: Option<String>,
+        /// Optional 32-byte hex secp256k1 keypair used to sign Bitcoin L1 Taproot anchor txs
+        #[arg(long)]
+        l1_anchor_sk: Option<String>,
+        /// Automatically publish an L1 Taproot anchor every N committed L2 blocks (0 = disabled)
+        #[arg(long, default_value_t = 0)]
+        l1_anchor_interval: u64,
+        /// Background Esplora L1 tip polling interval in seconds
+        #[arg(long, default_value_t = 15)]
+        l1_poll_secs: u64,
     },
     /// Query balance and UTXOs for an address (Bridge DB)
     Balance {
@@ -150,6 +174,75 @@ enum Commands {
         #[arg(long)]
         voter_password: Option<String>,
     },
+    /// Build, sign, and submit a Bitcoin L1 Peg-Out burn transaction (normal or Forced Exit)
+    PegOut {
+        #[arg(short, long, default_value = "./pql2_db")]
+        db_path: PathBuf,
+        /// Encrypted wallet keystore file (`wallet.key`)
+        #[arg(long)]
+        wallet: Option<PathBuf>,
+        /// Password to unlock `--wallet`
+        #[arg(long)]
+        password: Option<String>,
+        /// Plaintext 32-byte ML-DSA-65 seed (hex, dev/testing only; prefer `--wallet`)
+        #[arg(long)]
+        sk: Option<String>,
+        /// Destination Bitcoin L1 address (`bc1...` / `tb1...` / `bcrt1...`)
+        #[arg(long)]
+        btc_address: String,
+        /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
+        #[arg(long, default_value = "signet")]
+        btc_network: String,
+        /// Peg-Out amount in satoshis (>= 546 dust floor)
+        #[arg(long)]
+        amount: u64,
+        /// L2 transaction fee in satoshis
+        #[arg(long, default_value_t = 100)]
+        fee: u64,
+        /// Flag this burn for script-path CSV Forced Exit (if federation stops cooperating)
+        #[arg(long, default_value_t = false)]
+        forced_exit: bool,
+        /// Immediately mine a block including this Peg-Out burn transaction
+        #[arg(long, default_value_t = false)]
+        mine_now: bool,
+        /// Optional validator dev seed(s) to sign block votes when `--mine-now` is set
+        #[arg(long)]
+        voter_sk: Vec<String>,
+        /// Optional coinbase recipient PK hash (hex) when mining
+        #[arg(long)]
+        reward_to: Option<String>,
+    },
+    /// Export the cryptographic Peg-Out Burn Proof (Merkle inclusion + BFT committee quorum)
+    PegOutProof {
+        #[arg(short, long, default_value = "./pql2_db")]
+        db_path: PathBuf,
+        /// 32-byte hex L2 burn transaction ID
+        #[arg(long)]
+        txid: String,
+        /// Output index within the L2 burn transaction
+        #[arg(long, default_value_t = 0)]
+        vout: u32,
+    },
+    /// Build or broadcast a BIP-341 Taproot checkpoint anchor transaction onto Bitcoin L1
+    AnchorL1 {
+        #[arg(short, long, default_value = "./pql2_db")]
+        db_path: PathBuf,
+        /// Optional Esplora HTTP API URL (defaults to chosen `--btc-network` public Esplora)
+        #[arg(long)]
+        esplora_url: Option<String>,
+        /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
+        #[arg(long, default_value = "signet")]
+        btc_network: String,
+        /// 32-byte hex secp256k1 keypair signing the Bitcoin L1 anchor transaction
+        #[arg(long)]
+        l1_anchor_sk: Option<String>,
+        /// Optional L2 block height to anchor (defaults to current chain tip)
+        #[arg(long)]
+        height: Option<u64>,
+        /// Print deterministic Taproot commitment & scripts without broadcasting onto Bitcoin L1
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 fn parse_hash32(hex_str: &str, label: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
@@ -183,6 +276,36 @@ fn build_committee_from_pks(
         1 => Ok(Some(CommitteeConfig::single_dev(pks[0].clone()))),
         _ => Ok(Some(CommitteeConfig::bft(pks.to_vec())?)),
     }
+}
+
+type ParsedVoters = (Vec<(u16, MlDsaSecretSeed)>, Vec<MlDsaPublicKey>);
+
+fn parse_voters(voter_sk: &[String]) -> Result<ParsedVoters, Box<dyn std::error::Error>> {
+    let mut voters = Vec::with_capacity(voter_sk.len());
+    let mut voter_pks = Vec::with_capacity(voter_sk.len());
+    for (i, hex_sk) in voter_sk.iter().enumerate() {
+        let s = MlDsaSecretSeed::from_bytes(&hex::decode(hex_sk)?)?;
+        voter_pks.push(s.public_key());
+        voters.push((i as u16, s));
+    }
+    Ok((voters, voter_pks))
+}
+
+fn build_esplora_settlement(
+    esplora_url: Option<String>,
+    btc_network: &str,
+    vault_address: Option<String>,
+    anchor_sk_hex: Option<String>,
+) -> Result<Arc<BitcoinEsploraSettlement>, Box<dyn std::error::Error>> {
+    let network = BitcoinNetwork::from_str(btc_network)?;
+    let url = esplora_url.unwrap_or_else(|| network.default_esplora_url().to_string());
+    let mut cfg = EsploraConfig::new(url, network, DEFAULT_CHAIN_ID);
+    cfg.vault_address = vault_address;
+    if let Some(sk_hex) = anchor_sk_hex {
+        cfg.anchor_keypair = Some(TaprootKeypair::from_hex(&sk_hex)?);
+    }
+    let settlement = Arc::new(BitcoinEsploraSettlement::new(cfg)?);
+    Ok(settlement)
 }
 
 #[tokio::main]
@@ -247,6 +370,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             block_interval_ms,
             bft_timeout_ms,
             reward_to,
+            esplora_url,
+            btc_network,
+            l1_vault_address,
+            l1_anchor_sk,
+            l1_anchor_interval,
+            l1_poll_secs,
         } => {
             let mut pks = Vec::with_capacity(committee_pk.len());
             for pk_hex in committee_pk {
@@ -260,16 +389,76 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let committee_cfg = build_committee_from_pks(&pks)?;
             cfg.committee = committee_cfg.clone();
 
+            let mut l1_poller_shutdown = None;
+            let mut l1_anchor_task = None;
+            let esplora_enabled =
+                esplora_url.is_some() || l1_vault_address.is_some() || l1_anchor_sk.is_some();
+            if esplora_enabled {
+                let settlement = build_esplora_settlement(
+                    esplora_url.clone(),
+                    &btc_network,
+                    l1_vault_address.clone(),
+                    l1_anchor_sk.clone(),
+                )?;
+                let settlement_init = settlement.clone();
+                match tokio::task::spawn_blocking(move || settlement_init.refresh_tip_height()).await?
+                {
+                    Ok(tip) => println!("Connected to Bitcoin L1 Esplora (tip height: {tip})."),
+                    Err(e) => eprintln!("Warning: initial Esplora tip refresh failed: {e}"),
+                }
+                l1_poller_shutdown =
+                    Some(settlement.spawn_poller(Duration::from_secs(l1_poll_secs.max(1))));
+                cfg.l1_settlement = settlement;
+            }
+
             let handle = spawn_node_actor(cfg)?;
             let status = handle.status().await?;
             println!(
-                "Node initialized ({:?}) at height {}. Tip: {}",
-                status.mode, status.height, status.tip_hash
+                "Node initialized ({:?}) at height {}. Tip: {} (L1 anchor height: {})",
+                status.mode, status.height, status.tip_hash, status.l1_anchor_height
             );
             println!(
                 "UTXO index count: {} | Committee: {} (quorum {})",
                 status.utxo_count, status.committee_size, status.committee_quorum
             );
+
+            if esplora_enabled && l1_anchor_interval > 0 {
+                let mut events_rx = handle.subscribe_events();
+                let anchor_handle = handle.clone();
+                let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            ev = events_rx.recv() => {
+                                match ev {
+                                    Ok(NodeEvent::BlockCommitted { height, .. })
+                                        if height > 0 && height.is_multiple_of(l1_anchor_interval) =>
+                                    {
+                                        match anchor_handle.publish_l1_anchor(Some(height)).await {
+                                            Ok(rec) => println!(
+                                                "Anchored L2 block {} onto Bitcoin L1 tx {}",
+                                                height, rec.bitcoin_txid_display
+                                            ),
+                                            Err(e) => eprintln!(
+                                                "Warning: auto L1 anchor at height {height} failed: {e}"
+                                            ),
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }
+                    }
+                });
+                l1_anchor_task = Some(stop_tx);
+            }
 
             let kem_pair = Arc::new(PqKemSecretKey::generate()?);
 
@@ -336,6 +525,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if p2p_handle.is_some() || rpc_handle.is_some() {
                 println!("Node running. Press Ctrl+C to shut down gracefully.");
                 tokio::signal::ctrl_c().await?;
+                if let Some(stop_tx) = l1_anchor_task {
+                    let _ = stop_tx.send(true);
+                }
+                if let Some(poller_tx) = l1_poller_shutdown {
+                    let _ = poller_tx.send(true);
+                }
                 if let Some(bft) = bft_handle {
                     bft.shutdown();
                 }
@@ -381,13 +576,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("provide either --wallet <file> --password <pwd> or --sk <hex>")?;
 
             let recipient = parse_hash32(&to, "to")?;
-            let mut voters = Vec::new();
-            let mut voter_pks = Vec::new();
-            for (i, hex_sk) in voter_sk.iter().enumerate() {
-                let s = MlDsaSecretSeed::from_bytes(&hex::decode(hex_sk)?)?;
-                voter_pks.push(s.public_key());
-                voters.push((i as u16, s));
-            }
+            let (voters, voter_pks) = parse_voters(&voter_sk)?;
 
             let mut cfg = NodeConfig::bridge(db_path);
             if !voter_pks.is_empty() {
@@ -457,6 +646,122 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 hex::encode(pkg.block.hash())
             );
             handle.shutdown().await;
+        }
+        Commands::PegOut {
+            db_path,
+            wallet,
+            password,
+            sk,
+            btc_address,
+            btc_network,
+            amount,
+            fee,
+            forced_exit,
+            mine_now,
+            voter_sk,
+            reward_to,
+        } => {
+            let network = BitcoinNetwork::from_str(&btc_network)?;
+            let l1_script_pubkey = parse_bitcoin_address_script(&btc_address, network)?;
+            let sender_seed = load_ml_dsa_seed(wallet, password, sk)?
+                .ok_or("provide either --wallet <file> --password <pwd> or --sk <hex>")?;
+            let (voters, voter_pks) = parse_voters(&voter_sk)?;
+
+            let mut cfg = NodeConfig::bridge(db_path);
+            if !voter_pks.is_empty() {
+                cfg.committee = build_committee_from_pks(&voter_pks)?;
+            }
+
+            let handle = spawn_node_actor(cfg)?;
+            let tx = handle
+                .build_and_submit_pegout(
+                    sender_seed,
+                    l1_script_pubkey,
+                    amount,
+                    fee,
+                    forced_exit,
+                )
+                .await?;
+            println!(
+                "Signed & submitted Peg-Out burn tx (forced_exit={}): {}",
+                forced_exit,
+                hex::encode(tx.txid()?)
+            );
+
+            if mine_now {
+                let reward = match reward_to {
+                    Some(r) => Some(parse_hash32(&r, "reward_to")?),
+                    None => None,
+                };
+                let pkg = handle
+                    .produce_block(reward, vec![], voters, [0u8; 32], 1000)
+                    .await?;
+                println!(
+                    "Mined block {}! Hash: {}",
+                    pkg.block.header.height,
+                    hex::encode(pkg.block.hash())
+                );
+            }
+            handle.shutdown().await;
+        }
+        Commands::PegOutProof {
+            db_path,
+            txid,
+            vout,
+        } => {
+            let txid_hash = parse_hash32(&txid, "txid")?;
+            let handle = spawn_node_actor(NodeConfig::validator(db_path))?;
+            match handle.get_pegout_proof(txid_hash, vout).await? {
+                Some(proof) => {
+                    println!("{}", serde_json::to_string_pretty(&proof)?);
+                }
+                None => {
+                    handle.shutdown().await;
+                    return Err(format!("Peg-Out receipt {txid}:{vout} not found").into());
+                }
+            }
+            handle.shutdown().await;
+        }
+        Commands::AnchorL1 {
+            db_path,
+            esplora_url,
+            btc_network,
+            l1_anchor_sk,
+            height,
+            dry_run,
+        } => {
+            if dry_run {
+                let handle = spawn_node_actor(NodeConfig::validator(db_path))?;
+                let commitment = handle.build_anchor_commitment(height).await?;
+                println!("Dry-Run L2 Anchor Commitment:");
+                println!("{}", serde_json::to_string_pretty(&commitment)?);
+                println!(
+                    "Commitment BLAKE3 Digest (OP_RETURN 48B): {}",
+                    hex::encode(commitment.op_return_payload())
+                );
+                if let Some(sk_hex) = l1_anchor_sk {
+                    let kp = TaprootKeypair::from_hex(&sk_hex)?;
+                    let (spk, _) =
+                        derive_anchor_taproot_output(kp.x_only_public_key()?, &commitment)?;
+                    println!("Taproot P2TR scriptPubKey: {}", hex::encode(spk.as_bytes()));
+                }
+                handle.shutdown().await;
+            } else {
+                let sk_hex =
+                    l1_anchor_sk.ok_or("--l1-anchor-sk is required unless --dry-run is set")?;
+                let settlement = build_esplora_settlement(
+                    esplora_url,
+                    &btc_network,
+                    None,
+                    Some(sk_hex),
+                )?;
+                let mut cfg = NodeConfig::validator(db_path);
+                cfg.l1_settlement = settlement;
+                let handle = spawn_node_actor(cfg)?;
+                let record = handle.publish_l1_anchor(height).await?;
+                println!("{}", serde_json::to_string_pretty(&record)?);
+                handle.shutdown().await;
+            }
         }
     }
 

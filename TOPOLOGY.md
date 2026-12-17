@@ -61,7 +61,8 @@ Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis 
 | :--- | :--- | :--- | :--- | :--- |
 | **P2P Swarm (`libp2p`)** | `TCP` + `Noise` + `Yamux` + `Gossipsub` + `Request-Response` | `/ip4/0.0.0.0/tcp/0` (efêmera se omitida); recomendado **`9001`..`900N`** | `--p2p-listen` / `--bootstrap-peer` / `--p2p-key` | Propagação de transações, consenso BFT (`blockchain/bft/v1`), `CompactBlock` Relay e sync unicast (`/qtreexo/sync/1.0.0`) com `PeerId` persistente |
 | **Descoberta LAN (`mDNS`)** | `UDP` Multicast (`224.0.0.251` / `ff02::fb`) | **`5353/UDP`** (padrão `libp2p::mdns`) | Automática quando P2P está ativo | Descoberta zero-config de peers na mesma rede local (opcional em WAN, onde se usa `--bootstrap-peer`) |
-| **API HTTP/JSON (`axum`)** | `TCP` / `HTTP/1.1` + `JSON` | Desativada por padrão; recomendado **`8080`** (Bridge), **`8081`+** (Validators) | `--rpc-listen` | Consulta de estado (`/health`, `/blocks/{height}`, `/address/{pk}/balance`, `/mempool`) e envio de txs (`/tx`, `/kem/pubkey`, `/tx/sealed`) |
+| **API HTTP/JSON (`axum`)** | `TCP` / `HTTP/1.1` + `JSON` | Desativada por padrão; recomendado **`8080`** (Bridge), **`8081`+** (Validators) | `--rpc-listen` | Consulta de estado (`/health`, `/blocks/{height}`, `/address/{pk}/balance`, `/mempool`), envio de txs (`/tx`, `/kem/pubkey`, `/tx/sealed`) e L1 (`/l1/pegouts`, `/l1/pegouts/{txid}/{vout}/proof`, `/l1/anchors`, `POST /l1/anchor`) |
+| **Conector Bitcoin L1 (`esplora-client`)** | `HTTPS/HTTP` REST (Esplora API) + BIP-341 Taproot | **`443/TCP`** (Signet/Mainnet) ou **`3002/TCP`** (Regtest local) | `--esplora-url` / `--btc-network` / `--l1-vault-address` / `--l1-anchor-sk` | Observação de depósitos Peg-In (`OP_RETURN "QPI1"`), polling de altura L1 em `spawn_blocking` e broadcast de âncoras Taproot |
 | **Banco de Dados (`redb`)** | **Embutido (*in-process*, arquivo local)** | **Nenhuma porta de rede** (sem socket TCP/UDP) | `--db-path` | Persistência ACID Copy-on-Write direta em arquivo local com lock exclusivo do processo |
 
 ### Tópicos `Gossipsub` e Framing (`zstd` + `postcard`)
@@ -159,12 +160,14 @@ Definidas em [src/adapters/redb_store.rs](file:///home/jc/Projetos/Rust/blockcha
 | `forest_checkpoints` | `u64 (height)` → `bytes(MemForest)` | Checkpoints a cada 32 blocos + shutdown | Não usada | Checkpoints periódicos auto-recuperáveis com replay rápido (< 32 blocos) em boot/rollback |
 | `utxos` | `postcard(OutPoint)` → `postcard(UtxoEntry)` | **Populada** | **Vazia (0 linhas)** | Índice primário de UTXOs vivos no Bridge |
 | `address_utxos` | `pk_hash (32B) \|\| txid (32B) \|\| vout_be (4B)` → `&[]` | **Populada** | **Vazia (0 linhas)** | Índice secundário B-tree para `/balance` e `send` em **$O(\log N + k)$** |
+| `pegouts` | `height_be (8B) \|\| l2_txid (32B) \|\| l2_vout_be (4B)` → `postcard(PegOutReceipt)` | Gravada | Gravada | Recibos imutáveis de queima Peg-Out (permite gerar `PegOutBurnProof` e auditar saques) |
+| `l1_anchors` | `u64 (l2_height)` → `postcard(L1AnchorRecord)` | Gravada sob demanda | Gravada sob demanda | Histórico de checkpoints BIP-341 Taproot ancorados no Bitcoin L1 |
 | `meta` | `&str` → `bytes` (`tip`, `stump`, `committee`) | `tip`, `stump`, `committee` | `tip`, `stump`, `committee` | Metadados de ponta da cadeia, raízes Utreexo e configuração do comitê BFT |
 
 ### 4.3. Ciclo de Transação ACID por Bloco
 
-- **Aplicação (`commit_block_atomic`)**: abre **1 única transação `db.begin_write()`**, atualiza simultaneamente `blocks`, `undo`, `utxos` (apenas no Bridge), `forest_undo`/`meta.forest` (apenas no Bridge), `meta.stump` e `meta.tip`, e executa `write_txn.commit()`.
-- **Rollback de Reorg (`rollback_tip_atomic`)**: em **1 única transação `db.begin_write()`**, remove `blocks[h]`, `undo[h]` e `forest_undo[h]`, desfaz o delta em `utxos` (no Bridge), restaura `meta.tip`, `meta.stump` e `meta.forest` para `h - 1`.
+- **Aplicação (`commit_block_atomic`)**: abre **1 única transação `db.begin_write()`**, atualiza simultaneamente `blocks`, `undo`, `pegouts`, `utxos` + `address_utxos` (apenas no Bridge), `forest_checkpoints` (periódico a cada 32 blocos + shutdown no Bridge), `meta.stump` e `meta.tip`, e executa `write_txn.commit()`.
+- **Rollback de Reorg (`rollback_tip_atomic`)**: em **1 única transação `db.begin_write()`**, remove `blocks[h]`, `undo[h]`, `forest_checkpoints[h]`, os recibos de `pegouts` da altura `h` e `l1_anchors[h]`, desfaz o delta em `utxos` + `address_utxos` (no Bridge), restaura `meta.tip`, `meta.stump` e reconstrói `MemForest` para `h - 1`.
 
 ---
 
@@ -175,4 +178,5 @@ Definidas em [src/adapters/redb_store.rs](file:///home/jc/Projetos/Rust/blockcha
 | **Inbound / Outbound** | `9001` (ou porta `--p2p-listen`) | TCP | Outros nós da rede (`Bridge` / `Validators`) | Comunicação `libp2p` (`Noise` + `Yamux` + `Gossipsub`) |
 | **LAN apenas** | `5353` | UDP | Rede local (multicast) | Opcional; em nuvem/WAN use `--bootstrap-peer` |
 | **Inbound (restrito)** | `8080` (ou porta `--rpc-listen`) | TCP | Clientes autorizados / Reverse Proxy TLS | Recomenda-se `127.0.0.1:8080` atrás de Nginx/Caddy com TLS em produção |
+| **Outbound (L1 Esplora)** | `443` (ou `3002` Regtest) | TCP (HTTPS/HTTP) | Servidor Esplora (`--esplora-url`) | Necessária apenas quando observação Peg-In / ancoragem L1 estiver habilitada |
 | **Nenhuma** | — | — | — | `redb` é local em disco (proteger permissões do arquivo `.redb` e do `wallet.key` com `chmod 600`) |

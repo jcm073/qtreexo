@@ -42,7 +42,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Servidor HTTP/JSON **`axum`** (`/health`, `/blocks/{height}`, `/address/{pk_hash}/balance`, `/mempool`, `/tx`, `/kem/pubkey`, `/tx/sealed`)
 - [x] Keystore local CLI (`wallet.key`) com **`Argon2id` (64 MiB, 3 iterações, 1 thread) + `ChaCha20-Poly1305`** e parâmetros vinculados no AAD contra ataque de downgrade
 - [x] CLI completa (`keygen --out`, `start --mode bridge|validator`, `mine`, `send --wallet`, `balance`)
-- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 25 testes de integração/propriedade nas 5 suítes (incluindo `bft_network_tests.rs`) e `cargo audit` (0 vulnerabilidades)
+- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 29 testes de integração/propriedade nas 6 suítes (incluindo `bft_network_tests.rs` e `l1_settlement_tests.rs`) e `cargo audit` (0 vulnerabilidades)
 
 ## Marco 0 — Hardening do Núcleo, Escalabilidade de Disco & Baseline Git
 - [x] Blindagem do `.gitignore` (`*.redb`, `pql2_db*`, `*.key`) e commit baseline inicial da arquitetura Hexagonal
@@ -58,10 +58,16 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Identidade P2P persistente (`--p2p-key`, `load_or_generate_identity` Ed25519 com `0600`) mantendo `PeerId` estável entre reinícios
 - [x] Sincronização unicast dedicada via `libp2p::request_response` (`/qtreexo/sync/1.0.0`, `zstd` + `postcard`) para `GetBlocks` e `GetBlockTxs`
 
+## Marco 2 (Etapa 5B) — Liquidação Bitcoin L1 Real (`rust-bitcoin` + `esplora-client`), Ancoragem Taproot BIP-341 & Peg-Out / Forced Exit
+- [x] Modelo puro de Peg-Out burn no domínio (`src/domain/l1.rs`, `model.rs`, `state.rs`): `TxOut::pegout` fora do acumulador Utreexo, `PegOutReceipt`, `PegOutBurnProof` (Merkle com promoção de nó ímpar + quórum BFT) e `L2AnchorCommitment`
+- [x] Tabelas ACID `pegouts` e `l1_anchors` no `RedbStore` com rollback atômico sincronizado em reorgs
+- [x] Motor Taproot BIP-341 real (`src/adapters/bitcoin_taproot.rs`): `TaprootVault` federado (`key-path`) + escape hatch unilateral BIP-112 `OP_CSV` (`144` blocos), ancoragem P2TR + `OP_RETURN`, Peg-Out cooperativo e verificadores Schnorr BIP-340
+- [x] Conector L1 `BitcoinEsploraSettlement` (`src/adapters/l1_settlement.rs`) via `esplora-client` (`Signet`/`Testnet`/`Mainnet`/`Regtest`) com auto-descoberta de Peg-In (`OP_RETURN "QPI1"`), broadcast de âncoras Taproot, rotas RPC `/l1/*` e subcomandos CLI (`peg-out`, `peg-out-proof`, `anchor-l1`)
+
 ## Etapa 5 — Liquidação Bitcoin L1 Real & Provas ZK-STARK
-- [ ] Adaptador concreto `BitcoinL1Settlement` usando `rust-bitcoin` + `bdk_esplora` (Signet / Regtest / Mainnet) para observar depósitos Peg-In com 6+ confirmações reais
-- [ ] Ancoragem periódica de checkpoints (`utreexo_root_hash` + hash do bloco L2) em transações **Taproot** no Bitcoin L1 (`bitcoin_anchor_txid`)
-- [ ] Mecanismo de **Peg-Out** (saque da L2 de volta ao Bitcoin L1 com prova de queima e saída de emergência / *forced exit*)
+- [x] Adaptador concreto `BitcoinEsploraSettlement` usando `rust-bitcoin` + `esplora-client` (Signet / Testnet / Regtest / Mainnet) para observar depósitos Peg-In com 6+ confirmações reais
+- [x] Ancoragem periódica de checkpoints (`utreexo_root_hash` + `l2_block_hash` + `pegout_merkle_root`) em transações **Taproot (BIP-341)** no Bitcoin L1 (`bitcoin_anchor_txid`)
+- [x] Mecanismo de **Peg-Out** (saque da L2 de volta ao Bitcoin L1 com `PegOutBurnProof` e saída de emergência / *Forced Exit* via script-path `OP_CSV`)
 - [x] Protocolo de consenso distribuído inter-nós para coleta automática de votos do Comitê BFT ($N \ge 4$) via P2P (proposta, pré-voto e commit de blocos em rede real)
 - [ ] Integração de provas **ZK-STARK (`Plonky3`)** cobrindo a transição de estado UTXO + Utreexo (mantendo verificação `ML-DSA-65` fora da aritmetização STARK)
 

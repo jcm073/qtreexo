@@ -1,4 +1,5 @@
 use crate::domain::crypto::Hash256;
+use crate::domain::l1::{L1AnchorRecord, PegOutReceipt};
 use crate::domain::model::{
     BlockPackage, ChainTip, CommitteeConfig, OutPoint, UndoData, UtxoEntry,
 };
@@ -38,6 +39,8 @@ pub struct AtomicBlockCommit<'a> {
     pub persist_utxo_index: bool,
     /// Optional periodic serialized bridge forest checkpoint (`Some` every `FOREST_CHECKPOINT_INTERVAL` blocks).
     pub forest_checkpoint_bytes: Option<&'a [u8]>,
+    /// Peg-Out burn receipts emitted in this block, persisted atomically outside Utreexo.
+    pub pegout_receipts: &'a [PegOutReceipt],
 }
 
 /// Hexagonal storage port abstracting ACID persistence, O(log N) address UTXO index,
@@ -80,4 +83,23 @@ pub trait StateRepository {
         &self,
         target_height: u64,
     ) -> Result<Option<(u64, Vec<u8>)>, RepositoryError>;
+
+    /// Lists persisted Peg-Out burn receipts starting at `from_height` (inclusive).
+    fn list_pegouts(&self, from_height: u64) -> Result<Vec<PegOutReceipt>, RepositoryError>;
+
+    /// Looks up a single Peg-Out burn receipt by `(l2_txid, l2_vout)`.
+    fn find_pegout(
+        &self,
+        l2_txid: &Hash256,
+        l2_vout: u32,
+    ) -> Result<Option<PegOutReceipt>, RepositoryError>;
+
+    /// Persists a Bitcoin L1 Taproot checkpoint anchor record keyed by `record.commitment.l2_height`.
+    fn save_l1_anchor(&self, record: &L1AnchorRecord) -> Result<(), RepositoryError>;
+
+    /// Lists all persisted Bitcoin L1 anchor records ordered by `l2_height`.
+    fn list_l1_anchors(&self) -> Result<Vec<L1AnchorRecord>, RepositoryError>;
+
+    /// Returns the most recent persisted Bitcoin L1 anchor record (highest `l2_height`).
+    fn latest_l1_anchor(&self) -> Result<Option<L1AnchorRecord>, RepositoryError>;
 }

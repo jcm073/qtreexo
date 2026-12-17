@@ -16,6 +16,13 @@ pub const MAX_INPUTS_PER_TX: usize = 256;
 pub const MAX_OUTPUTS_PER_TX: usize = 256;
 pub const MAX_INPUTS_PER_BLOCK: usize = 4_000;
 
+/// Consensus bounds for Bitcoin L1 Peg-Out burn outputs.
+pub const MIN_PEGOUT_SATS: u64 = 546;
+pub const MIN_L1_SCRIPT_PUBKEY_LEN: usize = 2;
+pub const MAX_L1_SCRIPT_PUBKEY_LEN: usize = 64;
+/// Relative CSV timelock (in Bitcoin L1 blocks, ~24h) for Taproot script-path Forced Exit.
+pub const FORCED_EXIT_TIMELOCK_L1_BLOCKS: u16 = 144;
+
 /// Initial block subsidy: 50 BTC in satoshis.
 pub const INITIAL_BLOCK_SUBSIDY: u64 = 50 * 100_000_000;
 /// Halving interval in blocks.
@@ -48,12 +55,21 @@ pub struct BitcoinL1Origin {
     pub l1_block_height: u64,
 }
 
+/// Destination commitment on Bitcoin Layer 1 for an L2 Peg-Out burn output.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct BitcoinL1PegOut {
+    pub l1_script_pubkey: Vec<u8>,
+    pub forced_exit: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TxOut {
     pub value: u64,
     pub recipient_pk_hash: Hash256,
     /// Present only on Bitcoin L1 Peg-In minting transactions; forbidden on standard transfers.
     pub origin_l1: Option<BitcoinL1Origin>,
+    /// Present only on Bitcoin L1 Peg-Out burn outputs (exits L2 permanently, never creates a Utreexo leaf).
+    pub pegout_l1: Option<BitcoinL1PegOut>,
 }
 
 impl TxOut {
@@ -62,6 +78,7 @@ impl TxOut {
             value,
             recipient_pk_hash,
             origin_l1: None,
+            pegout_l1: None,
         }
     }
 
@@ -70,7 +87,69 @@ impl TxOut {
             value,
             recipient_pk_hash,
             origin_l1: Some(origin),
+            pegout_l1: None,
         }
+    }
+
+    pub fn pegout(value: u64, l1_script_pubkey: Vec<u8>, forced_exit: bool) -> Self {
+        let burn_hash = hash::pegout_burn(&l1_script_pubkey, forced_exit);
+        Self {
+            value,
+            recipient_pk_hash: burn_hash,
+            origin_l1: None,
+            pegout_l1: Some(BitcoinL1PegOut {
+                l1_script_pubkey,
+                forced_exit,
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn is_pegout(&self) -> bool {
+        self.pegout_l1.is_some()
+    }
+
+    /// Validates domain-level invariants for Bitcoin L1 Peg-Out burn outputs.
+    pub fn validate_pegout_output(
+        &self,
+        tx_index: usize,
+        out_index: usize,
+    ) -> Result<(), DomainError> {
+        if self.origin_l1.is_some() && self.pegout_l1.is_some() {
+            return Err(DomainError::InvalidPegOutOutput {
+                tx_index,
+                out_index,
+                reason: "output cannot be both peg-in and peg-out",
+            });
+        }
+        if let Some(ref p) = self.pegout_l1 {
+            if self.value < MIN_PEGOUT_SATS {
+                return Err(DomainError::PegOutBelowMinimum {
+                    tx_index,
+                    out_index,
+                    value: self.value,
+                    minimum: MIN_PEGOUT_SATS,
+                });
+            }
+            if p.l1_script_pubkey.len() < MIN_L1_SCRIPT_PUBKEY_LEN
+                || p.l1_script_pubkey.len() > MAX_L1_SCRIPT_PUBKEY_LEN
+            {
+                return Err(DomainError::InvalidPegOutOutput {
+                    tx_index,
+                    out_index,
+                    reason: "invalid L1 script_pubkey length",
+                });
+            }
+            let expected_hash = hash::pegout_burn(&p.l1_script_pubkey, p.forced_exit);
+            if self.recipient_pk_hash != expected_hash {
+                return Err(DomainError::InvalidPegOutOutput {
+                    tx_index,
+                    out_index,
+                    reason: "recipient_pk_hash does not match peg-out burn commitment",
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -484,6 +563,90 @@ pub fn compute_merkle_root(transactions: &[Transaction]) -> Result<Hash256, Doma
     }
 
     Ok(level[0])
+}
+
+/// Single step in a binary Merkle inclusion proof over transaction `wtxid`s.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MerkleProofStep {
+    pub sibling: Hash256,
+    pub sibling_is_left: bool,
+}
+
+/// Deterministic binary Merkle inclusion proof matching `compute_merkle_root`
+/// (with odd-trailing-node promotion).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MerkleInclusionProof {
+    pub wtxid: Hash256,
+    pub steps: Vec<MerkleProofStep>,
+}
+
+impl MerkleInclusionProof {
+    /// Verifies that `self.wtxid` commits to `expected_root` via `self.steps`.
+    pub fn verify(&self, expected_root: &Hash256) -> bool {
+        let mut current = hash::merkle_leaf(&self.wtxid);
+        for step in &self.steps {
+            current = if step.sibling_is_left {
+                hash::merkle_node(&step.sibling, &current)
+            } else {
+                hash::merkle_node(&current, &step.sibling)
+            };
+        }
+        &current == expected_root
+    }
+}
+
+/// Builds a [`MerkleInclusionProof`] for `transactions[tx_index]`.
+pub fn compute_merkle_proof(
+    transactions: &[Transaction],
+    tx_index: usize,
+) -> Result<MerkleInclusionProof, DomainError> {
+    if tx_index >= transactions.len() {
+        return Err(DomainError::InvalidMerkleProof);
+    }
+
+    let mut level: Vec<Hash256> = Vec::with_capacity(transactions.len());
+    let mut target_wtxid = [0u8; 32];
+    for (idx, tx) in transactions.iter().enumerate() {
+        let wtxid = tx.wtxid()?;
+        if idx == tx_index {
+            target_wtxid = wtxid;
+        }
+        level.push(hash::merkle_leaf(&wtxid));
+    }
+
+    let mut idx = tx_index;
+    let mut steps = Vec::new();
+    while level.len() > 1 {
+        if idx.is_multiple_of(2) {
+            if idx + 1 < level.len() {
+                steps.push(MerkleProofStep {
+                    sibling: level[idx + 1],
+                    sibling_is_left: false,
+                });
+            }
+        } else {
+            steps.push(MerkleProofStep {
+                sibling: level[idx - 1],
+                sibling_is_left: true,
+            });
+        }
+
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            if pair.len() == 2 {
+                next.push(hash::merkle_node(&pair[0], &pair[1]));
+            } else {
+                next.push(pair[0]);
+            }
+        }
+        level = next;
+        idx /= 2;
+    }
+
+    Ok(MerkleInclusionProof {
+        wtxid: target_wtxid,
+        steps,
+    })
 }
 
 /// Deterministic domain-separated commitment hash of a Utreexo `Stump`.

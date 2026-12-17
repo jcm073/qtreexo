@@ -6,13 +6,17 @@ use crate::adapters::mempool::{
 use crate::adapters::redb_store::RedbStore;
 use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
+use crate::domain::l1::{
+    L1AnchorRecord, L2AnchorCommitment, PegOutBurnProof, PegOutReceipt, compute_pegout_merkle_root,
+};
 use crate::domain::model::{
-    BlockPackage, ChainTip, CommitteeConfig, CompactBlock, DEFAULT_CHAIN_ID, OutPoint, Transaction,
-    TxOut, UndoData, UtxoEntry, block_subsidy,
+    Block, BlockPackage, ChainTip, CommitteeConfig, CompactBlock, DEFAULT_CHAIN_ID,
+    MAX_L1_SCRIPT_PUBKEY_LEN, MAX_OUTPUTS_PER_TX, MIN_L1_SCRIPT_PUBKEY_LEN, MIN_PEGOUT_SATS,
+    OutPoint, Transaction, TxOut, UndoData, UtxoEntry, block_subsidy,
 };
 use crate::domain::state::StumpValidator;
 use crate::ports::proof_provider::{ProofService, ProofServiceError};
-use crate::ports::settlement::L1Settlement;
+use crate::ports::settlement::{L1Settlement, SettlementError};
 use crate::ports::storage::{
     AtomicBlockCommit, FOREST_CHECKPOINT_INTERVAL, RepositoryError, StateRepository,
 };
@@ -37,6 +41,10 @@ pub enum NodeError {
     Repository(#[from] RepositoryError),
     #[error("proof service error: {0}")]
     ProofService(#[from] ProofServiceError),
+    #[error("settlement error: {0}")]
+    Settlement(#[from] SettlementError),
+    #[error("invalid peg-out request: {0}")]
+    InvalidPegOut(String),
     #[error("mempool error: {0}")]
     Mempool(#[from] MempoolError),
     #[error("insufficient balance: available {available}, needed {needed}")]
@@ -104,6 +112,8 @@ pub struct NodeStatus {
     pub mempool_size: usize,
     pub committee_size: usize,
     pub committee_quorum: usize,
+    pub l1_anchor_height: u64,
+    pub latest_bitcoin_anchor_txid: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,6 +176,34 @@ enum NodeCommand {
         amount: u64,
         fee: u64,
         reply: oneshot::Sender<Result<Transaction, NodeError>>,
+    },
+    BuildAndSubmitPegOut {
+        seed: MlDsaSecretSeed,
+        l1_script_pubkey: Vec<u8>,
+        amount: u64,
+        fee: u64,
+        forced_exit: bool,
+        reply: oneshot::Sender<Result<Transaction, NodeError>>,
+    },
+    ListPegOuts {
+        from_height: u64,
+        reply: oneshot::Sender<Result<Vec<PegOutReceipt>, NodeError>>,
+    },
+    GetPegOutProof {
+        l2_txid: Hash256,
+        l2_vout: u32,
+        reply: oneshot::Sender<Result<Option<PegOutBurnProof>, NodeError>>,
+    },
+    BuildAnchorCommitment {
+        height: Option<u64>,
+        reply: oneshot::Sender<Result<L2AnchorCommitment, NodeError>>,
+    },
+    PublishL1Anchor {
+        height: Option<u64>,
+        reply: oneshot::Sender<Result<L1AnchorRecord, NodeError>>,
+    },
+    ListL1Anchors {
+        reply: oneshot::Sender<Result<Vec<L1AnchorRecord>, NodeError>>,
     },
     ApplyBlockPackage {
         package: BlockPackage,
@@ -334,6 +372,88 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
+    pub async fn build_and_submit_pegout(
+        &self,
+        seed: MlDsaSecretSeed,
+        l1_script_pubkey: Vec<u8>,
+        amount: u64,
+        fee: u64,
+        forced_exit: bool,
+    ) -> Result<Transaction, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(NodeCommand::BuildAndSubmitPegOut {
+                seed,
+                l1_script_pubkey,
+                amount,
+                fee,
+                forced_exit,
+                reply,
+            })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn list_pegouts(&self, from_height: u64) -> Result<Vec<PegOutReceipt>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(NodeCommand::ListPegOuts { from_height, reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn get_pegout_proof(
+        &self,
+        l2_txid: Hash256,
+        l2_vout: u32,
+    ) -> Result<Option<PegOutBurnProof>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(NodeCommand::GetPegOutProof {
+                l2_txid,
+                l2_vout,
+                reply,
+            })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn build_anchor_commitment(
+        &self,
+        height: Option<u64>,
+    ) -> Result<L2AnchorCommitment, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(NodeCommand::BuildAnchorCommitment { height, reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn publish_l1_anchor(
+        &self,
+        height: Option<u64>,
+    ) -> Result<L1AnchorRecord, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(NodeCommand::PublishL1Anchor { height, reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn list_l1_anchors(&self) -> Result<Vec<L1AnchorRecord>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(NodeCommand::ListL1Anchors { reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
     pub async fn apply_remote_block(&self, package: BlockPackage) -> Result<(), NodeError> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -457,6 +577,8 @@ impl NodeHandle {
     }
 }
 
+type CoinSelection = (Hash256, Vec<(OutPoint, UtxoEntry)>, u64);
+
 /// Maximum number of incomplete `CompactBlock` packages buffered in memory awaiting `BlockTxs`.
 pub const MAX_PENDING_COMPACT_BLOCKS: usize = 16;
 
@@ -480,18 +602,31 @@ impl NodeActor {
     fn handle_command(&mut self, cmd: NodeCommand) -> Option<oneshot::Sender<()>> {
         match cmd {
             NodeCommand::GetStatus { reply } => {
-                let res = self.store.utxo_count().map(|utxo_count| NodeStatus {
-                    mode: self.mode,
-                    chain_id: self.chain_id,
-                    height: self.tip.height,
-                    tip_hash: hex::encode(self.tip.tip_hash),
-                    tip_timestamp: self.tip.tip_timestamp,
-                    utxo_count,
-                    mempool_size: self.mempool.len(),
-                    committee_size: self.committee.members.len(),
-                    committee_quorum: self.committee.quorum_threshold,
-                });
-                let _ = reply.send(res.map_err(NodeError::from));
+                let res = (|| -> Result<NodeStatus, NodeError> {
+                    let utxo_count = self.store.utxo_count()?;
+                    let latest_txid = self.l1_settlement.latest_anchor_txid();
+                    let latest_bitcoin_anchor_txid = if latest_txid != [0u8; 32] {
+                        hex::encode(latest_txid)
+                    } else if let Some(rec) = self.store.latest_l1_anchor()? {
+                        hex::encode(rec.bitcoin_txid)
+                    } else {
+                        hex::encode([0u8; 32])
+                    };
+                    Ok(NodeStatus {
+                        mode: self.mode,
+                        chain_id: self.chain_id,
+                        height: self.tip.height,
+                        tip_hash: hex::encode(self.tip.tip_hash),
+                        tip_timestamp: self.tip.tip_timestamp,
+                        utxo_count,
+                        mempool_size: self.mempool.len(),
+                        committee_size: self.committee.members.len(),
+                        committee_quorum: self.committee.quorum_threshold,
+                        l1_anchor_height: self.tip.l1_anchor_height,
+                        latest_bitcoin_anchor_txid,
+                    })
+                })();
+                let _ = reply.send(res);
             }
             NodeCommand::GetBlockPackage { height, reply } => {
                 let _ = reply.send(self.store.get_block_package(height).map_err(NodeError::from));
@@ -543,6 +678,46 @@ impl NodeActor {
             } => {
                 let res = self.build_and_submit_payment(&seed, recipient_pk_hash, amount, fee);
                 let _ = reply.send(res);
+            }
+            NodeCommand::BuildAndSubmitPegOut {
+                seed,
+                l1_script_pubkey,
+                amount,
+                fee,
+                forced_exit,
+                reply,
+            } => {
+                let res = self.build_and_submit_pegout(
+                    &seed,
+                    l1_script_pubkey,
+                    amount,
+                    fee,
+                    forced_exit,
+                );
+                let _ = reply.send(res);
+            }
+            NodeCommand::ListPegOuts { from_height, reply } => {
+                let _ = reply.send(
+                    self.store
+                        .list_pegouts(from_height)
+                        .map_err(NodeError::from),
+                );
+            }
+            NodeCommand::GetPegOutProof {
+                l2_txid,
+                l2_vout,
+                reply,
+            } => {
+                let _ = reply.send(self.get_pegout_proof(l2_txid, l2_vout));
+            }
+            NodeCommand::BuildAnchorCommitment { height, reply } => {
+                let _ = reply.send(self.build_anchor_commitment(height));
+            }
+            NodeCommand::PublishL1Anchor { height, reply } => {
+                let _ = reply.send(self.publish_l1_anchor(height));
+            }
+            NodeCommand::ListL1Anchors { reply } => {
+                let _ = reply.send(self.store.list_l1_anchors().map_err(NodeError::from));
             }
             NodeCommand::ApplyBlockPackage {
                 package,
@@ -651,23 +826,11 @@ impl NodeActor {
         Ok(txid)
     }
 
-    fn build_and_submit_payment(
-        &mut self,
+    fn select_owned_coins(
+        &self,
         seed: &MlDsaSecretSeed,
-        recipient_pk_hash: Hash256,
-        amount: u64,
-        fee: u64,
-    ) -> Result<Transaction, NodeError> {
-        if self.mode != NodeMode::Bridge {
-            return Err(NodeError::BridgeModeRequired);
-        }
-        if amount == 0 {
-            return Err(NodeError::ZeroAmount);
-        }
-        let needed = amount
-            .checked_add(fee)
-            .ok_or(NodeError::Domain(DomainError::ArithmeticOverflow))?;
-
+        needed: u64,
+    ) -> Result<CoinSelection, NodeError> {
         let sender_pk: MlDsaPublicKey = seed.public_key();
         let sender_pk_hash = sender_pk.to_pubkey_hash();
         let owned = self.store.get_utxos_by_pk_hash(&sender_pk_hash)?;
@@ -694,8 +857,23 @@ impl NodeActor {
             });
         }
 
+        Ok((sender_pk_hash, selected, total_in))
+    }
+
+    fn build_and_sign_and_submit(
+        &mut self,
+        seed: &MlDsaSecretSeed,
+        mut outputs: Vec<TxOut>,
+        amount: u64,
+        fee: u64,
+    ) -> Result<Transaction, NodeError> {
+        let needed = amount
+            .checked_add(fee)
+            .ok_or(NodeError::Domain(DomainError::ArithmeticOverflow))?;
+
+        let (sender_pk_hash, selected, total_in) = self.select_owned_coins(seed, needed)?;
+
         let inputs: Vec<OutPoint> = selected.iter().map(|(op, _)| op.clone()).collect();
-        let mut outputs = vec![TxOut::standard(amount, recipient_pk_hash)];
         let change = total_in - needed;
         if change > 0 {
             outputs.push(TxOut::standard(change, sender_pk_hash));
@@ -710,6 +888,135 @@ impl NodeActor {
         Ok(tx)
     }
 
+    fn build_and_submit_payment(
+        &mut self,
+        seed: &MlDsaSecretSeed,
+        recipient_pk_hash: Hash256,
+        amount: u64,
+        fee: u64,
+    ) -> Result<Transaction, NodeError> {
+        if self.mode != NodeMode::Bridge {
+            return Err(NodeError::BridgeModeRequired);
+        }
+        if amount == 0 {
+            return Err(NodeError::ZeroAmount);
+        }
+        let outputs = vec![TxOut::standard(amount, recipient_pk_hash)];
+        self.build_and_sign_and_submit(seed, outputs, amount, fee)
+    }
+
+    fn build_and_submit_pegout(
+        &mut self,
+        seed: &MlDsaSecretSeed,
+        l1_script_pubkey: Vec<u8>,
+        amount: u64,
+        fee: u64,
+        forced_exit: bool,
+    ) -> Result<Transaction, NodeError> {
+        if self.mode != NodeMode::Bridge {
+            return Err(NodeError::BridgeModeRequired);
+        }
+        if amount < MIN_PEGOUT_SATS {
+            return Err(NodeError::InvalidPegOut(format!(
+                "peg-out amount {amount} sats is below dust minimum {MIN_PEGOUT_SATS} sats"
+            )));
+        }
+        if l1_script_pubkey.len() < MIN_L1_SCRIPT_PUBKEY_LEN
+            || l1_script_pubkey.len() > MAX_L1_SCRIPT_PUBKEY_LEN
+        {
+            return Err(NodeError::InvalidPegOut(format!(
+                "L1 script_pubkey length {} must be within {}..={} bytes",
+                l1_script_pubkey.len(),
+                MIN_L1_SCRIPT_PUBKEY_LEN,
+                MAX_L1_SCRIPT_PUBKEY_LEN
+            )));
+        }
+        let outputs = vec![TxOut::pegout(amount, l1_script_pubkey, forced_exit)];
+        self.build_and_sign_and_submit(seed, outputs, amount, fee)
+    }
+
+    fn get_pegout_proof(
+        &self,
+        l2_txid: Hash256,
+        l2_vout: u32,
+    ) -> Result<Option<PegOutBurnProof>, NodeError> {
+        let Some(receipt) = self.store.find_pegout(&l2_txid, l2_vout)? else {
+            return Ok(None);
+        };
+        let Some(pkg) = self.store.get_block_package(receipt.l2_block_height)? else {
+            return Ok(None);
+        };
+        let mut found_idx = None;
+        for (idx, tx) in pkg.block.transactions.iter().enumerate() {
+            if tx.txid()? == l2_txid {
+                found_idx = Some(idx);
+                break;
+            }
+        }
+        let Some(tx_index) = found_idx else {
+            return Ok(None);
+        };
+        Ok(Some(PegOutBurnProof::build_from_block(
+            &pkg.block,
+            tx_index,
+            l2_vout,
+        )?))
+    }
+
+    fn build_anchor_commitment(
+        &self,
+        height: Option<u64>,
+    ) -> Result<L2AnchorCommitment, NodeError> {
+        let target_h = height.unwrap_or(self.tip.height);
+        if target_h == 0 {
+            return Err(NodeError::InvalidPegOut(
+                "cannot build L1 anchor commitment for genesis height 0".into(),
+            ));
+        }
+        let pkg = self.store.get_block_package(target_h)?.ok_or_else(|| {
+            NodeError::InvalidPegOut(format!("block at L2 height {target_h} not found"))
+        })?;
+        let block_pegouts: Vec<PegOutReceipt> = self
+            .store
+            .list_pegouts(target_h)?
+            .into_iter()
+            .filter(|r| r.l2_block_height == target_h)
+            .collect();
+        let pegout_merkle_root = compute_pegout_merkle_root(&block_pegouts);
+
+        Ok(L2AnchorCommitment {
+            chain_id: self.chain_id,
+            l2_height: target_h,
+            l2_block_hash: pkg.block.hash(),
+            utreexo_root_hash: pkg.block.header.utreexo_root_hash,
+            pegout_merkle_root,
+        })
+    }
+
+    fn publish_l1_anchor(&self, height: Option<u64>) -> Result<L1AnchorRecord, NodeError> {
+        let commitment = self.build_anchor_commitment(height)?;
+        let record = self.l1_settlement.publish_anchor_commitment(&commitment)?;
+        self.store.save_l1_anchor(&record)?;
+        Ok(record)
+    }
+
+    fn verify_block_pegin_outputs(&self, block: &Block) -> Result<(), NodeError> {
+        for tx in &block.transactions {
+            if tx.is_pegin() {
+                for out in &tx.body.outputs {
+                    if let Some(ref origin) = out.origin_l1 {
+                        self.l1_settlement.verify_pegin_output(
+                            origin,
+                            out.value,
+                            &out.recipient_pk_hash,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn apply_package(&mut self, package: BlockPackage, broadcast: bool) -> Result<(), NodeError> {
         let proof = if package.proof_bytes.is_empty() {
             Proof::default()
@@ -718,6 +1025,7 @@ impl NodeActor {
                 .map_err(|e| DomainError::InvalidUtreexoProof(format!("{e:?}")))?
         };
 
+        self.verify_block_pegin_outputs(&package.block)?;
         let current_l1_height = self.l1_settlement.current_l1_height();
 
         // 100% pure stateless validation with parallel rayon ML-DSA-65 verification!
@@ -743,6 +1051,7 @@ impl NodeActor {
             undo_data: &transition.undo_data,
             persist_utxo_index,
             forest_checkpoint_bytes: None,
+            pegout_receipts: &transition.pegout_receipts,
         };
         self.store.commit_block_atomic(&commit)?;
 
@@ -864,10 +1173,42 @@ impl NodeActor {
             .unwrap_or(0);
         let timestamp = now.max(self.tip.tip_timestamp);
         let current_l1_height = self.l1_settlement.current_l1_height();
+        let resolved_anchor_txid = if anchor_txid == [0u8; 32] {
+            self.l1_settlement.latest_anchor_txid()
+        } else {
+            anchor_txid
+        };
 
         if self.mode == NodeMode::Bridge {
+            let mut auto_pegins = Vec::new();
+            if extra_txs.is_empty() {
+                let prev_anchor = if self.tip.height == 0 {
+                    0
+                } else {
+                    self.tip.l1_anchor_height
+                };
+                let matured = self
+                    .l1_settlement
+                    .fetch_matured_pegins(prev_anchor, current_l1_height)?;
+                for chunk in matured.chunks(MAX_OUTPUTS_PER_TX) {
+                    let pegin_outputs: Vec<TxOut> = chunk
+                        .iter()
+                        .map(|obs| {
+                            TxOut::pegin(
+                                obs.amount_sats,
+                                obs.recipient_pk_hash,
+                                obs.origin.clone(),
+                            )
+                        })
+                        .collect();
+                    auto_pegins.push(Transaction::pegin(self.chain_id, pegin_outputs));
+                }
+            }
+
             let (selected_txs, total_fees) = self.mempool.select_transactions(max_txs);
-            let mut txs = Vec::with_capacity(selected_txs.len() + extra_txs.len() + 1);
+            let mut txs = Vec::with_capacity(
+                selected_txs.len() + extra_txs.len() + auto_pegins.len() + 1,
+            );
             if let Some(recipient) = reward_to {
                 let coinbase_val = block_subsidy(next_height)
                     .checked_add(total_fees)
@@ -880,6 +1221,7 @@ impl NodeActor {
                     ));
                 }
             }
+            txs.extend(auto_pegins);
             txs.extend(extra_txs);
             txs.extend(selected_txs);
 
@@ -897,7 +1239,7 @@ impl NodeActor {
                 txs,
                 &plan.spent_utxos,
                 &plan.proof,
-                anchor_txid,
+                resolved_anchor_txid,
                 timestamp,
             )?;
 
@@ -928,7 +1270,7 @@ impl NodeActor {
                 txs,
                 &[],
                 &proof,
-                anchor_txid,
+                resolved_anchor_txid,
                 timestamp,
             )?;
             Ok(BlockPackage {
@@ -946,6 +1288,7 @@ impl NodeActor {
             Proof::<BitcoinNodeHash>::deserialize(Cursor::new(&package.proof_bytes))
                 .map_err(|e| DomainError::InvalidUtreexoProof(format!("{e:?}")))?
         };
+        self.verify_block_pegin_outputs(&package.block)?;
         let current_l1_height = self.l1_settlement.current_l1_height();
         let _ = StumpValidator::validate_block_stateless(
             &self.stump,

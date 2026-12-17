@@ -1,0 +1,260 @@
+use crate::domain::crypto::{Hash256, hash};
+use crate::domain::error::DomainError;
+use crate::domain::model::{
+    Block, BlockHeader, CommitteeConfig, FORCED_EXIT_TIMELOCK_L1_BLOCKS, MerkleInclusionProof,
+    PROTOCOL_VERSION, Transaction, ValidatorVote, compute_merkle_proof,
+};
+use crate::domain::state::StumpValidator;
+use serde::{Deserialize, Serialize};
+
+/// Canonical magic tag identifying Qtreexo Layer 1 Taproot anchor & Peg-Out commitments.
+pub const ANCHOR_MAGIC: [u8; 4] = *b"QTRX";
+
+/// Pure L2 burn receipt emitted whenever a transaction destroys L2 coins to settle back to Bitcoin L1.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PegOutReceipt {
+    pub l2_txid: Hash256,
+    pub l2_vout: u32,
+    pub l2_block_height: u64,
+    pub l2_block_hash: Hash256,
+    pub amount_sats: u64,
+    pub l1_script_pubkey: Vec<u8>,
+    pub forced_exit: bool,
+}
+
+impl PegOutReceipt {
+    /// Deterministic domain-separated commitment hash of this Peg-Out receipt.
+    pub fn receipt_hash(&self) -> Hash256 {
+        let mut buf = Vec::with_capacity(32 + 4 + 8 + 32 + 8 + 1 + 4 + self.l1_script_pubkey.len());
+        buf.extend_from_slice(&self.l2_txid);
+        buf.extend_from_slice(&self.l2_vout.to_le_bytes());
+        buf.extend_from_slice(&self.l2_block_height.to_le_bytes());
+        buf.extend_from_slice(&self.l2_block_hash);
+        buf.extend_from_slice(&self.amount_sats.to_le_bytes());
+        buf.push(u8::from(self.forced_exit));
+        buf.extend_from_slice(&(self.l1_script_pubkey.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.l1_script_pubkey);
+        hash::pegout_receipt(&buf)
+    }
+}
+
+/// Binary Merkle root over a block's [`PegOutReceipt`]s (with odd-trailing-node promotion).
+pub fn compute_pegout_merkle_root(receipts: &[PegOutReceipt]) -> Hash256 {
+    if receipts.is_empty() {
+        return [0u8; 32];
+    }
+
+    let mut level: Vec<Hash256> = receipts
+        .iter()
+        .map(|r| hash::merkle_leaf(&r.receipt_hash()))
+        .collect();
+
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            if pair.len() == 2 {
+                next.push(hash::merkle_node(&pair[0], &pair[1]));
+            } else {
+                next.push(pair[0]);
+            }
+        }
+        level = next;
+    }
+
+    level[0]
+}
+
+/// Self-contained cryptographic proof of an L2 Peg-Out burn, verifiable statelessly against
+/// the BFT committee public keys and the block's Merkle root.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PegOutBurnProof {
+    pub receipt: PegOutReceipt,
+    pub burn_tx: Transaction,
+    pub merkle_proof: MerkleInclusionProof,
+    pub block_header: BlockHeader,
+    pub committee_votes: Vec<ValidatorVote>,
+    pub forced_exit_timelock_blocks: u16,
+}
+
+impl PegOutBurnProof {
+    /// Extracts and builds a [`PegOutBurnProof`] for `block.transactions[tx_index].body.outputs[vout]`.
+    pub fn build_from_block(block: &Block, tx_index: usize, vout: u32) -> Result<Self, DomainError> {
+        let tx = block
+            .transactions
+            .get(tx_index)
+            .ok_or(DomainError::InvalidPegOutProof(
+                "transaction index out of bounds in block",
+            ))?;
+        let out = tx
+            .body
+            .outputs
+            .get(vout as usize)
+            .ok_or(DomainError::InvalidPegOutProof(
+                "output index out of bounds in transaction",
+            ))?;
+
+        out.validate_pegout_output(tx_index, vout as usize)?;
+        let pegout = out
+            .pegout_l1
+            .as_ref()
+            .ok_or(DomainError::InvalidPegOutProof(
+                "specified output is not a peg-out burn",
+            ))?;
+
+        let merkle_proof = compute_merkle_proof(&block.transactions, tx_index)?;
+        let receipt = PegOutReceipt {
+            l2_txid: tx.txid()?,
+            l2_vout: vout,
+            l2_block_height: block.header.height,
+            l2_block_hash: block.header.hash(),
+            amount_sats: out.value,
+            l1_script_pubkey: pegout.l1_script_pubkey.clone(),
+            forced_exit: pegout.forced_exit,
+        };
+
+        Ok(Self {
+            receipt,
+            burn_tx: tx.clone(),
+            merkle_proof,
+            block_header: block.header.clone(),
+            committee_votes: block.committee_votes.clone(),
+            forced_exit_timelock_blocks: FORCED_EXIT_TIMELOCK_L1_BLOCKS,
+        })
+    }
+
+    /// Verifies that the burn transaction, receipt, Merkle inclusion proof, and BFT committee
+    /// signatures are all cryptographically consistent.
+    pub fn verify(
+        &self,
+        committee: &CommitteeConfig,
+        expected_chain_id: u32,
+    ) -> Result<(), DomainError> {
+        if self.burn_tx.body.version != PROTOCOL_VERSION {
+            return Err(DomainError::UnsupportedVersion(self.burn_tx.body.version));
+        }
+        if self.burn_tx.body.chain_id != expected_chain_id {
+            return Err(DomainError::InvalidChainId {
+                expected: expected_chain_id,
+                actual: self.burn_tx.body.chain_id,
+            });
+        }
+        if self.burn_tx.is_coinbase()
+            || self.burn_tx.is_pegin()
+            || self.burn_tx.body.inputs.is_empty()
+        {
+            return Err(DomainError::InvalidPegOutProof(
+                "burn transaction must be a standard input-spending transfer",
+            ));
+        }
+
+        if self.burn_tx.txid()? != self.receipt.l2_txid {
+            return Err(DomainError::InvalidPegOutProof(
+                "burn transaction txid does not match receipt",
+            ));
+        }
+        if self.burn_tx.wtxid()? != self.merkle_proof.wtxid {
+            return Err(DomainError::InvalidPegOutProof(
+                "burn transaction wtxid does not match Merkle inclusion proof",
+            ));
+        }
+
+        let vout = self.receipt.l2_vout as usize;
+        let out = self
+            .burn_tx
+            .body
+            .outputs
+            .get(vout)
+            .ok_or(DomainError::InvalidPegOutProof(
+                "receipt l2_vout out of bounds in burn transaction",
+            ))?;
+        out.validate_pegout_output(0, vout)?;
+        let pegout = out
+            .pegout_l1
+            .as_ref()
+            .ok_or(DomainError::InvalidPegOutProof(
+                "referenced burn output lacks pegout_l1 commitment",
+            ))?;
+
+        if out.value != self.receipt.amount_sats
+            || pegout.l1_script_pubkey != self.receipt.l1_script_pubkey
+            || pegout.forced_exit != self.receipt.forced_exit
+        {
+            return Err(DomainError::InvalidPegOutProof(
+                "receipt fields do not match burn transaction output",
+            ));
+        }
+
+        if self.receipt.l2_block_height != self.block_header.height
+            || self.receipt.l2_block_hash != self.block_header.hash()
+        {
+            return Err(DomainError::InvalidPegOutProof(
+                "receipt block metadata does not match block header",
+            ));
+        }
+
+        if !self.merkle_proof.verify(&self.block_header.merkle_root) {
+            return Err(DomainError::InvalidMerkleProof);
+        }
+
+        let header_only_block = Block {
+            header: self.block_header.clone(),
+            transactions: Vec::new(),
+            committee_votes: self.committee_votes.clone(),
+        };
+        StumpValidator::verify_committee_quorum(committee, &header_only_block)?;
+
+        Ok(())
+    }
+}
+
+/// Deterministic checkpoint commitment anchored onto Bitcoin L1 via Taproot BIP-341.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct L2AnchorCommitment {
+    pub chain_id: u32,
+    pub l2_height: u64,
+    pub l2_block_hash: Hash256,
+    pub utreexo_root_hash: Hash256,
+    pub pegout_merkle_root: Hash256,
+}
+
+impl L2AnchorCommitment {
+    /// 112-byte Tapscript commitment payload:
+    /// `MAGIC(4) || chain_id_be(4) || l2_height_be(8) || l2_block_hash(32) || utreexo_root_hash(32) || pegout_merkle_root(32)`.
+    pub fn tapscript_payload(&self) -> [u8; 112] {
+        let mut out = [0u8; 112];
+        out[0..4].copy_from_slice(&ANCHOR_MAGIC);
+        out[4..8].copy_from_slice(&self.chain_id.to_be_bytes());
+        out[8..16].copy_from_slice(&self.l2_height.to_be_bytes());
+        out[16..48].copy_from_slice(&self.l2_block_hash);
+        out[48..80].copy_from_slice(&self.utreexo_root_hash);
+        out[80..112].copy_from_slice(&self.pegout_merkle_root);
+        out
+    }
+
+    /// Domain-separated BLAKE3 digest summarizing the full 112-byte anchor commitment.
+    pub fn commitment_hash(&self) -> Hash256 {
+        hash::l1_anchor_commitment(&self.tapscript_payload())
+    }
+
+    /// Compact 48-byte `OP_RETURN` payload suitable for standardness-safe L1 relay:
+    /// `MAGIC(4) || chain_id_be(4) || l2_height_be(8) || commitment_hash(32)`.
+    pub fn op_return_payload(&self) -> [u8; 48] {
+        let digest = self.commitment_hash();
+        let mut out = [0u8; 48];
+        out[0..4].copy_from_slice(&ANCHOR_MAGIC);
+        out[4..8].copy_from_slice(&self.chain_id.to_be_bytes());
+        out[8..16].copy_from_slice(&self.l2_height.to_be_bytes());
+        out[16..48].copy_from_slice(&digest);
+        out
+    }
+}
+
+/// Persisted record of an L2 state checkpoint anchored on Bitcoin L1.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct L1AnchorRecord {
+    pub commitment: L2AnchorCommitment,
+    pub bitcoin_txid: Hash256,
+    pub bitcoin_txid_display: String,
+    pub taproot_script_pubkey_hex: String,
+    pub broadcast: bool,
+}

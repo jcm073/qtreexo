@@ -1,7 +1,9 @@
 use crate::adapters::mempool::MempoolSummary;
 use crate::adapters::node_actor::{BalanceInfo, NodeError, NodeHandle, NodeStatus};
 use crate::domain::crypto::{PqKem, PqKemPublicKey, PqKemSecretKey, PqSealedEnvelope};
+use crate::domain::l1::{L1AnchorRecord, PegOutBurnProof, PegOutReceipt};
 use crate::domain::model::{Block, Transaction};
+use crate::ports::settlement::SettlementError;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -72,8 +74,17 @@ impl ApiError {
 
 impl From<NodeError> for ApiError {
     fn from(err: NodeError) -> Self {
-        let status = match err {
-            NodeError::Mempool(_) | NodeError::Domain(_) => StatusCode::BAD_REQUEST,
+        let status = match &err {
+            NodeError::Mempool(_)
+            | NodeError::Domain(_)
+            | NodeError::InvalidPegOut(_) => StatusCode::BAD_REQUEST,
+            NodeError::Settlement(SettlementError::NotConfigured(_)) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            NodeError::Settlement(
+                SettlementError::InvalidOriginOutput(_) | SettlementError::OriginNotFound(_),
+            ) => StatusCode::BAD_REQUEST,
+            NodeError::Settlement(_) => StatusCode::BAD_GATEWAY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, err.to_string())
@@ -95,6 +106,10 @@ pub fn build_router(state: RpcState) -> Router {
         .route("/tx", post(post_tx))
         .route("/kem/pubkey", get(get_kem_pubkey))
         .route("/tx/sealed", post(post_sealed_tx))
+        .route("/l1/pegouts", get(get_l1_pegouts))
+        .route("/l1/pegouts/{txid}/{vout}/proof", get(get_l1_pegout_proof))
+        .route("/l1/anchors", get(get_l1_anchors))
+        .route("/l1/anchor", post(post_l1_anchor))
         .with_state(state)
 }
 
@@ -201,6 +216,40 @@ async fn post_sealed_tx(
     Ok(Json(SubmitTxResponse {
         txid: hex::encode(txid),
     }))
+}
+
+async fn get_l1_pegouts(
+    State(state): State<RpcState>,
+) -> Result<Json<Vec<PegOutReceipt>>, ApiError> {
+    Ok(Json(state.handle.list_pegouts(0).await?))
+}
+
+async fn get_l1_pegout_proof(
+    State(state): State<RpcState>,
+    Path((txid_hex, vout)): Path<(String, u32)>,
+) -> Result<Json<PegOutBurnProof>, ApiError> {
+    let bytes = hex::decode(&txid_hex)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid hex txid"))?;
+    let txid: [u8; 32] = bytes.try_into().map_err(|_| {
+        ApiError::new(StatusCode::BAD_REQUEST, "txid must be a 32-byte hex string")
+    })?;
+    match state.handle.get_pegout_proof(txid, vout).await? {
+        Some(proof) => Ok(Json(proof)),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("peg-out receipt {txid_hex}:{vout} not found"),
+        )),
+    }
+}
+
+async fn get_l1_anchors(
+    State(state): State<RpcState>,
+) -> Result<Json<Vec<L1AnchorRecord>>, ApiError> {
+    Ok(Json(state.handle.list_l1_anchors().await?))
+}
+
+async fn post_l1_anchor(State(state): State<RpcState>) -> Result<Json<L1AnchorRecord>, ApiError> {
+    Ok(Json(state.handle.publish_l1_anchor(None).await?))
 }
 
 pub struct RpcServerHandle {

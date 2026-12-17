@@ -1,4 +1,5 @@
 use crate::domain::crypto::Hash256;
+use crate::domain::l1::{L1AnchorRecord, PegOutReceipt};
 use crate::domain::model::{
     BlockPackage, ChainTip, CommitteeConfig, OutPoint, UndoData, UtxoEntry,
 };
@@ -19,6 +20,10 @@ const UTXO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("utxos");
 /// Secondary B-tree index: `pk_hash (32B) || txid (32B) || vout_be (4B)` -> `&[]`
 /// Enables O(log N + k) balance and coin-selection queries instead of O(N) full scans.
 const ADDRESS_UTXO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("address_utxos");
+/// Persisted Peg-Out burn receipts: `height_be(8B) || l2_txid(32B) || l2_vout_be(4B)` -> `postcard(PegOutReceipt)`.
+const PEGOUTS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pegouts");
+/// Bitcoin L1 Taproot anchor records keyed by `l2_height`.
+const L1_ANCHORS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("l1_anchors");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
 const META_KEY_STUMP: &str = "stump";
@@ -26,6 +31,7 @@ const META_KEY_TIP: &str = "tip";
 const META_KEY_COMMITTEE: &str = "committee";
 
 const ADDR_INDEX_KEY_LEN: usize = 32 + 32 + 4;
+const PEGOUT_KEY_LEN: usize = 8 + 32 + 4;
 
 fn map_redb<E: std::fmt::Display>(err: E) -> RepositoryError {
     RepositoryError::Backend(err.to_string())
@@ -55,6 +61,15 @@ fn parse_outpoint_from_addr_key(key: &[u8]) -> Option<OutPoint> {
     Some(OutPoint { txid, vout })
 }
 
+#[inline]
+fn make_pegout_key(height: u64, l2_txid: &Hash256, l2_vout: u32) -> [u8; PEGOUT_KEY_LEN] {
+    let mut key = [0u8; PEGOUT_KEY_LEN];
+    key[0..8].copy_from_slice(&height.to_be_bytes());
+    key[8..40].copy_from_slice(l2_txid);
+    key[40..44].copy_from_slice(&l2_vout.to_be_bytes());
+    key
+}
+
 /// ACID Copy-on-Write persistence adapter backed by `redb`.
 pub struct RedbStore {
     db: Database,
@@ -72,6 +87,8 @@ impl RedbStore {
                 .map_err(map_redb)?;
             write_txn.open_table(UTXO_TABLE).map_err(map_redb)?;
             write_txn.open_table(ADDRESS_UTXO_TABLE).map_err(map_redb)?;
+            write_txn.open_table(PEGOUTS_TABLE).map_err(map_redb)?;
+            write_txn.open_table(L1_ANCHORS_TABLE).map_err(map_redb)?;
             write_txn.open_table(META_TABLE).map_err(map_redb)?;
         }
         write_txn.commit().map_err(map_redb)?;
@@ -104,6 +121,15 @@ impl StateRepository for RedbStore {
         let tip_bytes = postcard::to_allocvec(commit.tip).map_err(map_ser)?;
         let pkg_bytes = postcard::to_allocvec(commit.package).map_err(map_ser)?;
         let undo_bytes = postcard::to_allocvec(commit.undo_data).map_err(map_ser)?;
+
+        let mut pegout_items: Vec<([u8; PEGOUT_KEY_LEN], Vec<u8>)> =
+            Vec::with_capacity(commit.pegout_receipts.len());
+        for receipt in commit.pegout_receipts {
+            pegout_items.push((
+                make_pegout_key(commit.height, &receipt.l2_txid, receipt.l2_vout),
+                postcard::to_allocvec(receipt).map_err(map_ser)?,
+            ));
+        }
 
         let mut removed_items: Vec<(OutPoint, Vec<u8>)> = Vec::new();
         let mut added_items: Vec<(Vec<u8>, Vec<u8>, [u8; ADDR_INDEX_KEY_LEN])> = Vec::new();
@@ -202,6 +228,15 @@ impl StateRepository for RedbStore {
             meta_table
                 .insert(META_KEY_TIP, tip_bytes.as_slice())
                 .map_err(map_redb)?;
+
+            if !pegout_items.is_empty() {
+                let mut pegouts_table = write_txn.open_table(PEGOUTS_TABLE).map_err(map_redb)?;
+                for (key, val) in &pegout_items {
+                    pegouts_table
+                        .insert(key.as_slice(), val.as_slice())
+                        .map_err(map_redb)?;
+                }
+            }
         }
         write_txn.commit().map_err(map_redb)?;
         Ok(())
@@ -250,6 +285,28 @@ impl StateRepository for RedbStore {
                 .open_table(FOREST_CHECKPOINTS_TABLE)
                 .map_err(map_redb)?;
             cp_table.remove(current_tip.height).map_err(map_redb)?;
+
+            {
+                let mut pegouts_table = write_txn.open_table(PEGOUTS_TABLE).map_err(map_redb)?;
+                let mut start_key = [0u8; PEGOUT_KEY_LEN];
+                start_key[0..8].copy_from_slice(&current_tip.height.to_be_bytes());
+                let mut end_key = [0xFFu8; PEGOUT_KEY_LEN];
+                end_key[0..8].copy_from_slice(&current_tip.height.to_be_bytes());
+                let doomed_keys: Vec<Vec<u8>> = pegouts_table
+                    .range(start_key.as_slice()..=end_key.as_slice())
+                    .map_err(map_redb)?
+                    .filter_map(|res| res.ok().map(|(k, _)| k.value().to_vec()))
+                    .collect();
+                for k in doomed_keys {
+                    pegouts_table.remove(k.as_slice()).map_err(map_redb)?;
+                }
+            }
+
+            {
+                let mut anchors_table =
+                    write_txn.open_table(L1_ANCHORS_TABLE).map_err(map_redb)?;
+                anchors_table.remove(current_tip.height).map_err(map_redb)?;
+            }
 
             if restore_utxo_index {
                 let mut utxo_table = write_txn.open_table(UTXO_TABLE).map_err(map_redb)?;
@@ -469,6 +526,81 @@ impl StateRepository for RedbStore {
         if let Some(item) = range.next_back() {
             let (k, v) = item.map_err(map_redb)?;
             Ok(Some((k.value(), v.value().to_vec())))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn list_pegouts(&self, from_height: u64) -> Result<Vec<PegOutReceipt>, RepositoryError> {
+        let mut start_key = [0u8; PEGOUT_KEY_LEN];
+        start_key[0..8].copy_from_slice(&from_height.to_be_bytes());
+        let end_key = [0xFFu8; PEGOUT_KEY_LEN];
+
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(PEGOUTS_TABLE).map_err(map_redb)?;
+        let mut out = Vec::new();
+        for item in table
+            .range(start_key.as_slice()..=end_key.as_slice())
+            .map_err(map_redb)?
+        {
+            let (_, v) = item.map_err(map_redb)?;
+            let receipt: PegOutReceipt = postcard::from_bytes(v.value()).map_err(map_ser)?;
+            out.push(receipt);
+        }
+        Ok(out)
+    }
+
+    fn find_pegout(
+        &self,
+        l2_txid: &Hash256,
+        l2_vout: u32,
+    ) -> Result<Option<PegOutReceipt>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(PEGOUTS_TABLE).map_err(map_redb)?;
+        let vout_be = l2_vout.to_be_bytes();
+        for item in table.iter().map_err(map_redb)? {
+            let (k, v) = item.map_err(map_redb)?;
+            let kb = k.value();
+            if kb.len() == PEGOUT_KEY_LEN && &kb[8..40] == l2_txid && kb[40..44] == vout_be {
+                let receipt: PegOutReceipt = postcard::from_bytes(v.value()).map_err(map_ser)?;
+                return Ok(Some(receipt));
+            }
+        }
+        Ok(None)
+    }
+
+    fn save_l1_anchor(&self, record: &L1AnchorRecord) -> Result<(), RepositoryError> {
+        let bytes = postcard::to_allocvec(record).map_err(map_ser)?;
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut table = write_txn.open_table(L1_ANCHORS_TABLE).map_err(map_redb)?;
+            table
+                .insert(record.commitment.l2_height, bytes.as_slice())
+                .map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    fn list_l1_anchors(&self) -> Result<Vec<L1AnchorRecord>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(L1_ANCHORS_TABLE).map_err(map_redb)?;
+        let mut out = Vec::new();
+        for item in table.iter().map_err(map_redb)? {
+            let (_, v) = item.map_err(map_redb)?;
+            let rec: L1AnchorRecord = postcard::from_bytes(v.value()).map_err(map_ser)?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    fn latest_l1_anchor(&self) -> Result<Option<L1AnchorRecord>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(L1_ANCHORS_TABLE).map_err(map_redb)?;
+        if let Some(item) = table.iter().map_err(map_redb)?.next_back() {
+            let (_, v) = item.map_err(map_redb)?;
+            let rec: L1AnchorRecord = postcard::from_bytes(v.value()).map_err(map_ser)?;
+            Ok(Some(rec))
         } else {
             Ok(None)
         }
