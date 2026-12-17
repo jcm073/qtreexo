@@ -10,7 +10,7 @@ O sistema adota uma topologia dual inspirada em Utreexo + BFT Federado:
 
 - **Bridge Node (`--mode bridge`)**: Mantém o acumulador completo (`MemForest`), índice $O(1)$ anti-DoS pré-assinatura, `UTXO_TABLE` para consultas de saldo, mempool completa (validando `SingleKey` + `MastScript`), observação/âncora **Bitcoin L1 via Esplora** (`p2tr` / `p2mr`) e provas Utreexo + `spent_utxos`.
 - **Validator Node (`--mode validator`)**: Nó **100% *stateless*** que valida blocos apenas com o `Stump` Utreexo (kilobytes de RAM), executa `BftDriver` ($N \ge 4$, `Propose/Prevote/Precommit`), verifica scripts **L2 MAST P2MR** e assinaturas `ML-DSA-65` em paralelo via `rayon`, persiste recibos `pegouts`/`l1_anchors` e mantém `0` registros na `UTXO_TABLE`.
-- **Cliente / Wallet CLI**: Interage via API HTTP/JSON (`axum`) ou diretamente sobre o banco local quando offline, utilizando `wallet.key` cifrado com `Argon2id` + `ChaCha20-Poly1305` (suportando transferências padrão, `peg-out`, `peg-out-proof` e `anchor-l1`).
+- **Cliente / Wallet CLI / Indexador**: Interage via API HTTP/JSON (`axum`), API **gRPC** binária HTTP/2 (`tonic` + `zstd` + `tonic-health` + `tonic-reflection`) ou diretamente sobre o banco local quando offline, utilizando `wallet.key` cifrado com `Argon2id` + `ChaCha20-Poly1305` (suportando transferências padrão, `peg-out`, `peg-out-proof` e `anchor-l1`).
 
 ```mermaid
 flowchart TD
@@ -19,10 +19,12 @@ flowchart TD
 
     subgraph BridgeNode["Bridge Node (--mode bridge)"]
         BRPC["Axum HTTP/JSON RPC (TCP ex: 8080)"]
+        BGRPC["Tonic gRPC HTTP/2 + Zstd + Health/Reflection (TCP ex: 50051)"]
         BP2P["libp2p Swarm + BftDriver (TCP ex: 9001 + UDP mDNS 5353)"]
         BActor["NodeActor (Thread dedicada + Esplora L1Settlement)"]
         BDB[("redb Embutido (bridge.redb - blocks, utxos, pegouts, l1_anchors)")]
         BRPC -- "mpsc/oneshot" --> BActor
+        BGRPC <-- "mpsc/oneshot + broadcast" --> BActor
         BP2P <-- "mpsc + broadcast" --> BActor
         BActor -- "Transacao ACID in-process" --> BDB
     end
@@ -46,6 +48,7 @@ flowchart TD
     end
 
     Client -- "HTTP/JSON (/tx, /tx/sealed, /l1/*)" --> BRPC
+    Client -- "gRPC HTTP/2 + Zstd (QtreexoNode, Health, Reflection)" --> BGRPC
     Client -- "HTTP/JSON (GET /health, /blocks, /l1/pegouts)" --> VRPC1
     BActor <-- "HTTPS/HTTP Outbound 443/3002 (Peg-In QPI1 + Ancora P2TR/P2MR)" --> BitcoinL1
     BP2P <-- "Gossipsub + Request-Response Sync + BFT (TCP Noise/Yamux)" --> VP2P1
@@ -64,6 +67,7 @@ Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis 
 | **P2P Swarm (`libp2p`)** | `TCP` + `Noise` + `Yamux` + `Gossipsub` + `Request-Response` | `/ip4/0.0.0.0/tcp/0` (efêmera se omitida); recomendado **`9001`..`900N`** | `--p2p-listen` / `--bootstrap-peer` / `--p2p-key` | Propagação de transações, consenso BFT (`blockchain/bft/v1`), `CompactBlock` Relay e sync unicast (`/qtreexo/sync/1.0.0`) com `PeerId` persistente |
 | **Descoberta LAN (`mDNS`)** | `UDP` Multicast (`224.0.0.251` / `ff02::fb`) | **`5353/UDP`** (padrão `libp2p::mdns`) | Automática quando P2P está ativo | Descoberta zero-config de peers na mesma rede local (opcional em WAN, onde se usa `--bootstrap-peer`) |
 | **API HTTP/JSON (`axum`)** | `TCP` / `HTTP/1.1` + `JSON` | Desativada por padrão; recomendado **`8080`** (Bridge), **`8081`+** (Validators) | `--rpc-listen` | Consulta de estado (`/health`, `/blocks/{height}`, `/address/{pk}/balance`, `/mempool`), envio de txs (`/tx`, `/kem/pubkey`, `/tx/sealed`) e L1 (`/l1/pegouts`, `/l1/pegouts/{txid}/{vout}/proof`, `/l1/anchors`, `POST /l1/anchor`) |
+| **API gRPC (`tonic` + `protox`)** | `TCP` / `HTTP/2` + Protobuf + `zstd` | Desativada por padrão; recomendado **`50051`** | `--grpc-listen` | Interface binária de alta vazão (`qtreexo.v1.QtreexoNode`, 15 RPCs: `GetBlock`, `SubmitTransactionStream`, `SubmitSealedTransaction`, `GetPegOutProof`, `SubscribeBlocks`/`Transactions`/`PegOuts`), **`grpc.health.v1.Health`** (Kubernetes) e **Server Reflection v1/v1alpha** (`grpcurl`) |
 | **Conector Bitcoin L1 (`esplora-client`)** | `HTTPS/HTTP` REST (Esplora API) + BIP-341 P2TR / BIP-360 P2MR | **`443/TCP`** (Signet/Mainnet) ou **`3002/TCP`** (Regtest local) | `--esplora-url` / `--btc-network` / `--l1-output-mode` / `--l1-vault-address` / `--l1-anchor-sk` | Observação de depósitos Peg-In (`OP_RETURN "QPI1"`), polling de altura L1 em `spawn_blocking` e broadcast de âncoras P2TR (`p2tr`) ou P2MR (`p2mr`, bloqueado em `mainnet`) |
 | **Banco de Dados (`redb`)** | **Embutido (*in-process*, arquivo local)** | **Nenhuma porta de rede** (sem socket TCP/UDP) | `--db-path` | Persistência ACID Copy-on-Write direta em arquivo local com lock exclusivo do processo |
 
@@ -80,7 +84,7 @@ Definidos em [src/adapters/p2p_network.rs](file:///home/jc/Projetos/Rust/blockch
 | `/qtreexo/sync/1.0.0` (Unicast) | `SyncRequest::{GetBlocks, GetBlockTxs}` ↔ `SyncResponse` | `libp2p::request_response` ponto-a-ponto (`zstd` + `postcard` enquadrado com teto **4 MiB**) evitando broadcast desnecessário |
 
 > **Sigilo Pós-Quântico na Camada de Aplicação:**
-> Embora o transporte `libp2p-noise` utilize X25519 clássico, cargas sensíveis podem trafegar encapsuladas em `WireMessage::Sealed(PqSealedEnvelope)` (no P2P) e `POST /tx/sealed` (no RPC) usando **ML-KEM-768 (FIPS 203) + BLAKE3-KDF (256 bits) + ChaCha20-Poly1305 (RFC 8439)**.
+> Embora o transporte `libp2p-noise` utilize X25519 clássico, cargas sensíveis podem trafegar encapsuladas em `WireMessage::Sealed(PqSealedEnvelope)` (no P2P), `POST /tx/sealed` (no REST) e `SubmitSealedTransaction` (no gRPC) usando **ML-KEM-768 (FIPS 203) + BLAKE3-KDF (256 bits) + ChaCha20-Poly1305 (RFC 8439)** com AADs separados por protocolo.
 
 ---
 
@@ -144,12 +148,14 @@ Para lidar com concorrência assíncrona (`tokio`) sem locks bloqueantes e respe
 ```mermaid
 flowchart LR
     RPC["Axum Handlers (Tokio Multi-Thread)"] -- "NodeHandle (Clone+Send+Sync)" --> Ch["mpsc::channel(256) (NodeCommand + oneshot reply)"]
+    GRPC["Tonic gRPC Handlers (Tokio + Server Streams)"] -- "NodeHandle" --> Ch
     P2P["libp2p Swarm + BftDriver (Tokio)"] -- "NodeHandle" --> Ch
     Poller["Esplora L1 Poller (spawn_blocking)"] -- "L1Settlement cache" --> Actor
     CLI["Comandos CLI (mine / send / balance / peg-out / peg-out-proof / anchor-l1)"] -- "NodeHandle" --> Ch
 
     Ch --> Actor["Thread 'blockchain-actor' (Dona exclusiva de RedbStore + Mempool + BridgeService)"]
     Actor -- "broadcast::channel(256) (NodeEvent)" --> P2P
+    Actor -- "broadcast::channel(256) (NodeEvent)" --> GRPC
     Actor -- "trait StateRepository (ACID)" --> Redb["RedbStore (src/adapters/redb_store.rs)"]
     Redb -- "File I/O + Lock exclusivo" --> Disk[("Arquivo .redb em disco")]
 ```
@@ -188,5 +194,6 @@ Definidas em [src/adapters/redb_store.rs](file:///home/jc/Projetos/Rust/blockcha
 | **Inbound / Outbound** | `9001` (ou porta `--p2p-listen`) | TCP | Outros nós da rede (`Bridge` / `Validators`) | Comunicação `libp2p` (`Noise` + `Yamux` + `Gossipsub`) |
 | **LAN apenas** | `5353` | UDP | Rede local (multicast) | Opcional; em nuvem/WAN use `--bootstrap-peer` |
 | **Inbound (restrito)** | `8080` (ou porta `--rpc-listen`) | TCP | Clientes autorizados / Reverse Proxy TLS | Recomenda-se `127.0.0.1:8080` atrás de Nginx/Caddy com TLS em produção |
+| **Inbound (restrito)** | `50051` (ou porta `--grpc-listen`) | TCP (HTTP/2) | Indexadores / Wallets / Kubernetes Probes | Expor atrás de proxy HTTP/2 com mTLS em produção ou `127.0.0.1:50051` localmente |
 | **Outbound (L1 Esplora)** | `443` (ou `3002` Regtest) | TCP (HTTPS/HTTP) | Servidor Esplora (`--esplora-url`) | Necessária apenas quando observação Peg-In / ancoragem L1 estiver habilitada |
 | **Nenhuma** | — | — | — | `redb` é local em disco (proteger permissões do arquivo `.redb` e do `wallet.key` com `chmod 600`) |

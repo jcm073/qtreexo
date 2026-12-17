@@ -42,7 +42,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Servidor HTTP/JSON **`axum`** (`/health`, `/blocks/{height}`, `/address/{pk_hash}/balance`, `/mempool`, `/tx`, `/kem/pubkey`, `/tx/sealed`)
 - [x] Keystore local CLI (`wallet.key`) com **`Argon2id` (64 MiB, 3 iterações, 1 thread) + `ChaCha20-Poly1305`** e parâmetros vinculados no AAD contra ataque de downgrade
 - [x] CLI completa (`keygen --out`, `start --mode bridge|validator`, `mine`, `send --wallet`, `balance`)
-- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 33 testes de integração/propriedade nas 7 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs` e `mast_bip360_tests.rs`) e `cargo audit` (0 vulnerabilidades)
+- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 37 testes de integração/propriedade nas 8 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs`, `mast_bip360_tests.rs` e `grpc_tests.rs`) e `cargo audit` (0 vulnerabilidades)
 
 ## Marco 0 — Hardening do Núcleo, Escalabilidade de Disco & Baseline Git
 - [x] Blindagem do `.gitignore` (`*.redb`, `pql2_db*`, `*.key`) e commit baseline inicial da arquitetura Hexagonal
@@ -67,6 +67,12 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 ## Marco 2.5 — BIP-360 P2MR L1 Dual-Mode & L2 MAST / Mini-Tapscript Pós-Quântico
 - [x] Árvores **MAST estilo BIP-360 (`P2MR`, sem chave interna)** e **Mini-Tapscript PQC** na L2 (`src/domain/mast.rs`): `MastTree`, `MastControlBlock` (`1 + 32·m` bytes com `0xc1`), `TxOut::mast`, multisig $k$-de-$n$ (`CheckMultiSig`), timelocks `CheckLockTimeVerify`/`CheckSequenceVerify`, HTLC cross-chain `CheckHashLockSha256` + `CheckHashLockBlake3` e verificação paralela em **`rayon`** (`MAX_INPUTS_PER_BLOCK = 4000` assinaturas/bloco)
 - [x] L1 Dual-Mode (`TaprootP2tr` / `Bip360P2mr`) em `src/adapters/bitcoin_taproot.rs`, `l1_settlement.rs` e CLI (`--l1-output-mode p2tr|p2mr`): `P2mrVault` (`OP_2 <32B>` `bc1z...`, control blocks de 33 B), âncoras P2MR e trava automática de segurança impedindo `Bip360P2mr` em `Mainnet` antes do softfork
+
+## Marco 3A — API gRPC Puro-Rust (`tonic` + `protox` + `tonic-health` + `tonic-reflection`)
+- [x] Contrato Protobuf `qtreexo.v1.QtreexoNode` (`proto/qtreexo.proto`, 15 RPCs) compilado **100% em Rust puro** via `protox` + `tonic-prost-build` em `build.rs` (zero dependência de `protoc` C++ externo em CI/Docker)
+- [x] Adaptador gRPC assíncrono (`src/adapters/grpc_api.rs`, flag `--grpc-listen`) com compressão **`zstd`**, limites anti-DoS (4 MiB inbound / 32 MiB outbound), lote `SubmitTransactionStream` e streaming reativo *zero-polling* (`SubscribeBlocks`, `SubscribeTransactions`, `SubscribePegOuts`)
+- [x] Submissão privada pós-quântica sobre gRPC (`GetKemPublicKey` + `SubmitSealedTransaction`) com contexto AAD isolado (`GRPC_SEALED_TX_AAD`)
+- [x] Suporte nativo a **`tonic-health`** (`grpc.health.v1.Health` para probes Kubernetes) e **`tonic-reflection` v1/v1alpha** (`FileDescriptorSet` embutido para `grpcurl`/Postman), validados em `tests/grpc_tests.rs`
 
 ## Etapa 5 — Liquidação Bitcoin L1 Real & Provas ZK-STARK
 - [x] Adaptador concreto `BitcoinEsploraSettlement` usando `rust-bitcoin` + `esplora-client` (Signet / Testnet / Regtest / Mainnet) para observar depósitos Peg-In com 6+ confirmações reais

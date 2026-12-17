@@ -3,6 +3,7 @@ use blockchain::adapters::bitcoin_taproot::{
     BitcoinNetwork, L1OutputMode, TaprootKeypair, derive_anchor_p2mr_output,
     derive_anchor_taproot_output, parse_bitcoin_address_script,
 };
+use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::keystore::EncryptedKeystore;
 use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
 use blockchain::adapters::node_actor::{NodeConfig, NodeEvent, NodeMode, spawn_node_actor};
@@ -10,7 +11,7 @@ use blockchain::adapters::p2p_network::{P2pConfig, spawn_p2p};
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::model::{CommitteeConfig, DEFAULT_CHAIN_ID};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -44,6 +45,74 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args)]
+struct StartArgs {
+    #[arg(short, long, default_value = "./pql2_db")]
+    db_path: PathBuf,
+    #[arg(long, value_enum, default_value_t = CliMode::Bridge)]
+    mode: CliMode,
+    /// Committee member ML-DSA-65 public keys (hex); specify 4+ for BFT quorum or 1 for local dev
+    #[arg(long)]
+    committee_pk: Vec<String>,
+    /// Optional libp2p listen multiaddr (e.g. /ip4/0.0.0.0/tcp/9000)
+    #[arg(long)]
+    p2p_listen: Option<String>,
+    /// Optional bootstrap peer multiaddr(s) to dial
+    #[arg(long)]
+    bootstrap_peer: Vec<String>,
+    /// Optional path to persist libp2p Ed25519 identity keypair for a stable PeerId
+    #[arg(long)]
+    p2p_key: Option<PathBuf>,
+    /// Optional HTTP/JSON RPC listen address (e.g. 127.0.0.1:8080)
+    #[arg(long)]
+    rpc_listen: Option<SocketAddr>,
+    /// Optional high-performance gRPC listen address (e.g. 127.0.0.1:50051)
+    #[arg(long)]
+    grpc_listen: Option<SocketAddr>,
+    /// Participate in live distributed BFT consensus as this 0-based committee validator index
+    #[arg(long)]
+    validator_index: Option<u16>,
+    /// Encrypted keystore (`wallet.key`) for BFT validator signing
+    #[arg(long)]
+    validator_wallet: Option<PathBuf>,
+    /// Password to unlock `--validator-wallet`
+    #[arg(long)]
+    validator_password: Option<String>,
+    /// Plaintext 32-byte ML-DSA-65 seed (hex, dev/testing only) for BFT validator signing
+    #[arg(long)]
+    validator_sk: Option<String>,
+    /// Proposal delay (ms) when this validator is round proposer
+    #[arg(long, default_value_t = 2000)]
+    block_interval_ms: u64,
+    /// Base BFT step timeout (ms) before view-change
+    #[arg(long, default_value_t = 3000)]
+    bft_timeout_ms: u64,
+    /// Optional coinbase recipient PK hash (hex) when proposing blocks
+    #[arg(long)]
+    reward_to: Option<String>,
+    /// Optional Bitcoin L1 Esplora HTTP API URL for real Peg-In observation & Taproot anchoring
+    #[arg(long)]
+    esplora_url: Option<String>,
+    /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
+    #[arg(long, default_value = "signet")]
+    btc_network: String,
+    /// Optional Bitcoin L1 Taproot vault address monitored for Peg-In deposits
+    #[arg(long)]
+    l1_vault_address: Option<String>,
+    /// Optional 32-byte hex secp256k1 keypair used to sign Bitcoin L1 Taproot anchor txs
+    #[arg(long)]
+    l1_anchor_sk: Option<String>,
+    /// Automatically publish an L1 Taproot anchor every N committed L2 blocks (0 = disabled)
+    #[arg(long, default_value_t = 0)]
+    l1_anchor_interval: u64,
+    /// Background Esplora L1 tip polling interval in seconds
+    #[arg(long, default_value_t = 15)]
+    l1_poll_secs: u64,
+    /// Bitcoin L1 anchor output locking mode (`p2tr` BIP-341 or `p2mr` BIP-360)
+    #[arg(long, default_value = "p2tr")]
+    l1_output_mode: String,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Generate a post-quantum ML-DSA-65 keypair (optionally encrypted to wallet.key with Argon2id)
@@ -59,69 +128,7 @@ enum Commands {
         password: Option<String>,
     },
     /// Start the node in `--mode bridge` or `--mode validator` (100% stateless Utreexo Stump)
-    Start {
-        #[arg(short, long, default_value = "./pql2_db")]
-        db_path: PathBuf,
-        #[arg(long, value_enum, default_value_t = CliMode::Bridge)]
-        mode: CliMode,
-        /// Committee member ML-DSA-65 public keys (hex); specify 4+ for BFT quorum or 1 for local dev
-        #[arg(long)]
-        committee_pk: Vec<String>,
-        /// Optional libp2p listen multiaddr (e.g. /ip4/0.0.0.0/tcp/9000)
-        #[arg(long)]
-        p2p_listen: Option<String>,
-        /// Optional bootstrap peer multiaddr(s) to dial
-        #[arg(long)]
-        bootstrap_peer: Vec<String>,
-        /// Optional path to persist libp2p Ed25519 identity keypair for a stable PeerId
-        #[arg(long)]
-        p2p_key: Option<PathBuf>,
-        /// Optional HTTP/JSON RPC listen address (e.g. 127.0.0.1:8080)
-        #[arg(long)]
-        rpc_listen: Option<SocketAddr>,
-        /// Participate in live distributed BFT consensus as this 0-based committee validator index
-        #[arg(long)]
-        validator_index: Option<u16>,
-        /// Encrypted keystore (`wallet.key`) for BFT validator signing
-        #[arg(long)]
-        validator_wallet: Option<PathBuf>,
-        /// Password to unlock `--validator-wallet`
-        #[arg(long)]
-        validator_password: Option<String>,
-        /// Plaintext 32-byte ML-DSA-65 seed (hex, dev/testing only) for BFT validator signing
-        #[arg(long)]
-        validator_sk: Option<String>,
-        /// Proposal delay (ms) when this validator is round proposer
-        #[arg(long, default_value_t = 2000)]
-        block_interval_ms: u64,
-        /// Base BFT step timeout (ms) before view-change
-        #[arg(long, default_value_t = 3000)]
-        bft_timeout_ms: u64,
-        /// Optional coinbase recipient PK hash (hex) when proposing blocks
-        #[arg(long)]
-        reward_to: Option<String>,
-        /// Optional Bitcoin L1 Esplora HTTP API URL for real Peg-In observation & Taproot anchoring
-        #[arg(long)]
-        esplora_url: Option<String>,
-        /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
-        #[arg(long, default_value = "signet")]
-        btc_network: String,
-        /// Optional Bitcoin L1 Taproot vault address monitored for Peg-In deposits
-        #[arg(long)]
-        l1_vault_address: Option<String>,
-        /// Optional 32-byte hex secp256k1 keypair used to sign Bitcoin L1 Taproot anchor txs
-        #[arg(long)]
-        l1_anchor_sk: Option<String>,
-        /// Automatically publish an L1 Taproot anchor every N committed L2 blocks (0 = disabled)
-        #[arg(long, default_value_t = 0)]
-        l1_anchor_interval: u64,
-        /// Background Esplora L1 tip polling interval in seconds
-        #[arg(long, default_value_t = 15)]
-        l1_poll_secs: u64,
-        /// Bitcoin L1 anchor output locking mode (`p2tr` BIP-341 or `p2mr` BIP-360)
-        #[arg(long, default_value = "p2tr")]
-        l1_output_mode: String,
-    },
+    Start(Box<StartArgs>),
     /// Query balance and UTXOs for an address (Bridge DB)
     Balance {
         #[arg(short, long, default_value = "./pql2_db")]
@@ -365,29 +372,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Start {
-            db_path,
-            mode,
-            committee_pk,
-            p2p_listen,
-            bootstrap_peer,
-            p2p_key,
-            rpc_listen,
-            validator_index,
-            validator_wallet,
-            validator_password,
-            validator_sk,
-            block_interval_ms,
-            bft_timeout_ms,
-            reward_to,
-            esplora_url,
-            btc_network,
-            l1_vault_address,
-            l1_anchor_sk,
-            l1_anchor_interval,
-            l1_poll_secs,
-            l1_output_mode,
-        } => {
+        Commands::Start(args) => {
+            let StartArgs {
+                db_path,
+                mode,
+                committee_pk,
+                p2p_listen,
+                bootstrap_peer,
+                p2p_key,
+                rpc_listen,
+                grpc_listen,
+                validator_index,
+                validator_wallet,
+                validator_password,
+                validator_sk,
+                block_interval_ms,
+                bft_timeout_ms,
+                reward_to,
+                esplora_url,
+                btc_network,
+                l1_vault_address,
+                l1_anchor_sk,
+                l1_anchor_interval,
+                l1_poll_secs,
+                l1_output_mode,
+            } = *args;
             let mut pks = Vec::with_capacity(committee_pk.len());
             for pk_hex in committee_pk {
                 pks.push(MlDsaPublicKey::from_bytes(&hex::decode(pk_hex)?)?);
@@ -534,7 +543,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rpc_handle = Some(rpc);
             }
 
-            if p2p_handle.is_some() || rpc_handle.is_some() {
+            let mut grpc_handle = None;
+            if let Some(grpc_addr) = grpc_listen {
+                if rpc_handle.is_none() {
+                    println!("ML-KEM-768 RPC/gRPC pubkey: {}", hex::encode(&kem_pair.1.0));
+                }
+                let grpc = spawn_grpc_server(
+                    grpc_addr,
+                    GrpcState {
+                        handle: handle.clone(),
+                        kem_keypair: Some(kem_pair.clone()),
+                    },
+                )
+                .await?;
+                println!(
+                    "gRPC listening on http://{} (zstd, health, reflection v1/v1alpha)",
+                    grpc.local_addr
+                );
+                grpc_handle = Some(grpc);
+            }
+
+            if p2p_handle.is_some() || rpc_handle.is_some() || grpc_handle.is_some() {
                 println!("Node running. Press Ctrl+C to shut down gracefully.");
                 tokio::signal::ctrl_c().await?;
                 if let Some(stop_tx) = l1_anchor_task {
@@ -545,6 +574,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(bft) = bft_handle {
                     bft.shutdown();
+                }
+                if let Some(grpc) = grpc_handle {
+                    grpc.shutdown();
                 }
                 if let Some(rpc) = rpc_handle {
                     rpc.shutdown();

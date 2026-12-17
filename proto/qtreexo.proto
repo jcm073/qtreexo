@@ -1,0 +1,208 @@
+syntax = "proto3";
+
+package qtreexo.v1;
+
+// High-performance binary gRPC node interface for Qtreexo (Utreexo + BFT + PQC + Bitcoin L1).
+service QtreexoNode {
+  // Core unary node queries
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+  rpc GetBlock(GetBlockRequest) returns (GetBlockResponse);
+  rpc GetBalance(GetBalanceRequest) returns (GetBalanceResponse);
+  rpc GetMempool(GetMempoolRequest) returns (GetMempoolResponse);
+
+  // Binary & ML-KEM-768 PQC sealed transaction ingestion
+  rpc SubmitTransaction(SubmitTransactionRequest) returns (SubmitTransactionResponse);
+  rpc SubmitTransactionStream(stream SubmitTransactionRequest) returns (SubmitTransactionStreamResponse);
+  rpc GetKemPublicKey(GetKemPublicKeyRequest) returns (GetKemPublicKeyResponse);
+  rpc SubmitSealedTransaction(SubmitSealedTransactionRequest) returns (SubmitTransactionResponse);
+
+  // Bitcoin L1 bridge & Taproot / BIP-360 P2MR anchoring
+  rpc ListPegOuts(ListPegOutsRequest) returns (ListPegOutsResponse);
+  rpc GetPegOutProof(GetPegOutProofRequest) returns (GetPegOutProofResponse);
+  rpc ListL1Anchors(ListL1AnchorsRequest) returns (ListL1AnchorsResponse);
+  rpc PublishL1Anchor(PublishL1AnchorRequest) returns (L1AnchorRecordMsg);
+
+  // Reactive zero-polling server streams
+  rpc SubscribeBlocks(SubscribeBlocksRequest) returns (stream BlockEvent);
+  rpc SubscribeTransactions(SubscribeTransactionsRequest) returns (stream TransactionEvent);
+  rpc SubscribePegOuts(SubscribePegOutsRequest) returns (stream PegOutReceiptMsg);
+}
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  string mode = 1;
+  uint32 chain_id = 2;
+  uint64 height = 3;
+  bytes tip_hash = 4;
+  uint64 tip_timestamp = 5;
+  uint64 utxo_count = 6;
+  uint64 mempool_size = 7;
+  uint32 committee_size = 8;
+  uint32 committee_quorum = 9;
+  uint64 l1_anchor_height = 10;
+  string latest_bitcoin_anchor_txid = 11;
+}
+
+message GetBlockRequest {
+  uint64 height = 1;
+  bool include_utreexo_proof = 2;
+}
+
+message GetBlockResponse {
+  bytes block_hash = 1;
+  uint64 height = 2;
+  bytes prev_block_hash = 3;
+  bytes merkle_root = 4;
+  bytes utreexo_root_hash = 5;
+  bytes bitcoin_anchor_txid = 6;
+  uint64 l1_anchor_height = 7;
+  uint64 timestamp = 8;
+  uint32 tx_count = 9;
+  uint32 vote_count = 10;
+  bytes block_bytes = 11;
+  bytes block_package_bytes = 12;
+}
+
+message GetBalanceRequest {
+  bytes pk_hash = 1;
+}
+
+message UtxoItem {
+  bytes txid = 1;
+  uint32 vout = 2;
+  uint64 value_sats = 3;
+  uint64 height = 4;
+}
+
+message GetBalanceResponse {
+  bytes pk_hash = 1;
+  uint64 balance_sats = 2;
+  repeated UtxoItem utxos = 3;
+}
+
+message GetMempoolRequest {}
+
+message GetMempoolResponse {
+  uint64 count = 1;
+  uint64 total_fees_sats = 2;
+  repeated bytes txids = 3;
+}
+
+message SubmitTransactionRequest {
+  bytes tx_bytes = 1;
+}
+
+message SubmitTransactionResponse {
+  bytes txid = 1;
+}
+
+message SubmitTxItemResult {
+  uint64 index = 1;
+  bool accepted = 2;
+  bytes txid = 3;
+  string error = 4;
+}
+
+message SubmitTransactionStreamResponse {
+  uint64 accepted = 1;
+  uint64 rejected = 2;
+  repeated SubmitTxItemResult results = 3;
+}
+
+message GetKemPublicKeyRequest {}
+
+message GetKemPublicKeyResponse {
+  string algorithm = 1;
+  bytes public_key = 2;
+  bytes aad = 3;
+}
+
+message SubmitSealedTransactionRequest {
+  bytes envelope_bytes = 1;
+}
+
+message ListPegOutsRequest {
+  uint64 from_height = 1;
+}
+
+message PegOutReceiptMsg {
+  bytes l2_txid = 1;
+  uint32 l2_vout = 2;
+  uint64 l2_block_height = 3;
+  bytes l2_block_hash = 4;
+  uint64 amount_sats = 5;
+  bytes l1_script_pubkey = 6;
+  bool forced_exit = 7;
+  bytes receipt_hash = 8;
+}
+
+message ListPegOutsResponse {
+  repeated PegOutReceiptMsg receipts = 1;
+}
+
+message GetPegOutProofRequest {
+  bytes l2_txid = 1;
+  uint32 l2_vout = 2;
+}
+
+message GetPegOutProofResponse {
+  PegOutReceiptMsg receipt = 1;
+  uint32 forced_exit_timelock_blocks = 2;
+  uint32 committee_vote_count = 3;
+  bytes proof_bytes = 4;
+}
+
+message ListL1AnchorsRequest {}
+
+message L1AnchorRecordMsg {
+  uint32 chain_id = 1;
+  uint64 l2_height = 2;
+  bytes l2_block_hash = 3;
+  bytes utreexo_root_hash = 4;
+  bytes pegout_merkle_root = 5;
+  bytes commitment_hash = 6;
+  bytes bitcoin_txid = 7;
+  string bitcoin_txid_display = 8;
+  string taproot_script_pubkey_hex = 9;
+  bool broadcast = 10;
+}
+
+message ListL1AnchorsResponse {
+  repeated L1AnchorRecordMsg anchors = 1;
+}
+
+message PublishL1AnchorRequest {
+  optional uint64 height = 1;
+}
+
+message SubscribeBlocksRequest {
+  bool include_utreexo_proof = 1;
+}
+
+message BlockEvent {
+  bytes block_hash = 1;
+  uint64 height = 2;
+  bytes prev_block_hash = 3;
+  bytes merkle_root = 4;
+  bytes utreexo_root_hash = 5;
+  bytes bitcoin_anchor_txid = 6;
+  uint64 l1_anchor_height = 7;
+  uint64 timestamp = 8;
+  uint32 tx_count = 9;
+  uint32 vote_count = 10;
+  bytes block_bytes = 11;
+  bytes block_package_bytes = 12;
+}
+
+message SubscribeTransactionsRequest {}
+
+message TransactionEvent {
+  bytes txid = 1;
+  bytes wtxid = 2;
+  bytes tx_bytes = 3;
+  uint32 input_count = 4;
+  uint32 output_count = 5;
+}
+
+message SubscribePegOutsRequest {}

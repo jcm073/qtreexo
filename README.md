@@ -9,7 +9,7 @@
 | Dimensão | Implementação no Qtreexo (`blockchain`) |
 | :--- | :--- |
 | **Assinaturas & Scripts Pós-Quânticos** | **ML-DSA-65 (FIPS 204)** (`[u8; 1952]` PK, `[u8; 3309]` Sig, `ZeroizeOnDrop`) + **L2 MAST P2MR (`src/domain/mast.rs`)**: `TxOut::mast` (32 B sem chave interna), Control Blocks `1 + 32·m` (`0xc1`), multisig $k$-de-$n$, `CLTV`/`CSV` *stateless* e HTLCs `SHA-256`/`BLAKE3` |
-| **Criptografia de Transporte / Envelope** | **ML-KEM-768 (FIPS 203)** + **BLAKE3-KDF (256 bits)** + **ChaCha20-Poly1305 (RFC 8439)** para submissão privada de transações (`/tx/sealed`) e envelopes P2P |
+| **Criptografia de Transporte / Envelope** | **ML-KEM-768 (FIPS 203)** + **BLAKE3-KDF (256 bits)** + **ChaCha20-Poly1305 (RFC 8439)** para submissão privada de transações (HTTP `/tx/sealed`, gRPC `SubmitSealedTransaction` e envelopes P2P) com AADs isolados |
 | **Hashing & Anti-Replay** | `blake3::derive_key` com contextos de domínio dedicados (separação estrita `SingleKey` / `P2MR` / `PegOutBurn`), `TxBody` separado de `InputWitness` (`txid` não-maleável), `wtxid`, sighash BIP-143 & `mast_sighash` vinculado ao `leaf_hash` e Merkle root imune a CVE-2012-2459 |
 | **Escalabilidade de Estado (Utreexo)** | **Validator Node** 100% *stateless* (`Stump` em KB, `0` registros na `UTXO_TABLE`) + **Bridge Node** (`MemForest` persistido atomicamente + filtro anti-DoS $O(1)$ pré-assinatura + `Batch Proof Cache`) |
 | **Consenso & Performance** | **Protocolo BFT Distribuído ao Vivo** ($N \ge 4$, $f < N/3$, quórum $\ge \lfloor 2N/3 \rfloor + 1$): `Propose → Prevote → Precommit`, rotação *round-robin*, *locking/unlocking* estilo Tendermint, *view-change* exponencial, `EquivocationEvidence` e verificação paralela via **`rayon`** |
@@ -23,32 +23,35 @@
 ## Arquitetura (Hexagonal + Actor)
 
 ```text
-src/
-├── domain/                 # Núcleo 100% puro (zero I/O, determinístico)
-│   ├── error.rs            # DomainError tipado (thiserror)
-│   ├── crypto.rs           # ML-DSA-65 ([u8; N]), ML-KEM-768, ChaCha20-Poly1305, BLAKE3 derive_key
-│   ├── model.rs            # TxBody, InputWitness (SingleKey | MastScript), BitcoinL1Origin, PegOut, Block
-│   ├── mast.rs             # Árvores MAST P2MR L2 + Mini-Tapscript VM (Multisig, CLTV/CSV, HTLC SHA256/BLAKE3)
-│   ├── l1.rs               # PegOutReceipt, PegOutBurnProof, L2AnchorCommitment, L1AnchorRecord
-│   ├── state.rs            # StumpValidator 100% stateless + verificação paralela via rayon
-│   └── bft.rs              # Máquina de estados BFT pura (Propose/Prevote/Precommit, locking, equivocação)
-├── ports/                  # Contratos (Traits de entrada/saída)
-│   ├── storage.rs          # Trait StateRepository (commits ACID + rollback UndoData)
-│   ├── proof_provider.rs   # Trait ProofService (filtro O(1) + Batch Proof Cache)
-│   └── settlement.rs       # Trait L1Settlement (observação Bitcoin L1)
-├── adapters/               # Infraestrutura concreta
-│   ├── redb_store.rs       # Persistência ACID em redb (blocks, undo, forest_checkpoints, utxos, address_utxos, pegouts, l1_anchors, meta)
-│   ├── bridge_service.rs   # Bridge Utreexo (MemForest + filtro anti-DoS O(1) + Batch Proof Cache)
-│   ├── mempool.rs          # Mempool ordenada por fee/byte + reconstrução de CompactBlock
-│   ├── bitcoin_taproot.rs  # Motor L1 dual-mode: BIP-341 TaprootVault e BIP-360 P2mrVault (OP_2 + CB 1+32m) + âncoras Schnorr
-│   ├── l1_settlement.rs    # BitcoinEsploraSettlement (rust-bitcoin + esplora-client) + StaticL1Settlement
-│   ├── node_actor.rs       # NodeActor em thread dedicada + NodeHandle (Clone + Send + Sync)
-│   ├── bft_driver.rs       # Driver assíncrono BFT (rodadas temporizadas, view-change exponencial, sync catch-up)
-│   ├── p2p_network.rs      # libp2p (Gossipsub + request_response unicast /qtreexo/sync/1.0.0 + PeerId persistente + CompactBlock + zstd)
-│   ├── rest_api.rs         # Servidor HTTP/JSON Axum
-│   └── keystore.rs         # Keystore local Argon2id + ChaCha20-Poly1305
-├── lib.rs
-└── main.rs                 # Composition Root CLI
+├── build.rs                # Geração de stubs tonic/prost + FileDescriptorSet sem protoc C++
+├── proto/qtreexo.proto     # Contrato Protobuf v1 (15 RPCs) compilado via protox puro-Rust
+└── src/
+    ├── domain/                 # Núcleo 100% puro (zero I/O, determinístico)
+    │   ├── error.rs            # DomainError tipado (thiserror)
+    │   ├── crypto.rs           # ML-DSA-65 ([u8; N]), ML-KEM-768, ChaCha20-Poly1305, BLAKE3 derive_key
+    │   ├── model.rs            # TxBody, InputWitness (SingleKey | MastScript), BitcoinL1Origin, PegOut, Block
+    │   ├── mast.rs             # Árvores MAST P2MR L2 + Mini-Tapscript VM (Multisig, CLTV/CSV, HTLC SHA256/BLAKE3)
+    │   ├── l1.rs               # PegOutReceipt, PegOutBurnProof, L2AnchorCommitment, L1AnchorRecord
+    │   ├── state.rs            # StumpValidator 100% stateless + verificação paralela via rayon
+    │   └── bft.rs              # Máquina de estados BFT pura (Propose/Prevote/Precommit, locking, equivocação)
+    ├── ports/                  # Contratos (Traits de entrada/saída)
+    │   ├── storage.rs          # Trait StateRepository (commits ACID + rollback UndoData)
+    │   ├── proof_provider.rs   # Trait ProofService (filtro O(1) + Batch Proof Cache)
+    │   └── settlement.rs       # Trait L1Settlement (observação Bitcoin L1)
+    ├── adapters/               # Infraestrutura concreta
+    │   ├── redb_store.rs       # Persistência ACID em redb (blocks, undo, forest_checkpoints, utxos, address_utxos, pegouts, l1_anchors, meta)
+    │   ├── bridge_service.rs   # Bridge Utreexo (MemForest + filtro anti-DoS O(1) + Batch Proof Cache)
+    │   ├── mempool.rs          # Mempool ordenada por fee/byte + reconstrução de CompactBlock
+    │   ├── bitcoin_taproot.rs  # Motor L1 dual-mode: BIP-341 TaprootVault e BIP-360 P2mrVault (OP_2 + CB 1+32m) + âncoras Schnorr
+    │   ├── l1_settlement.rs    # BitcoinEsploraSettlement (rust-bitcoin + esplora-client) + StaticL1Settlement
+    │   ├── node_actor.rs       # NodeActor em thread dedicada + NodeHandle (Clone + Send + Sync)
+    │   ├── bft_driver.rs       # Driver assíncrono BFT (rodadas temporizadas, view-change exponencial, sync catch-up)
+    │   ├── p2p_network.rs      # libp2p (Gossipsub + request_response unicast /qtreexo/sync/1.0.0 + PeerId persistente + CompactBlock + zstd)
+    │   ├── rest_api.rs         # Servidor HTTP/JSON Axum
+    │   ├── grpc_api.rs         # Servidor HTTP/2 gRPC (tonic + zstd + tonic-health + tonic-reflection)
+    │   └── keystore.rs         # Keystore local Argon2id + ChaCha20-Poly1305
+    ├── lib.rs
+    └── main.rs                 # Composition Root CLI
 ```
 
 > **Por que Hexagonal + Actor?**
@@ -124,13 +127,14 @@ cargo run -- send \
 
 ### 4. Subir nós Bridge e Validator (*stateless*) com P2P + RPC
 ```bash
-# Nó Bridge com P2P (PeerId persistente) + API HTTP/JSON RPC (incluindo ML-KEM-768 /tx/sealed)
+# Nó Bridge com P2P (PeerId persistente) + HTTP/JSON RPC + gRPC (HTTP/2 + Zstd + Health/Reflection)
 cargo run -- start \
   --mode bridge \
   --db-path ./pql2_bridge.redb \
   --p2p-listen /ip4/127.0.0.1/tcp/9001 \
   --p2p-key ./bridge_p2p.key \
-  --rpc-listen 127.0.0.1:8080
+  --rpc-listen 127.0.0.1:8080 \
+  --grpc-listen 127.0.0.1:50051
 
 # Nó Validator 100% stateless (0 UTXOs em disco) conectado ao Bridge
 cargo run -- start \
@@ -209,13 +213,34 @@ cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network regtest --l1-o
 
 ---
 
+## API gRPC Puro-Rust (`qtreexo.v1.QtreexoNode`)
+
+Exposta via `--grpc-listen` ([proto/qtreexo.proto](proto/qtreexo.proto) / [src/adapters/grpc_api.rs](src/adapters/grpc_api.rs)), com payloads binários (`postcard`), compressão `zstd`, **`tonic-health`** e **`tonic-reflection`** v1/v1alpha nativos:
+
+| Categoria | RPCs | Finalidade |
+| :--- | :--- | :--- |
+| **Consultas Unárias** | `GetStatus`, `GetBlock`, `GetBalance`, `GetMempool` | Telemetria da ponta, blocos/pacotes Utreexo binários, saldo e mempool |
+| **Submissão & PQC** | `SubmitTransaction`, `SubmitTransactionStream`, `GetKemPublicKey`, `SubmitSealedTransaction` | Envio binário individual, lote client-streaming (até 4.096 txs) e envelope `ML-KEM-768` com `GRPC_SEALED_TX_AAD` |
+| **Bitcoin L1 Bridge** | `ListPegOuts`, `GetPegOutProof`, `ListL1Anchors`, `PublishL1Anchor` | Auditoria de queimadores Peg-Out, provas Merkle+BFT e âncoras P2TR/P2MR |
+| **Streaming Reativo** | `SubscribeBlocks`, `SubscribeTransactions`, `SubscribePegOuts` | Push em tempo real via HTTP/2 *zero-polling* |
+| **Infraestrutura Padrão** | `grpc.health.v1.Health/Check`, `grpc.reflection.v1*.ServerReflection` | Health probe Kubernetes/Envoy e introspecção imediata com `grpcurl` |
+
+```bash
+# Descobrir serviços via Server Reflection e consultar estado / healthcheck
+grpcurl -plaintext 127.0.0.1:50051 list
+grpcurl -plaintext -d '{"service":"qtreexo.v1.QtreexoNode"}' 127.0.0.1:50051 grpc.health.v1.Health/Check
+grpcurl -plaintext 127.0.0.1:50051 qtreexo.v1.QtreexoNode/GetStatus
+```
+
+---
+
 ## Verificação, Testes e Auditoria
 
 ```bash
 # Lint estrito (zero warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Suíte completa: testes unitários, BFT distribuído, MAST/BIP-360, L1/Taproot/Esplora, P2P/RPC e proptest (33 testes)
+# Suíte completa: testes unitários, BFT distribuído, MAST/BIP-360, L1/Taproot/Esplora, P2P/RPC, gRPC e proptest (37 testes)
 cargo test
 
 # Auditoria contínua de vulnerabilidades (RustSec)
