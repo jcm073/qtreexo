@@ -50,6 +50,8 @@ pub enum DomainError {
     },
     #[error("block contains {actual} total inputs, exceeding CPU verification budget {max}")]
     TooManyInputsInBlock { actual: usize, max: usize },
+    #[error("block requires {actual} ML-DSA-65 signature verifications, exceeding CPU budget {max}")]
+    TooManySignaturesInBlock { actual: usize, max: usize },
     #[error("transaction {tx_index} must contain at least one input")]
     EmptyInputs { tx_index: usize },
     #[error("transaction {tx_index} must contain at least one output")]
@@ -162,6 +164,27 @@ pub enum DomainError {
     UtreexoRootMismatch { expected: String, actual: String },
     #[error("invalid Utreexo inclusion proof or accumulator update failed: {0}")]
     InvalidUtreexoProof(String),
+    #[error("invalid MAST P2MR control block: {0}")]
+    InvalidMastControlBlock(&'static str),
+    #[error("MAST P2MR script commitment mismatch in tx {tx_index} input {in_index}")]
+    MastCommitmentMismatch { tx_index: usize, in_index: usize },
+    #[error("MAST Tapscript execution failed in tx {tx_index} input {in_index}: {reason}")]
+    MastScriptError {
+        tx_index: usize,
+        in_index: usize,
+        reason: &'static str,
+    },
+    #[error(
+        "MAST timelock not satisfied in tx {tx_index} input {in_index}: required height {required}, actual {actual}"
+    )]
+    TimelockNotSatisfied {
+        tx_index: usize,
+        in_index: usize,
+        required: u64,
+        actual: u64,
+    },
+    #[error("MAST hashlock preimage mismatch in tx {tx_index} input {in_index}")]
+    HashLockMismatch { tx_index: usize, in_index: usize },
     #[error("deterministic serialization error (postcard): {0}")]
     SerializationError(String),
 }

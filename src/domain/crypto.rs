@@ -29,6 +29,7 @@ const CTX_ADDRESS: &str = "blockchain v1 address-pubkey-hash";
 const CTX_TX_ID: &str = "blockchain v1 transaction-id";
 const CTX_WTX_ID: &str = "blockchain v1 witness-transaction-id";
 const CTX_TX_SIGHASH: &str = "blockchain v1 transaction-sighash";
+const CTX_TX_MAST_SIGHASH: &str = "blockchain v1 transaction-mast-sighash";
 const CTX_UTREEXO_LEAF: &str = "blockchain v1 utreexo-leaf";
 const CTX_BLOCK_HEADER: &str = "blockchain v1 block-header";
 const CTX_BLOCK_VOTE: &str = "blockchain v1 bft-block-vote";
@@ -43,6 +44,9 @@ const CTX_MLKEM_ENVELOPE: &str = "blockchain v1 ml-kem-768 chacha20poly1305 enve
 const CTX_PEGOUT_BURN: &str = "blockchain v1 pegout-burn-address";
 const CTX_PEGOUT_RECEIPT: &str = "blockchain v1 pegout-receipt";
 const CTX_L1_ANCHOR_COMMITMENT: &str = "blockchain v1 l1-taproot-anchor";
+const CTX_MAST_LEAF: &str = "blockchain v1 mast-leaf";
+const CTX_MAST_BRANCH: &str = "blockchain v1 mast-branch";
+const CTX_MAST_OUTPUT: &str = "blockchain v1 mast-p2mr-output";
 
 /// Native `blake3::derive_key` domain-separated hashing helpers.
 pub mod hash {
@@ -66,6 +70,11 @@ pub mod hash {
     #[inline]
     pub fn tx_sighash(sighash_material: &[u8]) -> Hash256 {
         blake3::derive_key(CTX_TX_SIGHASH, sighash_material)
+    }
+
+    #[inline]
+    pub fn tx_mast_sighash(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_TX_MAST_SIGHASH, material)
     }
 
     #[inline]
@@ -176,6 +185,33 @@ pub mod hash {
     #[inline]
     pub fn l1_anchor_commitment(data: &[u8]) -> Hash256 {
         blake3::derive_key(CTX_L1_ANCHOR_COMMITMENT, data)
+    }
+
+    #[inline]
+    pub fn mast_leaf(leaf_version: u8, script_bytes: &[u8]) -> Hash256 {
+        let mut buf = Vec::with_capacity(1 + script_bytes.len());
+        buf.push(leaf_version);
+        buf.extend_from_slice(script_bytes);
+        blake3::derive_key(CTX_MAST_LEAF, &buf)
+    }
+
+    /// Commutative lexicographical branch hash mirroring BIP-341 / BIP-360 `TapBranch`.
+    #[inline]
+    pub fn mast_branch(a: &Hash256, b: &Hash256) -> Hash256 {
+        let mut combined = [0u8; 64];
+        if a <= b {
+            combined[..32].copy_from_slice(a);
+            combined[32..].copy_from_slice(b);
+        } else {
+            combined[..32].copy_from_slice(b);
+            combined[32..].copy_from_slice(a);
+        }
+        blake3::derive_key(CTX_MAST_BRANCH, &combined)
+    }
+
+    #[inline]
+    pub fn mast_p2mr_output(merkle_root: &Hash256) -> Hash256 {
+        blake3::derive_key(CTX_MAST_OUTPUT, merkle_root)
     }
 }
 

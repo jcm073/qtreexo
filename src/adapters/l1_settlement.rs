@@ -1,6 +1,6 @@
 use crate::adapters::bitcoin_taproot::{
-    ANCHOR_DUST_SATS, BitcoinNetwork, L1FundingUtxo, TaprootKeypair,
-    build_and_sign_taproot_anchor_tx, parse_pegin_op_return_script,
+    ANCHOR_DUST_SATS, BitcoinNetwork, L1FundingUtxo, L1OutputMode, TaprootKeypair,
+    build_and_sign_p2mr_anchor_tx, build_and_sign_taproot_anchor_tx, parse_pegin_op_return_script,
 };
 use crate::domain::crypto::Hash256;
 use crate::domain::l1::{L1AnchorRecord, L2AnchorCommitment};
@@ -155,6 +155,7 @@ impl L1Settlement for StaticL1Settlement {
 pub struct EsploraConfig {
     pub esplora_url: String,
     pub network: BitcoinNetwork,
+    pub output_mode: L1OutputMode,
     pub chain_id: u32,
     pub vault_address: Option<String>,
     pub anchor_keypair: Option<TaprootKeypair>,
@@ -172,6 +173,7 @@ impl EsploraConfig {
         Self {
             esplora_url: esplora_url.into(),
             network,
+            output_mode: L1OutputMode::TaprootP2tr,
             chain_id,
             vault_address: None,
             anchor_keypair: None,
@@ -182,10 +184,11 @@ impl EsploraConfig {
     }
 }
 
-/// Concrete `L1Settlement` adapter backed by `esplora-client` + `rust-bitcoin` BIP-341 Taproot.
+/// Concrete `L1Settlement` adapter backed by `esplora-client` + `rust-bitcoin` BIP-341 Taproot / BIP-360 P2MR.
 pub struct BitcoinEsploraSettlement {
     client: BlockingClient,
     network: BitcoinNetwork,
+    output_mode: L1OutputMode,
     chain_id: u32,
     vault_address: Option<Address>,
     vault_script: Option<ScriptBuf>,
@@ -197,6 +200,13 @@ pub struct BitcoinEsploraSettlement {
 
 impl BitcoinEsploraSettlement {
     pub fn new(config: EsploraConfig) -> Result<Self, SettlementError> {
+        if config.network == BitcoinNetwork::Mainnet && config.output_mode == L1OutputMode::Bip360P2mr
+        {
+            return Err(SettlementError::Taproot(
+                "BIP-360 P2MR (SegWit v2) is not yet activated on Bitcoin Mainnet; use P2TR on Mainnet or P2MR on Regtest/BIP-360 forks".into(),
+            ));
+        }
+
         let vault_address = match config.vault_address {
             Some(ref addr_str) => {
                 let parsed = Address::from_str(addr_str.trim()).map_err(|e| {
@@ -222,6 +232,7 @@ impl BitcoinEsploraSettlement {
         Ok(Self {
             client,
             network: config.network,
+            output_mode: config.output_mode,
             chain_id: config.chain_id,
             vault_address,
             vault_script,
@@ -504,14 +515,23 @@ impl L1Settlement for BitcoinEsploraSettlement {
             script_pubkey: signer_spk.clone(),
         };
 
-        let (tx, anchor_spk) = build_and_sign_taproot_anchor_tx(
-            kp,
-            None,
-            &funding,
-            commitment,
-            self.anchor_fee_sats,
-            signer_spk,
-        )
+        let (tx, anchor_spk) = match self.output_mode {
+            L1OutputMode::TaprootP2tr => build_and_sign_taproot_anchor_tx(
+                kp,
+                None,
+                &funding,
+                commitment,
+                self.anchor_fee_sats,
+                signer_spk,
+            ),
+            L1OutputMode::Bip360P2mr => build_and_sign_p2mr_anchor_tx(
+                kp,
+                &funding,
+                commitment,
+                self.anchor_fee_sats,
+                signer_spk,
+            ),
+        }
         .map_err(|e| SettlementError::Taproot(e.to_string()))?;
 
         let txid = self

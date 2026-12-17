@@ -141,6 +141,21 @@ impl Mempool {
         F: Fn(&OutPoint) -> Option<UtxoEntry>,
         G: Fn(&OutPoint) -> bool,
     {
+        self.insert_at_height(tx, expected_chain_id, u64::MAX, fast_utxo_filter, lookup_utxo)
+    }
+
+    pub fn insert_at_height<F, G>(
+        &mut self,
+        tx: Transaction,
+        expected_chain_id: u32,
+        spending_height: u64,
+        fast_utxo_filter: Option<G>,
+        lookup_utxo: F,
+    ) -> Result<Hash256, MempoolError>
+    where
+        F: Fn(&OutPoint) -> Option<UtxoEntry>,
+        G: Fn(&OutPoint) -> bool,
+    {
         let txid = tx.txid()?;
         if self.txs.contains_key(&txid) {
             return Err(MempoolError::AlreadyInMempool);
@@ -163,7 +178,12 @@ impl Mempool {
             }
         }
 
-        let fee = StumpValidator::validate_standalone_tx(&tx, expected_chain_id, lookup_utxo)?;
+        let fee = StumpValidator::validate_standalone_tx_at_height(
+            &tx,
+            expected_chain_id,
+            spending_height,
+            lookup_utxo,
+        )?;
         if fee < self.config.min_fee {
             return Err(MempoolError::FeeTooLow {
                 actual: fee,
@@ -336,8 +356,13 @@ impl Mempool {
                 .txs
                 .iter()
                 .filter_map(|(&txid, entry)| {
-                    if StumpValidator::validate_standalone_tx(&entry.tx, expected_chain_id, &lookup)
-                        .is_err()
+                    if StumpValidator::validate_standalone_tx_at_height(
+                        &entry.tx,
+                        expected_chain_id,
+                        block.header.height + 1,
+                        &lookup,
+                    )
+                    .is_err()
                     {
                         Some(txid)
                     } else {

@@ -1,6 +1,7 @@
 use blockchain::adapters::bft_driver::{BftDriverConfig, spawn_bft_driver};
 use blockchain::adapters::bitcoin_taproot::{
-    BitcoinNetwork, TaprootKeypair, derive_anchor_taproot_output, parse_bitcoin_address_script,
+    BitcoinNetwork, L1OutputMode, TaprootKeypair, derive_anchor_p2mr_output,
+    derive_anchor_taproot_output, parse_bitcoin_address_script,
 };
 use blockchain::adapters::keystore::EncryptedKeystore;
 use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
@@ -117,6 +118,9 @@ enum Commands {
         /// Background Esplora L1 tip polling interval in seconds
         #[arg(long, default_value_t = 15)]
         l1_poll_secs: u64,
+        /// Bitcoin L1 anchor output locking mode (`p2tr` BIP-341 or `p2mr` BIP-360)
+        #[arg(long, default_value = "p2tr")]
+        l1_output_mode: String,
     },
     /// Query balance and UTXOs for an address (Bridge DB)
     Balance {
@@ -239,9 +243,12 @@ enum Commands {
         /// Optional L2 block height to anchor (defaults to current chain tip)
         #[arg(long)]
         height: Option<u64>,
-        /// Print deterministic Taproot commitment & scripts without broadcasting onto Bitcoin L1
+        /// Print deterministic Taproot/P2MR commitment & scripts without broadcasting onto Bitcoin L1
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Bitcoin L1 anchor output locking mode (`p2tr` BIP-341 or `p2mr` BIP-360)
+        #[arg(long, default_value = "p2tr")]
+        l1_output_mode: String,
     },
 }
 
@@ -294,12 +301,15 @@ fn parse_voters(voter_sk: &[String]) -> Result<ParsedVoters, Box<dyn std::error:
 fn build_esplora_settlement(
     esplora_url: Option<String>,
     btc_network: &str,
+    l1_output_mode: &str,
     vault_address: Option<String>,
     anchor_sk_hex: Option<String>,
 ) -> Result<Arc<BitcoinEsploraSettlement>, Box<dyn std::error::Error>> {
     let network = BitcoinNetwork::from_str(btc_network)?;
+    let output_mode = L1OutputMode::from_str(l1_output_mode)?;
     let url = esplora_url.unwrap_or_else(|| network.default_esplora_url().to_string());
     let mut cfg = EsploraConfig::new(url, network, DEFAULT_CHAIN_ID);
+    cfg.output_mode = output_mode;
     cfg.vault_address = vault_address;
     if let Some(sk_hex) = anchor_sk_hex {
         cfg.anchor_keypair = Some(TaprootKeypair::from_hex(&sk_hex)?);
@@ -376,6 +386,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             l1_anchor_sk,
             l1_anchor_interval,
             l1_poll_secs,
+            l1_output_mode,
         } => {
             let mut pks = Vec::with_capacity(committee_pk.len());
             for pk_hex in committee_pk {
@@ -397,6 +408,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let settlement = build_esplora_settlement(
                     esplora_url.clone(),
                     &btc_network,
+                    &l1_output_mode,
                     l1_vault_address.clone(),
                     l1_anchor_sk.clone(),
                 )?;
@@ -729,21 +741,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             l1_anchor_sk,
             height,
             dry_run,
+            l1_output_mode,
         } => {
+            let mode = L1OutputMode::from_str(&l1_output_mode)?;
             if dry_run {
                 let handle = spawn_node_actor(NodeConfig::validator(db_path))?;
                 let commitment = handle.build_anchor_commitment(height).await?;
-                println!("Dry-Run L2 Anchor Commitment:");
+                println!("Dry-Run L2 Anchor Commitment ({:?}):", mode);
                 println!("{}", serde_json::to_string_pretty(&commitment)?);
                 println!(
                     "Commitment BLAKE3 Digest (OP_RETURN 48B): {}",
                     hex::encode(commitment.op_return_payload())
                 );
-                if let Some(sk_hex) = l1_anchor_sk {
-                    let kp = TaprootKeypair::from_hex(&sk_hex)?;
-                    let (spk, _) =
-                        derive_anchor_taproot_output(kp.x_only_public_key()?, &commitment)?;
-                    println!("Taproot P2TR scriptPubKey: {}", hex::encode(spk.as_bytes()));
+                match mode {
+                    L1OutputMode::Bip360P2mr => {
+                        let (spk, merkle_root) = derive_anchor_p2mr_output(&commitment)?;
+                        println!("BIP-360 P2MR Merkle Root: {}", merkle_root);
+                        println!(
+                            "BIP-360 P2MR OP_2 scriptPubKey: {}",
+                            hex::encode(spk.as_bytes())
+                        );
+                    }
+                    L1OutputMode::TaprootP2tr => {
+                        if let Some(sk_hex) = l1_anchor_sk {
+                            let kp = TaprootKeypair::from_hex(&sk_hex)?;
+                            let (spk, _) =
+                                derive_anchor_taproot_output(kp.x_only_public_key()?, &commitment)?;
+                            println!("Taproot P2TR scriptPubKey: {}", hex::encode(spk.as_bytes()));
+                        }
+                    }
                 }
                 handle.shutdown().await;
             } else {
@@ -752,6 +778,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let settlement = build_esplora_settlement(
                     esplora_url,
                     &btc_network,
+                    &l1_output_mode,
                     None,
                     Some(sk_hex),
                 )?;

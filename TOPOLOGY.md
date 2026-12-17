@@ -8,19 +8,20 @@ Este documento detalha a topologia distribuída do **Qtreexo** (crate `blockchai
 
 O sistema adota uma topologia dual inspirada em Utreexo + BFT Federado:
 
-- **Bridge Node (`--mode bridge`)**: Mantém o acumulador completo (`MemForest`), índice $O(1)$ anti-DoS pré-assinatura, `UTXO_TABLE` para consultas de saldo e gera provas Utreexo + `spent_utxos` ao produzir blocos.
-- **Validator Node (`--mode validator`)**: Nó **100% *stateless*** que valida blocos apenas com o `Stump` Utreexo (kilobytes de RAM), quórum BFT ($N \ge 4$, verificação paralela via `rayon`) e `0` registros na `UTXO_TABLE`.
-- **Cliente / Wallet CLI**: Interage via API HTTP/JSON (`axum`) ou diretamente sobre o banco local quando offline, utilizando `wallet.key` cifrado com `Argon2id` + `ChaCha20-Poly1305`.
+- **Bridge Node (`--mode bridge`)**: Mantém o acumulador completo (`MemForest`), índice $O(1)$ anti-DoS pré-assinatura, `UTXO_TABLE` para consultas de saldo, mempool completa (validando `SingleKey` + `MastScript`), observação/âncora **Bitcoin L1 via Esplora** (`p2tr` / `p2mr`) e provas Utreexo + `spent_utxos`.
+- **Validator Node (`--mode validator`)**: Nó **100% *stateless*** que valida blocos apenas com o `Stump` Utreexo (kilobytes de RAM), executa `BftDriver` ($N \ge 4$, `Propose/Prevote/Precommit`), verifica scripts **L2 MAST P2MR** e assinaturas `ML-DSA-65` em paralelo via `rayon`, persiste recibos `pegouts`/`l1_anchors` e mantém `0` registros na `UTXO_TABLE`.
+- **Cliente / Wallet CLI**: Interage via API HTTP/JSON (`axum`) ou diretamente sobre o banco local quando offline, utilizando `wallet.key` cifrado com `Argon2id` + `ChaCha20-Poly1305` (suportando transferências padrão, `peg-out`, `peg-out-proof` e `anchor-l1`).
 
 ```mermaid
 flowchart TD
     Client["Cliente / Wallet CLI (ML-DSA-65 + ML-KEM-768)"]
+    BitcoinL1["Bitcoin L1 / Esplora (Signet/Regtest/Mainnet — P2TR / BIP-360 P2MR)"]
 
     subgraph BridgeNode["Bridge Node (--mode bridge)"]
         BRPC["Axum HTTP/JSON RPC (TCP ex: 8080)"]
-        BP2P["libp2p Swarm (TCP ex: 9001 + UDP mDNS 5353)"]
-        BActor["NodeActor (Thread dedicada)"]
-        BDB[("redb Embutido (bridge.redb - SEM porta TCP)")]
+        BP2P["libp2p Swarm + BftDriver (TCP ex: 9001 + UDP mDNS 5353)"]
+        BActor["NodeActor (Thread dedicada + Esplora L1Settlement)"]
+        BDB[("redb Embutido (bridge.redb - blocks, utxos, pegouts, l1_anchors)")]
         BRPC -- "mpsc/oneshot" --> BActor
         BP2P <-- "mpsc + broadcast" --> BActor
         BActor -- "Transacao ACID in-process" --> BDB
@@ -28,8 +29,8 @@ flowchart TD
 
     subgraph ValNode1["Validator Node 1 (--mode validator - Stateless)"]
         VRPC1["Axum HTTP/JSON RPC (TCP ex: 8081)"]
-        VP2P1["libp2p Swarm (TCP ex: 9002 + UDP mDNS 5353)"]
-        VActor1["NodeActor (Thread dedicada)"]
+        VP2P1["libp2p Swarm + BftDriver (TCP ex: 9002 + UDP mDNS 5353)"]
+        VActor1["NodeActor (Thread dedicada — MAST P2MR + Stump)"]
         VDB1[("redb Embutido (val1.redb - UTXO_TABLE = 0)")]
         VRPC1 -- "mpsc/oneshot" --> VActor1
         VP2P1 <-- "mpsc + broadcast" --> VActor1
@@ -37,18 +38,19 @@ flowchart TD
     end
 
     subgraph ValNode2["Validator Node 2..N (--mode validator - Stateless)"]
-        VP2P2["libp2p Swarm (TCP ex: 9003 + UDP mDNS 5353)"]
+        VP2P2["libp2p Swarm + BftDriver (TCP ex: 9003 + UDP mDNS 5353)"]
         VActor2["NodeActor (Thread dedicada)"]
         VDB2[("redb Embutido (valN.redb - UTXO_TABLE = 0)")]
         VP2P2 <-- "mpsc + broadcast" --> VActor2
         VActor2 -- "Transacao ACID in-process" --> VDB2
     end
 
-    Client -- "HTTP/JSON (POST /tx ou /tx/sealed)" --> BRPC
-    Client -- "HTTP/JSON (GET /health, /blocks)" --> VRPC1
-    BP2P <-- "Gossipsub + zstd + CompactBlock (TCP Noise/Yamux)" --> VP2P1
-    BP2P <-- "Gossipsub + zstd + CompactBlock (TCP Noise/Yamux)" --> VP2P2
-    VP2P1 <-- "Gossipsub + zstd + Sync (TCP Noise/Yamux)" --> VP2P2
+    Client -- "HTTP/JSON (/tx, /tx/sealed, /l1/*)" --> BRPC
+    Client -- "HTTP/JSON (GET /health, /blocks, /l1/pegouts)" --> VRPC1
+    BActor <-- "HTTPS/HTTP Outbound 443/3002 (Peg-In QPI1 + Ancora P2TR/P2MR)" --> BitcoinL1
+    BP2P <-- "Gossipsub + Request-Response Sync + BFT (TCP Noise/Yamux)" --> VP2P1
+    BP2P <-- "Gossipsub + Request-Response Sync + BFT (TCP Noise/Yamux)" --> VP2P2
+    VP2P1 <-- "Gossipsub + Unicast Sync /qtreexo/sync/1.0.0 (TCP Noise/Yamux)" --> VP2P2
 ```
 
 ---
@@ -62,7 +64,7 @@ Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis 
 | **P2P Swarm (`libp2p`)** | `TCP` + `Noise` + `Yamux` + `Gossipsub` + `Request-Response` | `/ip4/0.0.0.0/tcp/0` (efêmera se omitida); recomendado **`9001`..`900N`** | `--p2p-listen` / `--bootstrap-peer` / `--p2p-key` | Propagação de transações, consenso BFT (`blockchain/bft/v1`), `CompactBlock` Relay e sync unicast (`/qtreexo/sync/1.0.0`) com `PeerId` persistente |
 | **Descoberta LAN (`mDNS`)** | `UDP` Multicast (`224.0.0.251` / `ff02::fb`) | **`5353/UDP`** (padrão `libp2p::mdns`) | Automática quando P2P está ativo | Descoberta zero-config de peers na mesma rede local (opcional em WAN, onde se usa `--bootstrap-peer`) |
 | **API HTTP/JSON (`axum`)** | `TCP` / `HTTP/1.1` + `JSON` | Desativada por padrão; recomendado **`8080`** (Bridge), **`8081`+** (Validators) | `--rpc-listen` | Consulta de estado (`/health`, `/blocks/{height}`, `/address/{pk}/balance`, `/mempool`), envio de txs (`/tx`, `/kem/pubkey`, `/tx/sealed`) e L1 (`/l1/pegouts`, `/l1/pegouts/{txid}/{vout}/proof`, `/l1/anchors`, `POST /l1/anchor`) |
-| **Conector Bitcoin L1 (`esplora-client`)** | `HTTPS/HTTP` REST (Esplora API) + BIP-341 Taproot | **`443/TCP`** (Signet/Mainnet) ou **`3002/TCP`** (Regtest local) | `--esplora-url` / `--btc-network` / `--l1-vault-address` / `--l1-anchor-sk` | Observação de depósitos Peg-In (`OP_RETURN "QPI1"`), polling de altura L1 em `spawn_blocking` e broadcast de âncoras Taproot |
+| **Conector Bitcoin L1 (`esplora-client`)** | `HTTPS/HTTP` REST (Esplora API) + BIP-341 P2TR / BIP-360 P2MR | **`443/TCP`** (Signet/Mainnet) ou **`3002/TCP`** (Regtest local) | `--esplora-url` / `--btc-network` / `--l1-output-mode` / `--l1-vault-address` / `--l1-anchor-sk` | Observação de depósitos Peg-In (`OP_RETURN "QPI1"`), polling de altura L1 em `spawn_blocking` e broadcast de âncoras P2TR (`p2tr`) ou P2MR (`p2mr`, bloqueado em `mainnet`) |
 | **Banco de Dados (`redb`)** | **Embutido (*in-process*, arquivo local)** | **Nenhuma porta de rede** (sem socket TCP/UDP) | `--db-path` | Persistência ACID Copy-on-Write direta em arquivo local com lock exclusivo do processo |
 
 ### Tópicos `Gossipsub` e Framing (`zstd` + `postcard`)
@@ -89,12 +91,13 @@ sequenceDiagram
     participant C as Cliente / Wallet
     participant B as Bridge Node (RPC:8080 / P2P:9001)
     participant V as Validator Node (P2P:9002 / Stateless)
+    participant L1 as Bitcoin L1 (Esplora / P2TR / P2MR)
 
     Note over C,B: 1. Submissao privada pos-quantica
     C->>B: GET /kem/pubkey (HTTP TCP 8080)
     B-->>C: ML-KEM-768 Public Key
     C->>B: POST /tx/sealed (PqSealedEnvelope: ML-KEM-768 + ChaCha20Poly1305)
-    B->>B: Decapsula + Filtro anti-DoS O(1) + Verifica ML-DSA-65 + Insere Mempool
+    B->>B: Decapsula + Filtro anti-DoS O(1) + Verifica ML-DSA-65 / L2 MAST + Insere Mempool
     B-->>C: 200 OK { txid }
 
     Note over B,V: 2. Propagacao da transacao na rede P2P
@@ -103,7 +106,7 @@ sequenceDiagram
 
     Note over B,V: 3. Consenso BFT em Rede + CompactBlock Relay
     B->>V: Gossipsub [blockchain/bft/v1] BftProposal -> Prevote -> Precommit
-    B->>B: Quórum >= 2N/3+1 atingido -> Commit ACID redb + CompactBlock
+    B->>B: Quorum >= 2N/3+1 atingido -> Commit ACID redb + CompactBlock
     B->>V: Gossipsub [blockchain/blocks/v1] CompactBlock (short_txids 8B + spent_utxos + proof_bytes)
     V->>V: Reconstroi bloco usando txs ja em cache na mempool
 
@@ -112,14 +115,20 @@ sequenceDiagram
         B-->>V: Unicast SyncResponse::BlockTxs { block_hash, txs }
     end
 
-    V->>V: StumpValidator stateless (rayon BFT + ML-DSA-65 + Stump::modify)
-    V->>V: Commit ACID no redb (UTXO_TABLE permanece vazia = 0 linhas)
+    V->>V: StumpValidator stateless (rayon BFT + ML-DSA-65 + L2 MAST + Stump::modify)
+    V->>V: Commit ACID no redb (UTXO_TABLE = 0 linhas; pegouts gravados)
 
     Note over B,V: 4. Catch-up unicast automatico se Validator estiver atrasado
     opt Altura recebida > altura local + 1
         V->>B: Unicast [/qtreexo/sync/1.0.0] SyncRequest::GetBlocks { from_height, max_blocks: 64 }
         B-->>V: Unicast SyncResponse::Blocks(Vec<BlockPackage>)
     end
+
+    Note over B,L1: 5. Liquidacao Bitcoin L1 (Peg-In QPI1, Ancoragem P2TR/P2MR e Peg-Out)
+    B->>L1: Polling Esplora (/blocks/tip/height + /address/vault/utxo)
+    L1-->>B: Depositos Peg-In com 6+ confirmacoes (OP_RETURN QPI1)
+    B->>L1: POST /tx (Ancora BIP-341 P2TR ou BIP-360 P2MR OP_2 + OP_RETURN QTRX)
+    C->>B: GET /l1/pegouts/{txid}/{vout}/proof (PegOutBurnProof Merkle + Quorum BFT)
 ```
 
 ---
@@ -135,8 +144,9 @@ Para lidar com concorrência assíncrona (`tokio`) sem locks bloqueantes e respe
 ```mermaid
 flowchart LR
     RPC["Axum Handlers (Tokio Multi-Thread)"] -- "NodeHandle (Clone+Send+Sync)" --> Ch["mpsc::channel(256) (NodeCommand + oneshot reply)"]
-    P2P["libp2p Swarm Task (Tokio)"] -- "NodeHandle" --> Ch
-    CLI["Comandos CLI (mine / send / balance)"] -- "NodeHandle" --> Ch
+    P2P["libp2p Swarm + BftDriver (Tokio)"] -- "NodeHandle" --> Ch
+    Poller["Esplora L1 Poller (spawn_blocking)"] -- "L1Settlement cache" --> Actor
+    CLI["Comandos CLI (mine / send / balance / peg-out / peg-out-proof / anchor-l1)"] -- "NodeHandle" --> Ch
 
     Ch --> Actor["Thread 'blockchain-actor' (Dona exclusiva de RedbStore + Mempool + BridgeService)"]
     Actor -- "broadcast::channel(256) (NodeEvent)" --> P2P

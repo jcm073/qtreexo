@@ -1,11 +1,12 @@
 use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSignature};
 use crate::domain::error::DomainError;
 use crate::domain::l1::PegOutReceipt;
+use crate::domain::mast::evaluate_mast_witness;
 use crate::domain::model::{
-    Block, BlockHeader, ChainTip, CommitteeConfig, MAX_INPUTS_PER_BLOCK, MAX_INPUTS_PER_TX,
-    MAX_OUTPUTS_PER_TX, MAX_TXS_PER_BLOCK, MIN_L1_CONFIRMATIONS, OutPoint, PROTOCOL_VERSION,
-    SpentUtxo, Transaction, UndoData, UtxoEntry, block_subsidy, compute_merkle_root,
-    compute_stump_hash, hash_utxo,
+    Block, BlockHeader, ChainTip, CommitteeConfig, InputWitness, MAX_INPUTS_PER_BLOCK,
+    MAX_INPUTS_PER_TX, MAX_OUTPUTS_PER_TX, MAX_TXS_PER_BLOCK, MIN_L1_CONFIRMATIONS, OutPoint,
+    PROTOCOL_VERSION, SpentUtxo, Transaction, UndoData, UtxoEntry, block_subsidy,
+    compute_merkle_root, compute_stump_hash, hash_utxo,
 };
 use rayon::prelude::*;
 use rustreexo::node_hash::BitcoinNodeHash;
@@ -31,6 +32,64 @@ struct SignatureCheckTask<'a> {
     pk: &'a MlDsaPublicKey,
     digest: Hash256,
     sig: &'a MlDsaSignature,
+}
+
+fn collect_witness_sigs<'a>(
+    tx: &'a Transaction,
+    tx_index: usize,
+    in_index: usize,
+    entry: &UtxoEntry,
+    witness: &'a InputWitness,
+    spending_block_height: u64,
+    sig_tasks: &mut Vec<SignatureCheckTask<'a>>,
+) -> Result<(), DomainError> {
+    match witness {
+        InputWitness::SingleKey {
+            public_key,
+            signature,
+        } => {
+            if public_key.to_pubkey_hash() != entry.recipient_pk_hash {
+                return Err(DomainError::PublicKeyHashMismatch { tx_index, in_index });
+            }
+            let digest = tx.signing_digest(in_index, entry.value, &entry.recipient_pk_hash)?;
+            sig_tasks.push(SignatureCheckTask {
+                tx_index,
+                in_index,
+                pk: public_key.as_ref(),
+                digest,
+                sig: signature.as_ref(),
+            });
+            Ok(())
+        }
+        InputWitness::MastScript(mw) => {
+            let leaf_hash = mw.leaf_script.leaf_hash()?;
+            let mast_digest = tx.mast_signing_digest(
+                in_index,
+                entry.value,
+                &entry.recipient_pk_hash,
+                &leaf_hash,
+            )?;
+            let deferred = evaluate_mast_witness(
+                mw,
+                &entry.recipient_pk_hash,
+                entry.height,
+                spending_block_height,
+                mast_digest,
+                tx_index,
+                in_index,
+            )?;
+            for task in deferred {
+                sig_tasks.push(SignatureCheckTask {
+                    tx_index,
+                    in_index,
+                    pk: task.pk,
+                    digest: task.digest,
+                    sig: task.sig,
+                });
+            }
+            Ok(())
+        }
+    }
 }
 
 /// 100% pure, I/O-free stateless Utreexo & BFT consensus engine.
@@ -96,6 +155,19 @@ impl StumpValidator {
     pub fn validate_standalone_tx<F>(
         tx: &Transaction,
         expected_chain_id: u32,
+        lookup_utxo: F,
+    ) -> Result<u64, DomainError>
+    where
+        F: Fn(&OutPoint) -> Option<UtxoEntry>,
+    {
+        Self::validate_standalone_tx_at_height(tx, expected_chain_id, u64::MAX, lookup_utxo)
+    }
+
+    /// Validates a standalone transaction targeting `spending_block_height` (enforcing MAST CLTV/CSV timelocks).
+    pub fn validate_standalone_tx_at_height<F>(
+        tx: &Transaction,
+        expected_chain_id: u32,
+        spending_block_height: u64,
         lookup_utxo: F,
     ) -> Result<u64, DomainError>
     where
@@ -170,21 +242,15 @@ impl StumpValidator {
             let entry = lookup_utxo(outpoint)
                 .ok_or_else(|| DomainError::UtxoNotFound(outpoint.clone()))?;
 
-            if witness.public_key.to_pubkey_hash() != entry.recipient_pk_hash {
-                return Err(DomainError::PublicKeyHashMismatch {
-                    tx_index: 0,
-                    in_index,
-                });
-            }
-
-            let digest = tx.signing_digest(in_index, entry.value, &entry.recipient_pk_hash)?;
-            sig_tasks.push(SignatureCheckTask {
-                tx_index: 0,
+            collect_witness_sigs(
+                tx,
+                0,
                 in_index,
-                pk: &witness.public_key,
-                digest,
-                sig: &witness.signature,
-            });
+                &entry,
+                witness,
+                spending_block_height,
+                &mut sig_tasks,
+            )?;
 
             input_sum = input_sum
                 .checked_add(entry.value)
@@ -196,6 +262,13 @@ impl StumpValidator {
                 tx_index: 0,
                 total_in: input_sum,
                 total_out: output_sum,
+            });
+        }
+
+        if sig_tasks.len() > MAX_INPUTS_PER_BLOCK {
+            return Err(DomainError::TooManySignaturesInBlock {
+                actual: sig_tasks.len(),
+                max: MAX_INPUTS_PER_BLOCK,
             });
         }
 
@@ -498,19 +571,15 @@ impl StumpValidator {
                         stored_entry
                     };
 
-                    if witness.public_key.to_pubkey_hash() != entry.recipient_pk_hash {
-                        return Err(DomainError::PublicKeyHashMismatch { tx_index, in_index });
-                    }
-
-                    let digest =
-                        tx.signing_digest(in_index, entry.value, &entry.recipient_pk_hash)?;
-                    sig_tasks.push(SignatureCheckTask {
+                    collect_witness_sigs(
+                        tx,
                         tx_index,
                         in_index,
-                        pk: &witness.public_key,
-                        digest,
-                        sig: &witness.signature,
-                    });
+                        &entry,
+                        witness,
+                        block.header.height,
+                        &mut sig_tasks,
+                    )?;
 
                     input_sum = input_sum
                         .checked_add(entry.value)
@@ -573,6 +642,13 @@ impl StumpValidator {
                     max: max_cb,
                 });
             }
+        }
+
+        if sig_tasks.len() > MAX_INPUTS_PER_BLOCK {
+            return Err(DomainError::TooManySignaturesInBlock {
+                actual: sig_tasks.len(),
+                max: MAX_INPUTS_PER_BLOCK,
+            });
         }
 
         // 5. Verify all transaction input ML-DSA-65 signatures in parallel via `rayon`!

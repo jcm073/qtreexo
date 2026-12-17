@@ -1,5 +1,6 @@
 use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSecretSeed, MlDsaSignature, hash};
 use crate::domain::error::DomainError;
+use crate::domain::mast::MastWitness;
 use rustreexo::node_hash::BitcoinNodeHash;
 use rustreexo::stump::Stump;
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,16 @@ impl TxOut {
         }
     }
 
+    /// Creates a 32-byte key-path-free P2MR MAST output commitment.
+    pub fn mast(value: u64, mast_commitment: Hash256) -> Self {
+        Self {
+            value,
+            recipient_pk_hash: mast_commitment,
+            origin_l1: None,
+            pegout_l1: None,
+        }
+    }
+
     #[inline]
     pub fn is_pegout(&self) -> bool {
         self.pegout_l1.is_some()
@@ -165,11 +176,28 @@ pub struct TxBody {
     pub coinbase_height: Option<u64>,
 }
 
-/// Detached post-quantum witness for a single input (full ML-DSA-65 PK + signature for 100% stateless validation).
+/// Detached post-quantum witness for a single input:
+/// either a standard P2PKH-style ML-DSA-65 `SingleKey` or a BIP-360-inspired `MastScript` reveal.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct InputWitness {
-    pub public_key: MlDsaPublicKey,
-    pub signature: MlDsaSignature,
+pub enum InputWitness {
+    SingleKey {
+        public_key: Box<MlDsaPublicKey>,
+        signature: Box<MlDsaSignature>,
+    },
+    MastScript(Box<MastWitness>),
+}
+
+impl InputWitness {
+    pub fn single_key(public_key: MlDsaPublicKey, signature: MlDsaSignature) -> Self {
+        Self::SingleKey {
+            public_key: Box::new(public_key),
+            signature: Box::new(signature),
+        }
+    }
+
+    pub fn mast_script(witness: MastWitness) -> Self {
+        Self::MastScript(Box::new(witness))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -247,8 +275,22 @@ impl Transaction {
         buf.extend_from_slice(&txid);
         buf.extend_from_slice(&(self.witnesses.len() as u32).to_le_bytes());
         for w in &self.witnesses {
-            buf.extend_from_slice(w.public_key.as_bytes());
-            buf.extend_from_slice(w.signature.as_bytes());
+            match w {
+                InputWitness::SingleKey {
+                    public_key,
+                    signature,
+                } => {
+                    buf.push(0x00);
+                    buf.extend_from_slice(public_key.as_bytes());
+                    buf.extend_from_slice(signature.as_bytes());
+                }
+                InputWitness::MastScript(mast) => {
+                    buf.push(0x01);
+                    let encoded = postcard::to_allocvec(mast.as_ref())?;
+                    buf.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(&encoded);
+                }
+            }
         }
         Ok(hash::wtx_id(&buf))
     }
@@ -280,6 +322,34 @@ impl Transaction {
         Ok(hash::tx_sighash(&material))
     }
 
+    /// Computes the BIP-342-inspired canonical MAST sighash binding the specific `leaf_hash`
+    /// being executed, preventing cross-leaf signature replay within the same MAST tree.
+    pub fn mast_signing_digest(
+        &self,
+        input_index: usize,
+        prev_value: u64,
+        prev_recipient_pk_hash: &Hash256,
+        leaf_hash: &Hash256,
+    ) -> Result<Hash256, DomainError> {
+        if self.body.inputs.is_empty() {
+            return Err(DomainError::CannotSignMintTransaction);
+        }
+        if input_index >= self.body.inputs.len() {
+            return Err(DomainError::InputIndexOutOfBounds {
+                index: input_index,
+                len: self.body.inputs.len(),
+            });
+        }
+        let txid = self.txid()?;
+        let mut material = [0u8; 32 + 4 + 8 + 32 + 32];
+        material[0..32].copy_from_slice(&txid);
+        material[32..36].copy_from_slice(&(input_index as u32).to_le_bytes());
+        material[36..44].copy_from_slice(&prev_value.to_le_bytes());
+        material[44..76].copy_from_slice(prev_recipient_pk_hash);
+        material[76..108].copy_from_slice(leaf_hash);
+        Ok(hash::tx_mast_sighash(&material))
+    }
+
     /// Signs all inputs in order using the provided `(secret_seed, spent_entry)` pairs.
     pub fn sign_all_inputs(
         &mut self,
@@ -306,10 +376,7 @@ impl Transaction {
             }
             let digest = self.signing_digest(idx, entry.value, &entry.recipient_pk_hash)?;
             let signature = seed.sign(&digest);
-            witnesses.push(InputWitness {
-                public_key: pk,
-                signature,
-            });
+            witnesses.push(InputWitness::single_key(pk, signature));
         }
         self.witnesses = witnesses;
         Ok(())

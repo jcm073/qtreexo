@@ -1,6 +1,6 @@
 # Qtreexo — Motor UTXO Pós-Quântico & Bitcoin Sovereign L2 em Rust
 
-**Qtreexo** (*Quantum + Utreexo*, crate interna `blockchain`) é um motor financeiro de liquidação UTXO **ultraleve, determinístico e resistente à computação quântica**, escrito em **Rust puro (Edition 2024)**. Projetado com **Arquitetura Hexagonal + Actor**, combina assinaturas **ML-DSA-65 (NIST FIPS 204)**, encapsulamento de chaves **ML-KEM-768 (NIST FIPS 203)**, acumulador **Utreexo** (validadores 100% *stateless* em kilobytes de RAM), **Comitê BFT Federado** ($N \ge 4$, $f < N/3$) e rede P2P com **Compact Block Relay** sobre `zstd`.
+**Qtreexo** (*Quantum + Utreexo*, crate interna `blockchain`) é um motor financeiro de liquidação UTXO **ultraleve, determinístico e resistente à computação quântica**, escrito em **Rust puro (Edition 2024)**. Projetado com **Arquitetura Hexagonal + Actor**, combina assinaturas **ML-DSA-65 (NIST FIPS 204)**, encapsulamento **ML-KEM-768 (NIST FIPS 203)**, árvores **MAST P2MR (estilo BIP-360)** com **Mini-Tapscript pós-quântico** na L2, acumulador **Utreexo** (validadores 100% *stateless* em kilobytes de RAM), **Comitê BFT Federado** ($N \ge 4$, $f < N/3$), rede P2P com **Compact Block Relay** sobre `zstd` e liquidação **Bitcoin L1 via Esplora** em modo dual **BIP-341 P2TR / BIP-360 P2MR**.
 
 ---
 
@@ -8,13 +8,13 @@
 
 | Dimensão | Implementação no Qtreexo (`blockchain`) |
 | :--- | :--- |
-| **Assinaturas Pós-Quânticas** | **ML-DSA-65 (FIPS 204)** com tipos de tamanho fixo (`[u8; 1952]` PK, `[u8; 3309]` Sig, `[u8; 32]` Seed — zero alocações extras por witness) e `ZeroizeOnDrop` |
+| **Assinaturas & Scripts Pós-Quânticos** | **ML-DSA-65 (FIPS 204)** (`[u8; 1952]` PK, `[u8; 3309]` Sig, `ZeroizeOnDrop`) + **L2 MAST P2MR (`src/domain/mast.rs`)**: `TxOut::mast` (32 B sem chave interna), Control Blocks `1 + 32·m` (`0xc1`), multisig $k$-de-$n$, `CLTV`/`CSV` *stateless* e HTLCs `SHA-256`/`BLAKE3` |
 | **Criptografia de Transporte / Envelope** | **ML-KEM-768 (FIPS 203)** + **BLAKE3-KDF (256 bits)** + **ChaCha20-Poly1305 (RFC 8439)** para submissão privada de transações (`/tx/sealed`) e envelopes P2P |
-| **Hashing & Anti-Replay** | `blake3::derive_key` com contextos de domínio dedicados, `TxBody` separado de `InputWitness` (`txid` não-maleável), `wtxid`, `version`, `chain_id`, sighash estilo BIP-143 e Merkle root imune a CVE-2012-2459 |
+| **Hashing & Anti-Replay** | `blake3::derive_key` com contextos de domínio dedicados (separação estrita `SingleKey` / `P2MR` / `PegOutBurn`), `TxBody` separado de `InputWitness` (`txid` não-maleável), `wtxid`, sighash BIP-143 & `mast_sighash` vinculado ao `leaf_hash` e Merkle root imune a CVE-2012-2459 |
 | **Escalabilidade de Estado (Utreexo)** | **Validator Node** 100% *stateless* (`Stump` em KB, `0` registros na `UTXO_TABLE`) + **Bridge Node** (`MemForest` persistido atomicamente + filtro anti-DoS $O(1)$ pré-assinatura + `Batch Proof Cache`) |
 | **Consenso & Performance** | **Protocolo BFT Distribuído ao Vivo** ($N \ge 4$, $f < N/3$, quórum $\ge \lfloor 2N/3 \rfloor + 1$): `Propose → Prevote → Precommit`, rotação *round-robin*, *locking/unlocking* estilo Tendermint, *view-change* exponencial, `EquivocationEvidence` e verificação paralela via **`rayon`** |
 | **Persistência ACID & Reorgs** | **`redb`** Copy-on-Write em transação atômica única por bloco + **`UndoData`** com poda deslizante (`MAX_UNDO_HISTORY = 128`), índice **`ADDRESS_UTXO_TABLE`** ($O(\log N + k)$), checkpoints periódicos de `MemForest` (`FOREST_CHECKPOINT_INTERVAL = 32`) e tabelas `pegouts` e `l1_anchors` com rollback ACID |
-| **Liquidação Bitcoin L1 (Peg-In, Peg-Out & Taproot)** | **`BitcoinEsploraSettlement`** (`rust-bitcoin` + `esplora-client`), auto-descoberta de depósitos `OP_RETURN "QPI1"` com `MIN_L1_CONFIRMATIONS = 6`, anti-replay *stateless* via `l1_anchor_height`, **`TxOut::pegout`** (queima permanente fora do Utreexo, `MIN_PEGOUT_SATS = 546`), **`PegOutBurnProof`** (Merkle + BFT), **`TaprootVault`** (`key-path` + *Forced Exit* `OP_CSV` 144 blocos), ancoragem **BIP-341** (`L2AnchorCommitment`) e limites anti-DoS (`MAX_TXS_PER_BLOCK = 2048`, `MAX_INPUTS_PER_BLOCK = 4000`) |
+| **Liquidação Bitcoin L1 (Peg-In, Peg-Out, BIP-341 & BIP-360)** | **`BitcoinEsploraSettlement`** (`rust-bitcoin` + `esplora-client`), auto-descoberta de depósitos `OP_RETURN "QPI1"` com `MIN_L1_CONFIRMATIONS = 6`, anti-replay *stateless* via `l1_anchor_height`, **`TxOut::pegout`** (`MIN_PEGOUT_SATS = 546`), **`PegOutBurnProof`**, modo dual **Taproot BIP-341 (`TaprootVault`)** / **P2MR BIP-360 (`P2mrVault`, `OP_2 <32B>` `bc1z...`, `--l1-output-mode`)** com trava contra P2MR em `Mainnet`, e limites anti-DoS (`MAX_TXS_PER_BLOCK = 2048`, `MAX_INPUTS_PER_BLOCK = 4000` assinaturas/bloco) |
 | **Rede P2P** | **`libp2p`** (`tcp` + `noise` + `yamux` + `gossipsub` + `mdns` + `request_response` unicast `/qtreexo/sync/1.0.0`), tópico BFT `blockchain/bft/v1`, `PeerId` Ed25519 persistente (`--p2p-key`, `0o600`), **`CompactBlock` Relay** (short txids 8 B, cache limitado `MAX_PENDING_COMPACT_BLOCKS = 16`) e `zstd` streaming anti-zip-bomb (4 MiB) |
 | **Keystore Local CLI** | `wallet.key` cifrado com **`Argon2id` (64 MiB, 3 iterações, 1 thread)** + **`ChaCha20-Poly1305`** (parâmetros vinculados no AAD, isolado fora do consenso) |
 
@@ -27,7 +27,8 @@ src/
 ├── domain/                 # Núcleo 100% puro (zero I/O, determinístico)
 │   ├── error.rs            # DomainError tipado (thiserror)
 │   ├── crypto.rs           # ML-DSA-65 ([u8; N]), ML-KEM-768, ChaCha20-Poly1305, BLAKE3 derive_key
-│   ├── model.rs            # TxBody, InputWitness, BitcoinL1Origin, BitcoinL1PegOut, MerkleInclusionProof, Block
+│   ├── model.rs            # TxBody, InputWitness (SingleKey | MastScript), BitcoinL1Origin, PegOut, Block
+│   ├── mast.rs             # Árvores MAST P2MR L2 + Mini-Tapscript VM (Multisig, CLTV/CSV, HTLC SHA256/BLAKE3)
 │   ├── l1.rs               # PegOutReceipt, PegOutBurnProof, L2AnchorCommitment, L1AnchorRecord
 │   ├── state.rs            # StumpValidator 100% stateless + verificação paralela via rayon
 │   └── bft.rs              # Máquina de estados BFT pura (Propose/Prevote/Precommit, locking, equivocação)
@@ -39,7 +40,7 @@ src/
 │   ├── redb_store.rs       # Persistência ACID em redb (blocks, undo, forest_checkpoints, utxos, address_utxos, pegouts, l1_anchors, meta)
 │   ├── bridge_service.rs   # Bridge Utreexo (MemForest + filtro anti-DoS O(1) + Batch Proof Cache)
 │   ├── mempool.rs          # Mempool ordenada por fee/byte + reconstrução de CompactBlock
-│   ├── bitcoin_taproot.rs  # Motor Taproot BIP-341 (TaprootVault key-path + OP_CSV Forced Exit + âncoras Schnorr)
+│   ├── bitcoin_taproot.rs  # Motor L1 dual-mode: BIP-341 TaprootVault e BIP-360 P2mrVault (OP_2 + CB 1+32m) + âncoras Schnorr
 │   ├── l1_settlement.rs    # BitcoinEsploraSettlement (rust-bitcoin + esplora-client) + StaticL1Settlement
 │   ├── node_actor.rs       # NodeActor em thread dedicada + NodeHandle (Clone + Send + Sync)
 │   ├── bft_driver.rs       # Driver assíncrono BFT (rodadas temporizadas, view-change exponencial, sync catch-up)
@@ -52,6 +53,40 @@ src/
 
 > **Por que Hexagonal + Actor?**
 > Estruturas de floresta do `rustreexo` (`MemForest`/`Pollard`) utilizam `Rc`/`RefCell` (`!Send`). O `NodeActor` isola o estado mutável em uma thread dedicada e expõe um `NodeHandle: Clone + Send + Sync` sobre canais `tokio::sync::mpsc`/`oneshot`/`broadcast`, eliminando locks entre `.await` e garantindo linearizabilidade entre CLI, P2P e API RPC.
+
+### Arquitetura de Scripts Pós-Quânticos (L2 MAST P2MR) & L1 Dual-Mode (BIP-360)
+
+```mermaid
+flowchart LR
+    subgraph L2["Camada Qtreexo L2 (100% PQC Hoje — src/domain/mast.rs)"]
+        TxOutMast["TxOut::mast (32B P2MR - sem chave interna)"]
+        MastTree["MastTree (BLAKE3 TapLeaf / TapBranch lexicografico)"]
+        CB["MastControlBlock (1 + 32*m bytes, byte 0xc1)"]
+        VM["Mini-Tapscript VM (não-Turing-completa)"]
+        Rayon["Verificação paralela ML-DSA-65 via rayon"]
+        TxOutMast --> MastTree --> CB --> VM --> Rayon
+    end
+
+    subgraph L1["Camada Bitcoin L1 (src/adapters/bitcoin_taproot.rs)"]
+        L1Tree["Árvore MAST L1 (Vault / Âncora)"]
+        P2TR["TaprootP2tr (OP_1 - Mainnet/Signet hoje)"]
+        P2MR["Bip360P2mr (OP_2 merkle_root bc1z... - Regtest/Softfork, trava em Mainnet)"]
+        L1Tree --> P2TR
+        L1Tree --> P2MR
+    end
+```
+
+| Opcode L2 (`MastOp`) | Finalidade | Consumo de Witness (`MastWitnessArg`) |
+| :--- | :--- | :--- |
+| `CheckSig` | Gasto por chave única `ML-DSA-65` | `Sig` (`PK + Signature`) |
+| `CheckMultiSig` | Multisig $k$-de-$n$ pós-quântico (índices crescentes) | $k \times$ `IndexedSig` |
+| `CheckLockTimeVerify` | Timelock absoluto por altura de bloco (`CLTV`) | — |
+| `CheckSequenceVerify` | Timelock relativo *stateless* (`CSV` sobre `UtxoEntry.height`) | — |
+| `CheckHashLockBlake3` | Hashlock nativo BLAKE3 (HTLC L2) | `Preimage` ($\le 64$ B) |
+| `CheckHashLockSha256` | Hashlock SHA-256 compatível com Bitcoin L1 `OP_SHA256` (Atomic Swaps) | `Preimage` ($\le 64$ B) |
+
+- **Proteções & Limites Anti-DoS**: `MAX_MAST_DEPTH = 32`, `MAX_MAST_SCRIPT_OPS = 64`, `MAX_MAST_WITNESS_ARGS = 16`, `MAX_MAST_SIGS_PER_INPUT = 16` e teto global de **`MAX_INPUTS_PER_BLOCK = 4000`** verificações `ML-DSA-65` por bloco.
+- **Isolamento Criptográfico**: os contextos `blake3::derive_key` separam estritamente endereços `SingleKey`, compromissos `P2MR` (`MastScript`) e queimadores `PegOutBurn` (que compartilham os mesmos 32 bytes em `TxOut.recipient_pk_hash`), enquanto `mast_signing_digest` vincula a assinatura ao `leaf_hash` exato executado (impedindo *cross-leaf replay*).
 
 ---
 
@@ -130,6 +165,7 @@ cargo run -- start \
   --esplora-url https://mempool.space/signet/api \
   --l1-vault-address tb1p... \
   --l1-anchor-sk <L1_SECP256K1_32B_HEX> \
+  --l1-output-mode p2tr \
   --l1-anchor-interval 10
 ```
 
@@ -149,8 +185,8 @@ cargo run -- peg-out \
 # Exporta a prova criptográfica autossuficiente (Merkle + quórum BFT) do Peg-Out
 cargo run -- peg-out-proof --db-path ./pql2_bridge.redb --txid <L2_TXID_HEX> --vout 0
 
-# Inspeciona o compromisso Taproot BIP-341 sem transmitir (--dry-run)
-cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network signet --l1-anchor-sk <L1_SK_HEX> --dry-run
+# Inspeciona o compromisso Taproot BIP-341 (ou BIP-360 P2MR com `--l1-output-mode p2mr`) sem transmitir
+cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network regtest --l1-output-mode p2mr --dry-run
 ```
 
 ---
@@ -169,7 +205,7 @@ cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network signet --l1-an
 | `GET /l1/pegouts` | Lista os recibos de queima Peg-Out (`PegOutReceipt`) persistidos |
 | `GET /l1/pegouts/{txid}/{vout}/proof` | Exporta a prova criptográfica `PegOutBurnProof` (Merkle + quórum BFT) |
 | `GET /l1/anchors` | Lista os registros de ancoragem Taproot L1 (`L1AnchorRecord`) persistidos |
-| `POST /l1/anchor` | Assina e transmite âncora **BIP-341 Taproot** da ponta atual via Esplora (`503` se L1 não configurada) |
+| `POST /l1/anchor` | Assina e transmite âncora **BIP-341 P2TR / BIP-360 P2MR** (`--l1-output-mode`) da ponta atual via Esplora (`503` se L1 não configurada) |
 
 ---
 
@@ -179,7 +215,7 @@ cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network signet --l1-an
 # Lint estrito (zero warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Suíte completa: testes unitários, BFT distribuído, L1/Taproot/Esplora, P2P/RPC e proptest (29 testes)
+# Suíte completa: testes unitários, BFT distribuído, MAST/BIP-360, L1/Taproot/Esplora, P2P/RPC e proptest (33 testes)
 cargo test
 
 # Auditoria contínua de vulnerabilidades (RustSec)

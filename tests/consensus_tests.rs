@@ -526,8 +526,8 @@ proptest! {
             vec![TxOut::standard(out_val, recipient)],
         );
         let mut tx2 = tx1.clone();
-        tx1.witnesses.push(InputWitness { public_key: pk.clone(), signature: sig1 });
-        tx2.witnesses.push(InputWitness { public_key: pk, signature: sig2 });
+        tx1.witnesses.push(InputWitness::single_key(pk.clone(), sig1));
+        tx2.witnesses.push(InputWitness::single_key(pk, sig2));
 
         prop_assert_eq!(tx1.txid().unwrap(), tx2.txid().unwrap());
         prop_assert_ne!(tx1.wtxid().unwrap(), tx2.wtxid().unwrap());

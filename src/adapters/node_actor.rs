@@ -810,8 +810,13 @@ impl NodeActor {
                 let store_ref = &self.store;
                 let filter = bridge_ref.map(|b| move |op: &OutPoint| b.contains_utxo_fast(op));
                 let lookup = |op: &OutPoint| store_ref.get_utxo(op).ok().flatten();
-                self.mempool
-                    .insert(tx.clone(), self.chain_id, filter, lookup)?
+                self.mempool.insert_at_height(
+                    tx.clone(),
+                    self.chain_id,
+                    self.tip.height + 1,
+                    filter,
+                    lookup,
+                )?
             }
             NodeMode::Validator => {
                 // Stateless Validator has no UTXO_TABLE; caches tx for Compact Block Relay.

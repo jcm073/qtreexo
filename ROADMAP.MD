@@ -42,7 +42,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Servidor HTTP/JSON **`axum`** (`/health`, `/blocks/{height}`, `/address/{pk_hash}/balance`, `/mempool`, `/tx`, `/kem/pubkey`, `/tx/sealed`)
 - [x] Keystore local CLI (`wallet.key`) com **`Argon2id` (64 MiB, 3 iterações, 1 thread) + `ChaCha20-Poly1305`** e parâmetros vinculados no AAD contra ataque de downgrade
 - [x] CLI completa (`keygen --out`, `start --mode bridge|validator`, `mine`, `send --wallet`, `balance`)
-- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 29 testes de integração/propriedade nas 6 suítes (incluindo `bft_network_tests.rs` e `l1_settlement_tests.rs`) e `cargo audit` (0 vulnerabilidades)
+- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 33 testes de integração/propriedade nas 7 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs` e `mast_bip360_tests.rs`) e `cargo audit` (0 vulnerabilidades)
 
 ## Marco 0 — Hardening do Núcleo, Escalabilidade de Disco & Baseline Git
 - [x] Blindagem do `.gitignore` (`*.redb`, `pql2_db*`, `*.key`) e commit baseline inicial da arquitetura Hexagonal
@@ -63,6 +63,10 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Tabelas ACID `pegouts` e `l1_anchors` no `RedbStore` com rollback atômico sincronizado em reorgs
 - [x] Motor Taproot BIP-341 real (`src/adapters/bitcoin_taproot.rs`): `TaprootVault` federado (`key-path`) + escape hatch unilateral BIP-112 `OP_CSV` (`144` blocos), ancoragem P2TR + `OP_RETURN`, Peg-Out cooperativo e verificadores Schnorr BIP-340
 - [x] Conector L1 `BitcoinEsploraSettlement` (`src/adapters/l1_settlement.rs`) via `esplora-client` (`Signet`/`Testnet`/`Mainnet`/`Regtest`) com auto-descoberta de Peg-In (`OP_RETURN "QPI1"`), broadcast de âncoras Taproot, rotas RPC `/l1/*` e subcomandos CLI (`peg-out`, `peg-out-proof`, `anchor-l1`)
+
+## Marco 2.5 — BIP-360 P2MR L1 Dual-Mode & L2 MAST / Mini-Tapscript Pós-Quântico
+- [x] Árvores **MAST estilo BIP-360 (`P2MR`, sem chave interna)** e **Mini-Tapscript PQC** na L2 (`src/domain/mast.rs`): `MastTree`, `MastControlBlock` (`1 + 32·m` bytes com `0xc1`), `TxOut::mast`, multisig $k$-de-$n$ (`CheckMultiSig`), timelocks `CheckLockTimeVerify`/`CheckSequenceVerify`, HTLC cross-chain `CheckHashLockSha256` + `CheckHashLockBlake3` e verificação paralela em **`rayon`** (`MAX_INPUTS_PER_BLOCK = 4000` assinaturas/bloco)
+- [x] L1 Dual-Mode (`TaprootP2tr` / `Bip360P2mr`) em `src/adapters/bitcoin_taproot.rs`, `l1_settlement.rs` e CLI (`--l1-output-mode p2tr|p2mr`): `P2mrVault` (`OP_2 <32B>` `bc1z...`, control blocks de 33 B), âncoras P2MR e trava automática de segurança impedindo `Bip360P2mr` em `Mainnet` antes do softfork
 
 ## Etapa 5 — Liquidação Bitcoin L1 Real & Provas ZK-STARK
 - [x] Adaptador concreto `BitcoinEsploraSettlement` usando `rust-bitcoin` + `esplora-client` (Signet / Testnet / Regtest / Mainnet) para observar depósitos Peg-In com 6+ confirmações reais
