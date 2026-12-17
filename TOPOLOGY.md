@@ -59,7 +59,7 @@ Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis 
 
 | Serviço / Camada | Protocolo / Transporte | Porta Padrão / Configurável | Flag CLI | Finalidade |
 | :--- | :--- | :--- | :--- | :--- |
-| **P2P Swarm (`libp2p`)** | `TCP` + `Noise` + `Yamux` + `Gossipsub` | `/ip4/0.0.0.0/tcp/0` (efêmera se omitida); recomendado **`9001`..`900N`** | `--p2p-listen` / `--bootstrap-peer` | Propagação de transações, `CompactBlock` Relay, recuperação de txs faltantes e sync de blocos |
+| **P2P Swarm (`libp2p`)** | `TCP` + `Noise` + `Yamux` + `Gossipsub` + `Request-Response` | `/ip4/0.0.0.0/tcp/0` (efêmera se omitida); recomendado **`9001`..`900N`** | `--p2p-listen` / `--bootstrap-peer` / `--p2p-key` | Propagação de transações, consenso BFT (`blockchain/bft/v1`), `CompactBlock` Relay e sync unicast (`/qtreexo/sync/1.0.0`) com `PeerId` persistente |
 | **Descoberta LAN (`mDNS`)** | `UDP` Multicast (`224.0.0.251` / `ff02::fb`) | **`5353/UDP`** (padrão `libp2p::mdns`) | Automática quando P2P está ativo | Descoberta zero-config de peers na mesma rede local (opcional em WAN, onde se usa `--bootstrap-peer`) |
 | **API HTTP/JSON (`axum`)** | `TCP` / `HTTP/1.1` + `JSON` | Desativada por padrão; recomendado **`8080`** (Bridge), **`8081`+** (Validators) | `--rpc-listen` | Consulta de estado (`/health`, `/blocks/{height}`, `/address/{pk}/balance`, `/mempool`) e envio de txs (`/tx`, `/kem/pubkey`, `/tx/sealed`) |
 | **Banco de Dados (`redb`)** | **Embutido (*in-process*, arquivo local)** | **Nenhuma porta de rede** (sem socket TCP/UDP) | `--db-path` | Persistência ACID Copy-on-Write direta em arquivo local com lock exclusivo do processo |
@@ -72,7 +72,9 @@ Definidos em [src/adapters/p2p_network.rs](file:///home/jc/Projetos/Rust/blockch
 | :--- | :--- | :--- |
 | `blockchain/tx/v1` | `NewTransaction(Transaction)`, `Sealed(PqSealedEnvelope)` | `postcard` → `zstd` (nível 3); descompressão em streaming com teto rígido de **4 MiB** anti-zip-bomb |
 | `blockchain/blocks/v1` | `CompactBlock(CompactBlock)`, `FullBlock(BlockPackage)` | `CompactBlock` envia apenas *short txids* de 8 bytes (evita retransmitir witnesses `ML-DSA-65` de 5.261 B/input, reduzindo banda em **>90%**) |
-| `blockchain/sync/v1` | `GetBlockTxs`, `BlockTxs`, `SyncRequest`, `SyncResponse` | Deduplicação por `MessageId = BLAKE3(payload)` + `ValidationMode::Strict` assinado pelo `PeerId` |
+| `blockchain/bft/v1` | `Bft(BftMessage)` (`Proposal`, `Vote`, `Equivocation`) | Consenso BFT em rede (`Propose -> Prevote -> Precommit`), rotação round-robin e detecção de equívoco |
+| `blockchain/sync/v1` | Fallback legado (`SyncRequest`, `SyncResponse`) | Deduplicação por `MessageId = BLAKE3(payload)` + `ValidationMode::Strict` assinado pelo `PeerId` |
+| `/qtreexo/sync/1.0.0` (Unicast) | `SyncRequest::{GetBlocks, GetBlockTxs}` ↔ `SyncResponse` | `libp2p::request_response` ponto-a-ponto (`zstd` + `postcard` enquadrado com teto **4 MiB**) evitando broadcast desnecessário |
 
 > **Sigilo Pós-Quântico na Camada de Aplicação:**
 > Embora o transporte `libp2p-noise` utilize X25519 clássico, cargas sensíveis podem trafegar encapsuladas em `WireMessage::Sealed(PqSealedEnvelope)` (no P2P) e `POST /tx/sealed` (no RPC) usando **ML-KEM-768 (FIPS 203) + BLAKE3-KDF (256 bits) + ChaCha20-Poly1305 (RFC 8439)**.
@@ -98,23 +100,24 @@ sequenceDiagram
     B->>V: Gossipsub [blockchain/tx/v1] NewTransaction (zstd)
     V->>V: Armazena tx na mempool de relay (para CompactBlock)
 
-    Note over B,V: 3. Producao de bloco + CompactBlock Relay
-    B->>B: Monta bloco + Prova Utreexo (MemForest) + Quorum BFT + Commit ACID redb
+    Note over B,V: 3. Consenso BFT em Rede + CompactBlock Relay
+    B->>V: Gossipsub [blockchain/bft/v1] BftProposal -> Prevote -> Precommit
+    B->>B: Quórum >= 2N/3+1 atingido -> Commit ACID redb + CompactBlock
     B->>V: Gossipsub [blockchain/blocks/v1] CompactBlock (short_txids 8B + spent_utxos + proof_bytes)
     V->>V: Reconstroi bloco usando txs ja em cache na mempool
 
     alt Alguma transacao faltou na mempool do Validator
-        V->>B: Gossipsub [blockchain/sync/v1] GetBlockTxs { block_hash, missing_indices }
-        B->>V: Gossipsub [blockchain/sync/v1] BlockTxs { block_hash, txs }
+        V->>B: Unicast [/qtreexo/sync/1.0.0] SyncRequest::GetBlockTxs
+        B-->>V: Unicast SyncResponse::BlockTxs { block_hash, txs }
     end
 
     V->>V: StumpValidator stateless (rayon BFT + ML-DSA-65 + Stump::modify)
     V->>V: Commit ACID no redb (UTXO_TABLE permanece vazia = 0 linhas)
 
-    Note over B,V: 4. Catch-up automatico se Validator estiver atrasado
+    Note over B,V: 4. Catch-up unicast automatico se Validator estiver atrasado
     opt Altura recebida > altura local + 1
-        V->>B: Gossipsub [blockchain/sync/v1] SyncRequest { from_height, max_blocks: 64 }
-        B->>V: Gossipsub [blockchain/sync/v1] SyncResponse { blocks: Vec<BlockPackage> }
+        V->>B: Unicast [/qtreexo/sync/1.0.0] SyncRequest::GetBlocks { from_height, max_blocks: 64 }
+        B-->>V: Unicast SyncResponse::Blocks(Vec<BlockPackage>)
     end
 ```
 

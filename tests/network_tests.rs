@@ -85,6 +85,7 @@ async fn compact_block_relay_between_bridge_and_stateless_validator_with_bft() {
             listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
             bootstrap_peers: vec![],
             kem_secret: None,
+            identity_path: None,
         },
         node_a.clone(),
     )
@@ -99,6 +100,7 @@ async fn compact_block_relay_between_bridge_and_stateless_validator_with_bft() {
             listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
             bootstrap_peers: vec![addr_a],
             kem_secret: None,
+            identity_path: None,
         },
         node_b.clone(),
     )

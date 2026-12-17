@@ -117,6 +117,8 @@ pub struct BalanceInfo {
 pub enum NodeEvent {
     NewTransaction(Transaction),
     NewBlockPackage(BlockPackage),
+    /// Emitted for every committed block (local BFT, CompactBlock, or Sync) so BFT drivers advance reliably.
+    BlockCommitted { height: u64, tip_hash: Hash256 },
 }
 
 /// Outcome of applying a compact block received over P2P.
@@ -186,6 +188,20 @@ enum NodeCommand {
         anchor_txid: Hash256,
         max_txs: usize,
         reply: oneshot::Sender<Result<BlockPackage, NodeError>>,
+    },
+    BuildCandidatePackage {
+        reward_to: Option<Hash256>,
+        anchor_txid: Hash256,
+        max_txs: usize,
+        reply: oneshot::Sender<Result<BlockPackage, NodeError>>,
+    },
+    ValidateCandidatePackage {
+        package: BlockPackage,
+        reply: oneshot::Sender<Result<Hash256, NodeError>>,
+    },
+    CommitBftBlock {
+        package: BlockPackage,
+        reply: oneshot::Sender<Result<(), NodeError>>,
     },
     RollbackTip {
         reply: oneshot::Sender<Result<UndoData, NodeError>>,
@@ -383,6 +399,46 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
+    pub async fn build_candidate_package(
+        &self,
+        reward_to: Option<Hash256>,
+        anchor_txid: Hash256,
+        max_txs: usize,
+    ) -> Result<BlockPackage, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(NodeCommand::BuildCandidatePackage {
+                reward_to,
+                anchor_txid,
+                max_txs,
+                reply,
+            })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn validate_candidate_package(
+        &self,
+        package: BlockPackage,
+    ) -> Result<Hash256, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(NodeCommand::ValidateCandidatePackage { package, reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn commit_bft_block(&self, package: BlockPackage) -> Result<(), NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(NodeCommand::CommitBftBlock { package, reply })
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
     pub async fn rollback_tip(&self) -> Result<UndoData, NodeError> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -517,6 +573,27 @@ impl NodeActor {
                 reply,
             } => {
                 let res = self.produce_block(reward_to, extra_txs, &voters, anchor_txid, max_txs);
+                let _ = reply.send(res);
+            }
+            NodeCommand::BuildCandidatePackage {
+                reward_to,
+                anchor_txid,
+                max_txs,
+                reply,
+            } => {
+                let res = self.build_candidate_package(reward_to, vec![], anchor_txid, max_txs);
+                let _ = reply.send(res);
+            }
+            NodeCommand::ValidateCandidatePackage { package, reply } => {
+                let res = self.validate_candidate_package(&package);
+                let _ = reply.send(res);
+            }
+            NodeCommand::CommitBftBlock { package, reply } => {
+                let res = if package.block.header.height <= self.tip.height {
+                    Ok(())
+                } else {
+                    self.apply_package(package, true)
+                };
                 let _ = reply.send(res);
             }
             NodeCommand::RollbackTip { reply } => {
@@ -704,6 +781,11 @@ impl NodeActor {
             );
         }
 
+        let _ = self.events.send(NodeEvent::BlockCommitted {
+            height: self.tip.height,
+            tip_hash: self.tip.tip_hash,
+        });
+
         if broadcast {
             let _ = self.events.send(NodeEvent::NewBlockPackage(package));
         }
@@ -768,6 +850,116 @@ impl NodeActor {
         self.pending_compact.insert(block_hash, compact);
     }
 
+    fn build_candidate_package(
+        &self,
+        reward_to: Option<Hash256>,
+        extra_txs: Vec<Transaction>,
+        anchor_txid: Hash256,
+        max_txs: usize,
+    ) -> Result<BlockPackage, NodeError> {
+        let next_height = self.tip.height + 1;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let timestamp = now.max(self.tip.tip_timestamp);
+        let current_l1_height = self.l1_settlement.current_l1_height();
+
+        if self.mode == NodeMode::Bridge {
+            let (selected_txs, total_fees) = self.mempool.select_transactions(max_txs);
+            let mut txs = Vec::with_capacity(selected_txs.len() + extra_txs.len() + 1);
+            if let Some(recipient) = reward_to {
+                let coinbase_val = block_subsidy(next_height)
+                    .checked_add(total_fees)
+                    .ok_or(DomainError::ArithmeticOverflow)?;
+                if coinbase_val > 0 {
+                    txs.push(Transaction::coinbase(
+                        self.chain_id,
+                        next_height,
+                        vec![TxOut::standard(coinbase_val, recipient)],
+                    ));
+                }
+            }
+            txs.extend(extra_txs);
+            txs.extend(selected_txs);
+
+            let bridge = self.bridge.as_ref().ok_or(NodeError::BridgeModeRequired)?;
+            let store_ref = &self.store;
+            let plan = bridge.plan_block_proof(next_height, &txs, |op| {
+                store_ref.get_utxo(op).ok().flatten()
+            })?;
+
+            let block = StumpValidator::build_candidate_block(
+                &self.stump,
+                &self.tip,
+                self.chain_id,
+                current_l1_height,
+                txs,
+                &plan.spent_utxos,
+                &plan.proof,
+                anchor_txid,
+                timestamp,
+            )?;
+
+            Ok(BlockPackage {
+                block,
+                spent_utxos: plan.spent_utxos,
+                proof_bytes: plan.proof_bytes,
+            })
+        } else {
+            // Stateless Validator has no UTXO_TABLE/Bridge: builds a coinbase-only or empty block.
+            let mut txs = Vec::new();
+            if let Some(recipient) = reward_to {
+                let coinbase_val = block_subsidy(next_height);
+                if coinbase_val > 0 {
+                    txs.push(Transaction::coinbase(
+                        self.chain_id,
+                        next_height,
+                        vec![TxOut::standard(coinbase_val, recipient)],
+                    ));
+                }
+            }
+            let proof = Proof::default();
+            let block = StumpValidator::build_candidate_block(
+                &self.stump,
+                &self.tip,
+                self.chain_id,
+                current_l1_height,
+                txs,
+                &[],
+                &proof,
+                anchor_txid,
+                timestamp,
+            )?;
+            Ok(BlockPackage {
+                block,
+                spent_utxos: Vec::new(),
+                proof_bytes: Vec::new(),
+            })
+        }
+    }
+
+    fn validate_candidate_package(&self, package: &BlockPackage) -> Result<Hash256, NodeError> {
+        let proof = if package.proof_bytes.is_empty() {
+            Proof::default()
+        } else {
+            Proof::<BitcoinNodeHash>::deserialize(Cursor::new(&package.proof_bytes))
+                .map_err(|e| DomainError::InvalidUtreexoProof(format!("{e:?}")))?
+        };
+        let current_l1_height = self.l1_settlement.current_l1_height();
+        let _ = StumpValidator::validate_block_stateless(
+            &self.stump,
+            &self.tip,
+            &CommitteeConfig::open_test(),
+            self.chain_id,
+            current_l1_height,
+            &package.block,
+            &package.spent_utxos,
+            &proof,
+        )?;
+        Ok(package.block.hash())
+    }
+
     fn produce_block(
         &mut self,
         reward_to: Option<Hash256>,
@@ -779,59 +971,11 @@ impl NodeActor {
         if self.mode != NodeMode::Bridge {
             return Err(NodeError::BridgeModeRequired);
         }
-        let next_height = self.tip.height + 1;
-        let (selected_txs, total_fees) = self.mempool.select_transactions(max_txs);
-
-        let mut txs = Vec::with_capacity(selected_txs.len() + extra_txs.len() + 1);
-        if let Some(recipient) = reward_to {
-            let coinbase_val = block_subsidy(next_height)
-                .checked_add(total_fees)
-                .ok_or(DomainError::ArithmeticOverflow)?;
-            if coinbase_val > 0 {
-                txs.push(Transaction::coinbase(
-                    self.chain_id,
-                    next_height,
-                    vec![TxOut::standard(coinbase_val, recipient)],
-                ));
-            }
-        }
-        txs.extend(extra_txs);
-        txs.extend(selected_txs);
-
-        let bridge = self.bridge.as_ref().ok_or(NodeError::BridgeModeRequired)?;
-        let store_ref = &self.store;
-        let plan = bridge.plan_block_proof(next_height, &txs, |op| {
-            store_ref.get_utxo(op).ok().flatten()
-        })?;
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let timestamp = now.max(self.tip.tip_timestamp);
-        let current_l1_height = self.l1_settlement.current_l1_height();
-
-        let mut block = StumpValidator::build_candidate_block(
-            &self.stump,
-            &self.tip,
-            self.chain_id,
-            current_l1_height,
-            txs,
-            &plan.spent_utxos,
-            &plan.proof,
-            anchor_txid,
-            timestamp,
-        )?;
-
+        let mut package =
+            self.build_candidate_package(reward_to, extra_txs, anchor_txid, max_txs)?;
         for (validator_index, seed) in voters {
-            block.add_validator_vote(*validator_index, seed);
+            package.block.add_validator_vote(*validator_index, seed);
         }
-
-        let package = BlockPackage {
-            block,
-            spent_utxos: plan.spent_utxos,
-            proof_bytes: plan.proof_bytes,
-        };
         self.apply_package(package.clone(), true)?;
         Ok(package)
     }

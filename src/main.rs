@@ -1,3 +1,4 @@
+use blockchain::adapters::bft_driver::{BftDriverConfig, spawn_bft_driver};
 use blockchain::adapters::keystore::EncryptedKeystore;
 use blockchain::adapters::node_actor::{NodeConfig, NodeMode, spawn_node_actor};
 use blockchain::adapters::p2p_network::{P2pConfig, spawn_p2p};
@@ -65,9 +66,33 @@ enum Commands {
         /// Optional bootstrap peer multiaddr(s) to dial
         #[arg(long)]
         bootstrap_peer: Vec<String>,
+        /// Optional path to persist libp2p Ed25519 identity keypair for a stable PeerId
+        #[arg(long)]
+        p2p_key: Option<PathBuf>,
         /// Optional HTTP/JSON RPC listen address (e.g. 127.0.0.1:8080)
         #[arg(long)]
         rpc_listen: Option<SocketAddr>,
+        /// Participate in live distributed BFT consensus as this 0-based committee validator index
+        #[arg(long)]
+        validator_index: Option<u16>,
+        /// Encrypted keystore (`wallet.key`) for BFT validator signing
+        #[arg(long)]
+        validator_wallet: Option<PathBuf>,
+        /// Password to unlock `--validator-wallet`
+        #[arg(long)]
+        validator_password: Option<String>,
+        /// Plaintext 32-byte ML-DSA-65 seed (hex, dev/testing only) for BFT validator signing
+        #[arg(long)]
+        validator_sk: Option<String>,
+        /// Proposal delay (ms) when this validator is round proposer
+        #[arg(long, default_value_t = 2000)]
+        block_interval_ms: u64,
+        /// Base BFT step timeout (ms) before view-change
+        #[arg(long, default_value_t = 3000)]
+        bft_timeout_ms: u64,
+        /// Optional coinbase recipient PK hash (hex) when proposing blocks
+        #[arg(long)]
+        reward_to: Option<String>,
     },
     /// Query balance and UTXOs for an address (Bridge DB)
     Balance {
@@ -134,6 +159,22 @@ fn parse_hash32(hex_str: &str, label: &str) -> Result<[u8; 32], Box<dyn std::err
         .map_err(|_| format!("{label} must be a 32-byte hex string").into())
 }
 
+fn load_ml_dsa_seed(
+    wallet: Option<PathBuf>,
+    password: Option<String>,
+    sk: Option<String>,
+) -> Result<Option<MlDsaSecretSeed>, Box<dyn std::error::Error>> {
+    if let Some(wallet_path) = wallet {
+        let pwd = password.ok_or("password is required to unlock wallet keystore")?;
+        let ks = EncryptedKeystore::load_from_file(wallet_path)?;
+        Ok(Some(ks.open(&pwd)?.0))
+    } else if let Some(sk_hex) = sk {
+        Ok(Some(MlDsaSecretSeed::from_bytes(&hex::decode(sk_hex)?)?))
+    } else {
+        Ok(None)
+    }
+}
+
 fn build_committee_from_pks(
     pks: &[MlDsaPublicKey],
 ) -> Result<Option<CommitteeConfig>, Box<dyn std::error::Error>> {
@@ -197,7 +238,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             committee_pk,
             p2p_listen,
             bootstrap_peer,
+            p2p_key,
             rpc_listen,
+            validator_index,
+            validator_wallet,
+            validator_password,
+            validator_sk,
+            block_interval_ms,
+            bft_timeout_ms,
+            reward_to,
         } => {
             let mut pks = Vec::with_capacity(committee_pk.len());
             for pk_hex in committee_pk {
@@ -208,7 +257,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 NodeMode::Bridge => NodeConfig::bridge(db_path),
                 NodeMode::Validator => NodeConfig::validator(db_path),
             };
-            cfg.committee = build_committee_from_pks(&pks)?;
+            let committee_cfg = build_committee_from_pks(&pks)?;
+            cfg.committee = committee_cfg.clone();
 
             let handle = spawn_node_actor(cfg)?;
             let status = handle.status().await?;
@@ -235,6 +285,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         listen_addr,
                         bootstrap_peers,
                         kem_secret: Some(Arc::new(kem_pair.0.clone())),
+                        identity_path: p2p_key,
                     },
                     handle.clone(),
                 )?;
@@ -242,6 +293,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("P2P listening on {} (PeerId: {})", bound, p2p.peer_id);
                 }
                 p2p_handle = Some(p2p);
+            }
+
+            let mut bft_handle = None;
+            if let Some(val_idx) = validator_index {
+                let p2p = p2p_handle
+                    .as_ref()
+                    .ok_or("--p2p-listen is required when --validator-index is set")?;
+                let committee = committee_cfg
+                    .ok_or("--committee-pk is required when --validator-index is set")?;
+                let seed = load_ml_dsa_seed(validator_wallet, validator_password, validator_sk)?
+                    .ok_or("provide --validator-wallet + --validator-password or --validator-sk")?;
+                let mut bft_cfg = BftDriverConfig::new(committee, Some((val_idx, seed)));
+                bft_cfg.propose_interval_ms = block_interval_ms;
+                bft_cfg.base_timeout_ms = bft_timeout_ms;
+                bft_cfg.reward_to = match reward_to {
+                    Some(r) => Some(parse_hash32(&r, "reward_to")?),
+                    None => None,
+                };
+                bft_handle = Some(spawn_bft_driver(bft_cfg, handle.clone(), p2p.clone()).await?);
+                println!(
+                    "Live BFT driver active as validator #{} (propose {}ms, timeout {}ms).",
+                    val_idx, block_interval_ms, bft_timeout_ms
+                );
             }
 
             let mut rpc_handle = None;
@@ -262,6 +336,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if p2p_handle.is_some() || rpc_handle.is_some() {
                 println!("Node running. Press Ctrl+C to shut down gracefully.");
                 tokio::signal::ctrl_c().await?;
+                if let Some(bft) = bft_handle {
+                    bft.shutdown();
+                }
                 if let Some(rpc) = rpc_handle {
                     rpc.shutdown();
                 }
@@ -300,15 +377,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             voter_sk,
             reward_to,
         } => {
-            let sender_seed = if let Some(wallet_path) = wallet {
-                let pwd = password.ok_or("--password is required to unlock --wallet")?;
-                let ks = EncryptedKeystore::load_from_file(wallet_path)?;
-                ks.open(&pwd)?.0
-            } else if let Some(sk_hex) = sk {
-                MlDsaSecretSeed::from_bytes(&hex::decode(sk_hex)?)?
-            } else {
-                return Err("provide either --wallet <file> --password <pwd> or --sk <hex>".into());
-            };
+            let sender_seed = load_ml_dsa_seed(wallet, password, sk)?
+                .ok_or("provide either --wallet <file> --password <pwd> or --sk <hex>")?;
 
             let recipient = parse_hash32(&to, "to")?;
             let mut voters = Vec::new();

@@ -32,6 +32,9 @@ const CTX_TX_SIGHASH: &str = "blockchain v1 transaction-sighash";
 const CTX_UTREEXO_LEAF: &str = "blockchain v1 utreexo-leaf";
 const CTX_BLOCK_HEADER: &str = "blockchain v1 block-header";
 const CTX_BLOCK_VOTE: &str = "blockchain v1 bft-block-vote";
+const CTX_BFT_PROPOSAL: &str = "blockchain v1 bft-proposal";
+const CTX_BFT_PREVOTE: &str = "blockchain v1 bft-prevote";
+const CTX_BFT_PRECOMMIT_NIL: &str = "blockchain v1 bft-precommit-nil";
 const CTX_MERKLE_LEAF: &str = "blockchain v1 merkle-leaf";
 const CTX_MERKLE_NODE: &str = "blockchain v1 merkle-node";
 const CTX_UTREEXO_STUMP: &str = "blockchain v1 utreexo-stump";
@@ -75,6 +78,49 @@ pub mod hash {
     #[inline]
     pub fn block_vote(header_hash: &Hash256) -> Hash256 {
         blake3::derive_key(CTX_BLOCK_VOTE, header_hash)
+    }
+
+    #[inline]
+    pub fn bft_proposal(
+        height: u64,
+        round: u32,
+        block_hash: &Hash256,
+        valid_round: Option<u32>,
+    ) -> Hash256 {
+        let mut buf = [0u8; 8 + 4 + 32 + 1 + 4];
+        buf[0..8].copy_from_slice(&height.to_le_bytes());
+        buf[8..12].copy_from_slice(&round.to_le_bytes());
+        buf[12..44].copy_from_slice(block_hash);
+        match valid_round {
+            Some(vr) => {
+                buf[44] = 1;
+                buf[45..49].copy_from_slice(&vr.to_le_bytes());
+            }
+            None => {
+                buf[44] = 0;
+            }
+        }
+        blake3::derive_key(CTX_BFT_PROPOSAL, &buf)
+    }
+
+    #[inline]
+    pub fn bft_prevote(height: u64, round: u32, block_hash: Option<&Hash256>) -> Hash256 {
+        let mut buf = [0u8; 8 + 4 + 1 + 32];
+        buf[0..8].copy_from_slice(&height.to_le_bytes());
+        buf[8..12].copy_from_slice(&round.to_le_bytes());
+        if let Some(bh) = block_hash {
+            buf[12] = 1;
+            buf[13..45].copy_from_slice(bh);
+        }
+        blake3::derive_key(CTX_BFT_PREVOTE, &buf)
+    }
+
+    #[inline]
+    pub fn bft_precommit_nil(height: u64, round: u32) -> Hash256 {
+        let mut buf = [0u8; 8 + 4];
+        buf[0..8].copy_from_slice(&height.to_le_bytes());
+        buf[8..12].copy_from_slice(&round.to_le_bytes());
+        blake3::derive_key(CTX_BFT_PRECOMMIT_NIL, &buf)
     }
 
     #[inline]

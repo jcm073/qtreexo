@@ -27,7 +27,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 
 ## Etapa 3 — Persistência ACID (`redb`), Reorgs, Bridge Anti-DoS & `NodeActor`
 - [x] Definição dos contratos hexagonais em `src/ports/` (`StateRepository`, `ProofService`, `L1Settlement`)
-- [x] Adaptador ACID `RedbStore` (`src/adapters/redb_store.rs`) com commit atômico único por bloco (`blocks`, `undo`, `forest_undo`, `utxos` opcional e `meta`)
+- [x] Adaptador ACID `RedbStore` (`src/adapters/redb_store.rs`) com commit atômico único por bloco (`blocks`, `undo`, `forest_checkpoints`, `utxos`, `address_utxos` e `meta`)
 - [x] Rollback atômico de reorgs (`rollback_tip_atomic`) restaurando `ChainTip`, `Stump`, `UTXO_TABLE` e `MemForest`
 - [x] `BridgeService` (`src/adapters/bridge_service.rs`) com **filtro anti-DoS $O(1)$ pré-assinatura** (`known_outpoints`) e **`Batch Proof Cache`**
 - [x] `Mempool` (`src/adapters/mempool.rs`) com filtro anti-DoS $O(1)$, ordenação determinística por fee rate, revalidação pós-bloco e reconstrução de `CompactBlock`
@@ -42,7 +42,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Servidor HTTP/JSON **`axum`** (`/health`, `/blocks/{height}`, `/address/{pk_hash}/balance`, `/mempool`, `/tx`, `/kem/pubkey`, `/tx/sealed`)
 - [x] Keystore local CLI (`wallet.key`) com **`Argon2id` (64 MiB, 3 iterações, 1 thread) + `ChaCha20-Poly1305`** e parâmetros vinculados no AAD contra ataque de downgrade
 - [x] CLI completa (`keygen --out`, `start --mode bridge|validator`, `mine`, `send --wallet`, `balance`)
-- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 20 testes de integração/propriedade e `cargo audit` (0 vulnerabilidades)
+- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 25 testes de integração/propriedade nas 5 suítes (incluindo `bft_network_tests.rs`) e `cargo audit` (0 vulnerabilidades)
 
 ## Marco 0 — Hardening do Núcleo, Escalabilidade de Disco & Baseline Git
 - [x] Blindagem do `.gitignore` (`*.redb`, `pql2_db*`, `*.key`) e commit baseline inicial da arquitetura Hexagonal
@@ -52,11 +52,17 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Poda automática de janela de reorg (`MAX_UNDO_HISTORY = 128`) e checkpoints periódicos auto-recuperáveis do `MemForest` (`FOREST_CHECKPOINT_INTERVAL = 32` + flush no shutdown)
 - [x] Limite de memória em `pending_compact` (`MAX_PENDING_COMPACT_BLOCKS = 16`) e evicção FIFO na mempool de relay do `Validator`
 
+## Marco 1 (Etapa 5A) — Consenso BFT Distribuído em Rede, Identidade Persistente & Sync Unicast
+- [x] Motor BFT puro no domínio (`src/domain/bft.rs`): `Propose -> Prevote -> Precommit`, rotação round-robin de líder, *locking/unlocking* estilo Tendermint, catch-up $f+1$ e detecção criptográfica de equívoco (`EquivocationEvidence`)
+- [x] Driver BFT assíncrono (`src/adapters/bft_driver.rs`) com rodadas temporizadas, backoff exponencial de view-change e flags CLI (`--validator-index`, `--validator-wallet`, `--block-interval-ms`, `--bft-timeout-ms`)
+- [x] Identidade P2P persistente (`--p2p-key`, `load_or_generate_identity` Ed25519 com `0600`) mantendo `PeerId` estável entre reinícios
+- [x] Sincronização unicast dedicada via `libp2p::request_response` (`/qtreexo/sync/1.0.0`, `zstd` + `postcard`) para `GetBlocks` e `GetBlockTxs`
+
 ## Etapa 5 — Liquidação Bitcoin L1 Real & Provas ZK-STARK
 - [ ] Adaptador concreto `BitcoinL1Settlement` usando `rust-bitcoin` + `bdk_esplora` (Signet / Regtest / Mainnet) para observar depósitos Peg-In com 6+ confirmações reais
 - [ ] Ancoragem periódica de checkpoints (`utreexo_root_hash` + hash do bloco L2) em transações **Taproot** no Bitcoin L1 (`bitcoin_anchor_txid`)
 - [ ] Mecanismo de **Peg-Out** (saque da L2 de volta ao Bitcoin L1 com prova de queima e saída de emergência / *forced exit*)
-- [ ] Protocolo de consenso distribuído inter-nós para coleta automática de votos do Comitê BFT ($N \ge 4$) via P2P (proposta, pré-voto e commit de blocos em rede real)
+- [x] Protocolo de consenso distribuído inter-nós para coleta automática de votos do Comitê BFT ($N \ge 4$) via P2P (proposta, pré-voto e commit de blocos em rede real)
 - [ ] Integração de provas **ZK-STARK (`Plonky3`)** cobrindo a transição de estado UTXO + Utreexo (mantendo verificação `ML-DSA-65` fora da aritmetização STARK)
 
 ## Etapa 6 — Benchmarks, Observabilidade & Operação em Produção

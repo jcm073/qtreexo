@@ -1,0 +1,543 @@
+use blockchain::adapters::bft_driver::{BftDriverConfig, spawn_bft_driver};
+use blockchain::adapters::node_actor::{NodeConfig, spawn_node_actor};
+use blockchain::adapters::p2p_network::{P2pConfig, spawn_p2p};
+use blockchain::domain::bft::{
+    BftAction, BftEngine, BftMessage, BftStep, BftVote, VoteKind, proposer_for,
+};
+use blockchain::domain::crypto::MlDsaSecretSeed;
+use blockchain::domain::model::{
+    BlockPackage, ChainTip, CommitteeConfig, DEFAULT_CHAIN_ID, Transaction, TxOut,
+};
+use blockchain::domain::state::StumpValidator;
+use rustreexo::proof::Proof;
+use rustreexo::stump::Stump;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static BFT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempPath {
+    path: PathBuf,
+}
+
+impl TempPath {
+    fn new(name: &str, ext: &str) -> Self {
+        let id = BFT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("qtreexo_bft_{name}_{pid}_{id}.{ext}"));
+        let _ = std::fs::remove_file(&path);
+        Self { path }
+    }
+}
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn build_test_candidate(
+    height: u64,
+    prev_tip: &ChainTip,
+    reward_seed: &MlDsaSecretSeed,
+    timestamp: u64,
+) -> BlockPackage {
+    let cb = Transaction::coinbase(
+        DEFAULT_CHAIN_ID,
+        height,
+        vec![TxOut::standard(5_000, reward_seed.public_key().to_pubkey_hash())],
+    );
+    let block = StumpValidator::build_candidate_block(
+        &Stump::new(),
+        prev_tip,
+        DEFAULT_CHAIN_ID,
+        100,
+        vec![cb],
+        &[],
+        &Proof::default(),
+        [0u8; 32],
+        timestamp,
+    )
+    .unwrap();
+    BlockPackage {
+        block,
+        spent_utxos: Vec::new(),
+        proof_bytes: Vec::new(),
+    }
+}
+
+/// Helper that drives 4 pure `BftEngine` instances synchronously in memory.
+fn pump_pure_engines(
+    engines: &mut [BftEngine],
+    initial: Vec<(usize, BftAction)>,
+) -> Vec<(usize, BlockPackage)> {
+    let mut queue: VecDeque<(usize, BftAction)> = initial.into();
+    let mut commits = Vec::new();
+    let mut node_tips = vec![ChainTip::default(); engines.len()];
+    let mut node_stumps = vec![Stump::new(); engines.len()];
+
+    while let Some((sender_idx, action)) = queue.pop_front() {
+        match action {
+            BftAction::Broadcast(msg) => {
+                for (i, eng) in engines.iter_mut().enumerate() {
+                    if i == sender_idx {
+                        continue;
+                    }
+                    let out = match msg.clone() {
+                        BftMessage::Proposal(p) => eng.on_proposal(*p),
+                        BftMessage::Vote(v) => eng.on_vote(*v),
+                        BftMessage::Equivocation(_) => Vec::new(),
+                    };
+                    for a in out {
+                        queue.push_back((i, a));
+                    }
+                }
+            }
+            BftAction::ValidateProposal { round, package } => {
+                let bh = package.block.hash();
+                let is_valid = StumpValidator::validate_block_stateless(
+                    &node_stumps[sender_idx],
+                    &node_tips[sender_idx],
+                    &CommitteeConfig::open_test(),
+                    DEFAULT_CHAIN_ID,
+                    100,
+                    &package.block,
+                    &package.spent_utxos,
+                    &Proof::default(),
+                )
+                .is_ok();
+                for a in engines[sender_idx].on_proposal_validated(round, bh, is_valid) {
+                    queue.push_back((sender_idx, a));
+                }
+            }
+            BftAction::CommitBlock(pkg) => {
+                // Verify committed block satisfies full BFT quorum statelessly for this node!
+                let tr = StumpValidator::validate_block_stateless(
+                    &node_stumps[sender_idx],
+                    &node_tips[sender_idx],
+                    engines[sender_idx].committee(),
+                    DEFAULT_CHAIN_ID,
+                    100,
+                    &pkg.block,
+                    &pkg.spent_utxos,
+                    &Proof::default(),
+                )
+                .expect("committed BFT block must validate statelessly");
+                node_tips[sender_idx] = tr.new_tip;
+                node_stumps[sender_idx] = tr.new_stump;
+                commits.push((sender_idx, pkg));
+            }
+            BftAction::EquivocationDetected(_) => {}
+        }
+    }
+
+    commits
+}
+
+#[test]
+fn bft_engine_quorum_rotation_and_commit_produces_valid_block() {
+    let seeds: Vec<MlDsaSecretSeed> = (1u8..=4)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
+    let committee = CommitteeConfig::bft(pks).unwrap();
+
+    // Round-robin proposer rotation check
+    assert_eq!(proposer_for(&committee, 1, 0), Some(1));
+    assert_eq!(proposer_for(&committee, 1, 1), Some(2));
+    assert_eq!(proposer_for(&committee, 2, 0), Some(2));
+
+    let mut engines: Vec<BftEngine> = (0u16..4)
+        .map(|i| BftEngine::new(committee.clone(), Some((i, seeds[i as usize].clone())), 1))
+        .collect();
+
+    let candidate = build_test_candidate(1, &ChainTip::default(), &seeds[1], 1_000);
+    let proposer = proposer_for(&committee, 1, 0).unwrap() as usize;
+    let initial: Vec<(usize, BftAction)> = engines[proposer]
+        .propose_local(candidate)
+        .into_iter()
+        .map(|a| (proposer, a))
+        .collect();
+
+    let commits = pump_pure_engines(&mut engines, initial);
+    assert_eq!(commits.len(), 4, "all 4 validators must commit height 1");
+    for (_, pkg) in &commits {
+        assert_eq!(pkg.block.header.height, 1);
+        assert!(pkg.block.committee_votes.len() >= 3);
+    }
+
+    // Advance all engines to height 2 -> proposer rotates to validator 2!
+    let tip1 = ChainTip {
+        height: 1,
+        tip_hash: commits[0].1.block.hash(),
+        tip_timestamp: commits[0].1.block.header.timestamp,
+        l1_anchor_height: commits[0].1.block.header.l1_anchor_height,
+    };
+    for e in &mut engines {
+        e.advance_to_height(1);
+        assert_eq!(e.height(), 2);
+        assert_eq!(e.round(), 0);
+        assert_eq!(e.step(), BftStep::Propose);
+    }
+    assert_eq!(proposer_for(&committee, 2, 0), Some(2));
+    assert!(engines[2].is_local_proposer());
+    let _cand2 = build_test_candidate(2, &tip1, &seeds[2], 1_005);
+}
+
+#[test]
+fn bft_engine_timeout_view_change_and_safety_lock() {
+    let seeds: Vec<MlDsaSecretSeed> = (1u8..=4)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
+    let committee = CommitteeConfig::bft(pks).unwrap();
+
+    // Only validators 0, 2, 3 are online; validator 1 (proposer for height 1, round 0) is offline!
+    let mut engines: Vec<BftEngine> = vec![
+        BftEngine::new(committee.clone(), Some((0, seeds[0].clone())), 1),
+        BftEngine::new(committee.clone(), Some((1, seeds[1].clone())), 1),
+        BftEngine::new(committee.clone(), Some((2, seeds[2].clone())), 1),
+        BftEngine::new(committee.clone(), Some((3, seeds[3].clone())), 1),
+    ];
+
+    // Online validators 0, 2, 3 hit Propose timeout in round 0 -> Nil Prevotes -> Nil Polka -> Nil Precommits -> auto view-change to round 1!
+    let mut timeout_actions = Vec::new();
+    for i in [0usize, 2, 3] {
+        for a in engines[i].on_timeout() {
+            timeout_actions.push((i, a));
+        }
+    }
+    let commits_r0 = pump_pure_engines(&mut engines, timeout_actions);
+    assert!(commits_r0.is_empty());
+    assert_eq!(engines[0].round(), 1);
+    assert_eq!(engines[2].round(), 1);
+    assert_eq!(engines[3].round(), 1);
+    assert_eq!(engines[0].step(), BftStep::Propose);
+
+    // Round 1 proposer is (1 + 1) % 4 = 2 (online!). Validator 2 proposes & commits!
+    assert!(engines[2].is_local_proposer());
+    let cand_r1 = build_test_candidate(1, &ChainTip::default(), &seeds[2], 1_001);
+    let actions_r1: Vec<(usize, BftAction)> = engines[2]
+        .propose_local(cand_r1)
+        .into_iter()
+        .map(|a| (2, a))
+        .collect();
+    let commits_r1 = pump_pure_engines(&mut engines, actions_r1);
+    assert!(!commits_r1.is_empty());
+    assert_eq!(commits_r1[0].1.block.header.height, 1);
+
+    // Safety lock test: if validator 0 locked on block A in round 0, it will refuse to prevote conflicting block B
+    // in round 1 if block B has valid_round = None!
+    let mut lock_engine = BftEngine::new(committee.clone(), Some((0, seeds[0].clone())), 1);
+    let pkg_a = build_test_candidate(1, &ChainTip::default(), &seeds[1], 2_000);
+    let bh_a = pkg_a.block.hash();
+    let prop_a = blockchain::domain::bft::BftProposal::sign(1, 0, 1, None, pkg_a, &seeds[1]);
+    let _ = lock_engine.on_proposal(prop_a);
+    let _ = lock_engine.on_proposal_validated(0, bh_a, true);
+    // Feed 3 Prevotes for A in round 0 -> lock_engine locks on A!
+    for v_idx in [1u16, 2, 3] {
+        let v = BftVote::sign(1, 0, VoteKind::Prevote, v_idx, Some(bh_a), &seeds[v_idx as usize]);
+        let _ = lock_engine.on_vote(v);
+    }
+    assert_eq!(lock_engine.step(), BftStep::Precommit);
+    assert_eq!(
+        lock_engine.locked_or_valid_package().unwrap().block.hash(),
+        bh_a
+    );
+
+    // Timeout to round 1, then receive conflicting block B with valid_round = None -> must prevote None (nil)!
+    let _ = lock_engine.on_timeout();
+    assert_eq!(lock_engine.round(), 1);
+    let pkg_b = build_test_candidate(1, &ChainTip::default(), &seeds[2], 2_999);
+    let bh_b = pkg_b.block.hash();
+    assert_ne!(bh_a, bh_b);
+    let prop_b = blockchain::domain::bft::BftProposal::sign(1, 1, 2, None, pkg_b, &seeds[2]);
+    let _ = lock_engine.on_proposal(prop_b);
+    let out_b = lock_engine.on_proposal_validated(1, bh_b, true);
+    let prevote_nil_emitted = out_b.iter().any(|a| {
+        matches!(
+            a,
+            BftAction::Broadcast(BftMessage::Vote(v))
+                if v.kind == VoteKind::Prevote && v.round == 1 && v.block_hash.is_none()
+        )
+    });
+    assert!(
+        prevote_nil_emitted,
+        "locked validator must NOT prevote conflicting block B without higher valid_round"
+    );
+}
+
+#[test]
+fn bft_engine_detects_byzantine_equivocation() {
+    let seeds: Vec<MlDsaSecretSeed> = (1u8..=4)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
+    let committee = CommitteeConfig::bft(pks).unwrap();
+
+    let mut observer = BftEngine::new(committee.clone(), Some((0, seeds[0].clone())), 1);
+    let v_a = BftVote::sign(1, 0, VoteKind::Prevote, 2, Some([0xAA; 32]), &seeds[2]);
+    let v_b = BftVote::sign(1, 0, VoteKind::Prevote, 2, Some([0xBB; 32]), &seeds[2]);
+
+    assert!(observer.on_vote(v_a).is_empty());
+    let actions = observer.on_vote(v_b);
+    let ev = actions.iter().find_map(|a| match a {
+        BftAction::EquivocationDetected(ev) => Some((**ev).clone()),
+        _ => None,
+    });
+    let ev = ev.expect("equivocation must be detected on conflicting vote");
+    assert_eq!(ev.validator_index, 2);
+    assert_eq!(ev.height, 1);
+    assert_eq!(ev.round, 0);
+    ev.verify(&committee)
+        .expect("cryptographic equivocation evidence must verify");
+    assert_eq!(observer.equivocations().len(), 1);
+}
+
+#[tokio::test]
+async fn persistent_peer_id_and_unicast_request_response_sync() {
+    let id_file = TempPath::new("peer_id", "key");
+    let db_a = TempPath::new("sync_a", "redb");
+    let db_b = TempPath::new("sync_b", "redb");
+
+    let node_a = spawn_node_actor(NodeConfig::bridge(&db_a.path)).unwrap();
+    let node_b = spawn_node_actor(NodeConfig::validator(&db_b.path)).unwrap();
+
+    // Start A with persistent identity, stop it, and restart with same file -> identical PeerId!
+    let p2p_a1 = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            bootstrap_peers: vec![],
+            kem_secret: None,
+            identity_path: Some(id_file.path.clone()),
+        },
+        node_a.clone(),
+    )
+    .unwrap();
+    let first_peer_id = p2p_a1.peer_id;
+    p2p_a1.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut p2p_a = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            bootstrap_peers: vec![],
+            kem_secret: None,
+            identity_path: Some(id_file.path.clone()),
+        },
+        node_a.clone(),
+    )
+    .unwrap();
+    assert_eq!(p2p_a.peer_id, first_peer_id, "PeerId must persist across restarts");
+    let addr_a = tokio::time::timeout(Duration::from_secs(5), p2p_a.wait_for_listen_addr())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Node A mines 3 blocks BEFORE Node B connects
+    for _ in 0..3 {
+        node_a
+            .produce_block(Some([0x55; 32]), vec![], vec![], [0u8; 32], 10)
+            .await
+            .unwrap();
+    }
+    assert_eq!(node_a.status().await.unwrap().height, 3);
+
+    // Node B connects and requests unicast sync via libp2p::request_response
+    let mut p2p_b = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            bootstrap_peers: vec![addr_a],
+            kem_secret: None,
+            identity_path: None,
+        },
+        node_b.clone(),
+    )
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), p2p_b.wait_for_peers(1))
+            .await
+            .unwrap()
+    );
+
+    p2p_b.request_sync(1, 64).await.unwrap();
+
+    let mut synced = false;
+    for _ in 0..30 {
+        if node_b.status().await.unwrap().height == 3 {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(synced, "Node B must sync all 3 blocks via unicast request_response");
+    assert_eq!(
+        node_b.status().await.unwrap().tip_hash,
+        node_a.status().await.unwrap().tip_hash
+    );
+
+    p2p_a.shutdown();
+    p2p_b.shutdown();
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_four_node_bft_network_consensus_and_crash_view_change() {
+    let seeds: Vec<MlDsaSecretSeed> = (10u8..14)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
+    let committee = CommitteeConfig::bft(pks.clone()).unwrap();
+
+    let dbs: Vec<TempPath> = (0..4)
+        .map(|i| TempPath::new(&format!("live_{i}"), "redb"))
+        .collect();
+
+    // Node 0 is Bridge; Nodes 1, 2, 3 are 100% Stateless Validators!
+    let mut nodes = Vec::new();
+    for (i, db) in dbs.iter().enumerate() {
+        let mut cfg = if i == 0 {
+            NodeConfig::bridge(&db.path)
+        } else {
+            NodeConfig::validator(&db.path)
+        };
+        cfg.committee = Some(committee.clone());
+        nodes.push(spawn_node_actor(cfg).unwrap());
+    }
+
+    // Full mesh P2P across the 4 nodes
+    let mut p2ps = Vec::new();
+    let mut addrs = Vec::new();
+    for node in &nodes {
+        let mut p2p = spawn_p2p(
+            P2pConfig {
+                listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+                bootstrap_peers: addrs.clone(),
+                kem_secret: None,
+                identity_path: None,
+            },
+            node.clone(),
+        )
+        .unwrap();
+        let addr = tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_listen_addr())
+            .await
+            .unwrap()
+            .unwrap();
+        addrs.push(addr);
+        p2ps.push(p2p);
+    }
+
+    // Wait until every node is connected to all 3 peers + short gossipsub mesh warm-up
+    for p2p in &mut p2ps {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_peers(3))
+                .await
+                .unwrap(),
+            "all 4 BFT nodes must mesh"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Spawn live BFT drivers with fast test timers
+    let mut drivers = Vec::new();
+    for i in 0..4 {
+        let mut bft_cfg = BftDriverConfig::new(committee.clone(), Some((i as u16, seeds[i].clone())));
+        bft_cfg.reward_to = Some(pks[i].to_pubkey_hash());
+        bft_cfg.propose_interval_ms = 120;
+        bft_cfg.base_timeout_ms = 600;
+        bft_cfg.max_timeout_ms = 2_400;
+        drivers.push(
+            spawn_bft_driver(bft_cfg, nodes[i].clone(), p2ps[i].clone())
+                .await
+                .unwrap(),
+        );
+    }
+
+    // Phase A: All 4 nodes autonomously reach height >= 3 via distributed BFT!
+    let mut reached_h3 = false;
+    for _ in 0..100 {
+        let mut min_h = u64::MAX;
+        for n in &nodes {
+            min_h = min_h.min(n.status().await.unwrap().height);
+        }
+        if min_h >= 3 {
+            reached_h3 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(reached_h3, "4-node BFT network must autonomously finalize >= 3 blocks");
+
+    // Verify block 1..=3 consistency and stateless validator invariant (utxo_count == 0)
+    let tip_at_3 = nodes[0].get_block_package(3).await.unwrap().unwrap();
+    assert!(tip_at_3.block.committee_votes.len() >= 3);
+    for (i, n) in nodes.iter().enumerate() {
+        let pkg_3 = n.get_block_package(3).await.unwrap().unwrap();
+        assert_eq!(pkg_3.block.hash(), tip_at_3.block.hash());
+        if i > 0 {
+            assert_eq!(
+                n.status().await.unwrap().utxo_count,
+                0,
+                "stateless validator {i} must store 0 UTXOs"
+            );
+        }
+    }
+
+    // Phase B: Crash fault tolerance — shut down Validator 3 (f = 1), remaining 3/4 nodes
+    // must survive view-changes past Validator 3's proposer turn and advance >= 2 more heights!
+    let h_before_crash = {
+        let mut min_h = u64::MAX;
+        for n in &nodes[0..3] {
+            min_h = min_h.min(n.status().await.unwrap().height);
+        }
+        min_h
+    };
+    drivers.pop().unwrap().shutdown();
+    p2ps.pop().unwrap().shutdown();
+    nodes.pop().unwrap().shutdown().await;
+
+    let target_after_crash = h_before_crash + 2;
+    let mut advanced = false;
+    for _ in 0..120 {
+        let mut min_h = u64::MAX;
+        for n in &nodes {
+            min_h = min_h.min(n.status().await.unwrap().height);
+        }
+        if min_h >= target_after_crash {
+            advanced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        advanced,
+        "remaining 3/4 BFT nodes must advance past crashed validator via automatic view-change"
+    );
+
+    let ref_pkg = nodes[0]
+        .get_block_package(target_after_crash)
+        .await
+        .unwrap()
+        .unwrap();
+    for n in &nodes[1..3] {
+        let got = n
+            .get_block_package(target_after_crash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.block.hash(), ref_pkg.block.hash());
+    }
+
+    for d in drivers {
+        d.shutdown();
+    }
+    for p in p2ps {
+        p.shutdown();
+    }
+    for n in nodes {
+        n.shutdown().await;
+    }
+}
