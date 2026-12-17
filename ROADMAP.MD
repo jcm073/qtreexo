@@ -1,6 +1,6 @@
-# ROADMAP — Crate `blockchain`
+# ROADMAP — Qtreexo (Crate `blockchain`)
 
-Acompanhamento de marcos técnicos da evolução do motor UTXO pós-quântico e Bitcoin Sovereign L2.
+Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO pós-quântico e Bitcoin Sovereign L2.
 
 > Legenda: `[x]` Concluído e verificado com testes | `[ ]` Planejado
 

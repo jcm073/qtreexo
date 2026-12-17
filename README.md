@@ -1,12 +1,12 @@
-# `blockchain` — Motor UTXO Pós-Quântico & Bitcoin Sovereign L2 em Rust
+# Qtreexo — Motor UTXO Pós-Quântico & Bitcoin Sovereign L2 em Rust
 
-Motor financeiro de liquidação UTXO **ultraleve, determinístico e resistente à computação quântica**, escrito em **Rust puro (Edition 2024)**. Projetado com **Arquitetura Hexagonal + Actor**, combina assinaturas **ML-DSA-65 (NIST FIPS 204)**, encapsulamento de chaves **ML-KEM-768 (NIST FIPS 203)**, acumulador **Utreexo** (validadores 100% *stateless* em kilobytes de RAM), **Comitê BFT Federado** ($N \ge 4$, $f < N/3$) e rede P2P com **Compact Block Relay** sobre `zstd`.
+**Qtreexo** (*Quantum + Utreexo*, crate interna `blockchain`) é um motor financeiro de liquidação UTXO **ultraleve, determinístico e resistente à computação quântica**, escrito em **Rust puro (Edition 2024)**. Projetado com **Arquitetura Hexagonal + Actor**, combina assinaturas **ML-DSA-65 (NIST FIPS 204)**, encapsulamento de chaves **ML-KEM-768 (NIST FIPS 203)**, acumulador **Utreexo** (validadores 100% *stateless* em kilobytes de RAM), **Comitê BFT Federado** ($N \ge 4$, $f < N/3$) e rede P2P com **Compact Block Relay** sobre `zstd`.
 
 ---
 
 ## Principais Diferenciais Técnicos
 
-| Dimensão | Implementação na crate `blockchain` |
+| Dimensão | Implementação no Qtreexo (`blockchain`) |
 | :--- | :--- |
 | **Assinaturas Pós-Quânticas** | **ML-DSA-65 (FIPS 204)** com tipos de tamanho fixo (`[u8; 1952]` PK, `[u8; 3309]` Sig, `[u8; 32]` Seed — zero alocações extras por witness) e `ZeroizeOnDrop` |
 | **Criptografia de Transporte / Envelope** | **ML-KEM-768 (FIPS 203)** + **BLAKE3-KDF (256 bits)** + **ChaCha20-Poly1305 (RFC 8439)** para submissão privada de transações (`/tx/sealed`) e envelopes P2P |
@@ -130,4 +130,4 @@ cargo test
 cargo audit
 ```
 
-Para acompanhar o progresso completo e os próximos marcos, consulte [ROADMAP.MD](ROADMAP.MD).
+Para acompanhar o progresso completo, topologia e licença, consulte [ROADMAP.MD](ROADMAP.MD), [TOPOLOGY.md](TOPOLOGY.md) e [license.md](license.md).

@@ -1,6 +1,6 @@
-# Topologia da Rede, Portas e Comunicação com o Banco de Dados (`blockchain`)
+# Topologia da Rede, Portas e Comunicação com o Banco de Dados — Qtreexo (`blockchain`)
 
-Este documento detalha a topologia distribuída do projeto **`blockchain`**, como os nós **Bridge** e **Validator** conversam entre si, todas as portas e protocolos utilizados e como ocorre a comunicação interna com o banco de dados ACID embutido **`redb`**.
+Este documento detalha a topologia distribuída do **Qtreexo** (crate `blockchain`), como os nós **Bridge** e **Validator** conversam entre si, todas as portas e protocolos utilizados e como ocorre a comunicação interna com o banco de dados ACID embutido **`redb`**.
 
 ---
 

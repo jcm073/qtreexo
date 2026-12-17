@@ -28,8 +28,8 @@ impl From<CliMode> for NodeMode {
 #[command(
     name = "blockchain",
     version = "0.2.0",
-    author = "Quantum Bitcoin L2",
-    about = "High-Performance Post-Quantum UTXO Sovereign L2 (Hexagonal + Utreexo + BFT + ML-DSA-65 + ML-KEM-768)"
+    author = "Qtreexo",
+    about = "Qtreexo — High-Performance Post-Quantum UTXO Sovereign L2 (Hexagonal + Utreexo + BFT + ML-DSA-65 + ML-KEM-768)"
 )]
 struct Cli {
     #[command(subcommand)]
