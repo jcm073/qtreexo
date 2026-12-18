@@ -1,6 +1,6 @@
 # Topologia da Rede, Portas e Comunicação com o Banco de Dados — Qtreexo (`blockchain`)
 
-Este documento detalha a topologia distribuída do **Qtreexo** (crate `blockchain`), como os nós **Bridge** e **Validator** conversam entre si, todas as portas e protocolos utilizados e como ocorre a comunicação interna com o banco de dados ACID embutido **`redb`**.
+Este documento detalha a topologia distribuída do **Qtreexo** (crate `blockchain`), como os nós **Bridge** e **Validator** conversam entre si, todas as portas e protocolos utilizados e como ocorre a comunicação interna com o banco de dados ACID embutido **`redb`**. Para os fundamentos criptográficos das provas ZK-STARK (`BabyBear` + `Poseidon2` + `FRI`), consulte [ZK_STARK_GUIDE.md](ZK_STARK_GUIDE.md).
 
 ---
 
@@ -8,7 +8,7 @@ Este documento detalha a topologia distribuída do **Qtreexo** (crate `blockchai
 
 O sistema adota uma topologia dual inspirada em Utreexo + BFT Federado:
 
-- **Bridge Node (`--mode bridge`)**: Mantém o acumulador completo (`MemForest`), índice $O(1)$ anti-DoS pré-assinatura, `UTXO_TABLE` para consultas de saldo, mempool completa (validando `SingleKey` + `MastScript`), observação/âncora **Bitcoin L1 via Esplora** (`p2tr` / `p2mr`), provas Utreexo + `spent_utxos` e worker opcional em background `--zk-prover` (`spawn_zk_prover_worker` em `spawn_blocking` usando `Plonky3`) sem bloquear o `NodeActor` nem o consenso BFT.
+- **Bridge Node (`--mode bridge`)**: Mantém o acumulador Utreexo completo (`MemForest`), o acumulador dual esparso de profundidade 32 **`Poseidon2UtxoTree`**, índice $O(1)$ anti-DoS pré-assinatura, `UTXO_TABLE` para consultas de saldo, mempool completa (validando `SingleKey` + `MastScript`), observação/âncora **Bitcoin L1 via Esplora** (`p2tr` / `p2mr`), provas Utreexo + `spent_utxos` e worker opcional em background `--zk-prover --zk-epoch-blocks <1..=64>` (`spawn_zk_prover_worker` em `spawn_blocking` usando `Plonky3`) sem bloquear o `NodeActor` nem o consenso BFT.
 - **Validator Node (`--mode validator`)**: Nó **100% *stateless*** que valida blocos apenas com o `Stump` Utreexo (kilobytes de RAM), executa `BftDriver` ($N \ge 4$, `Propose/Prevote/Precommit`), verifica scripts **L2 MAST P2MR** e assinaturas `ML-DSA-65` em paralelo via `rayon`, persiste recibos `pegouts`/`l1_anchors` e mantém `0` registros na `UTXO_TABLE`.
 - **Cliente / Wallet CLI / Indexador**: Interage via API HTTP/JSON (`axum`), API **gRPC** binária HTTP/2 (`tonic` + `zstd` + `tonic-health` + `tonic-reflection`) ou diretamente sobre o banco local quando offline, utilizando `wallet.key` cifrado com `Argon2id` + `ChaCha20-Poly1305` (suportando transferências padrão, `peg-out`, `peg-out-proof` e `anchor-l1`).
 
@@ -22,19 +22,22 @@ flowchart TD
         BRPC["Axum HTTP/JSON RPC (TCP ex: 8080 + ApiGuard)"]
         BGRPC["Tonic gRPC HTTP/2 + Zstd + Health/Reflection (TCP ex: 50051 + ApiGuard)"]
         BMET["Prometheus /metrics Listener (TCP interno ex: 9090)"]
-        BP2P["libp2p Swarm + BftDriver (TCP ex: 9001 + UDP mDNS 5353)"]
-        BActor["NodeActor (Thread dedicada + OTel + Esplora L1Settlement)"]
-        BDB[("redb Embutido (bridge.redb - blocks, utxos, pegouts, l1_anchors)")]
+        BP2P["libp2p Swarm Dual-Stack + BftDriver (TCP/UDP QUIC-v1 ex: 9001 + UDP mDNS 5353)"]
+        BActor["NodeActor (Thread dedicada + OTel + Poseidon2UtxoTree + Esplora L1Settlement)"]
+        BZK["ZkProverWorker (Plonky3 spawn_blocking + Semaphore)"]
+        BDB[("redb Embutido (bridge.redb - blocks, utxos, pegouts, l1_anchors, zk_*)")]
         BRPC -- "mpsc/oneshot + Span" --> BActor
         BGRPC <-- "mpsc/oneshot + broadcast + Span" --> BActor
         BP2P <-- "mpsc + broadcast" --> BActor
+        BActor -- "broadcast (NodeEvent)" --> BZK
+        BZK -- "NodeHandle (mpsc/oneshot)" --> BActor
         BActor -- "Transacao ACID in-process" --> BDB
         BMET -. "gather()" .-> BActor
     end
 
     subgraph ValNode1["Validator Node 1 (--mode validator - Stateless)"]
         VRPC1["Axum HTTP/JSON RPC (TCP ex: 8081)"]
-        VP2P1["libp2p Swarm + BftDriver (TCP ex: 9002 + UDP mDNS 5353)"]
+        VP2P1["libp2p Swarm Dual-Stack + BftDriver (TCP/UDP QUIC-v1 ex: 9002 + UDP mDNS 5353)"]
         VActor1["NodeActor (Thread dedicada — MAST P2MR + Stump)"]
         VDB1[("redb Embutido (val1.redb - UTXO_TABLE = 0)")]
         VRPC1 -- "mpsc/oneshot" --> VActor1
@@ -43,22 +46,22 @@ flowchart TD
     end
 
     subgraph ValNode2["Validator Node 2..N (--mode validator - Stateless)"]
-        VP2P2["libp2p Swarm + BftDriver (TCP ex: 9003 + UDP mDNS 5353)"]
+        VP2P2["libp2p Swarm Dual-Stack + BftDriver (TCP/UDP QUIC-v1 ex: 9003 + UDP mDNS 5353)"]
         VActor2["NodeActor (Thread dedicada)"]
         VDB2[("redb Embutido (valN.redb - UTXO_TABLE = 0)")]
         VP2P2 <-- "mpsc + broadcast" --> VActor2
         VActor2 -- "Transacao ACID in-process" --> VDB2
     end
 
-    Client -- "HTTP/JSON (/tx, /tx/sealed, /l1/*)" --> BRPC
+    Client -- "HTTP/JSON (/tx, /tx/sealed, /l1/*, /zk/*)" --> BRPC
     Client -- "gRPC HTTP/2 + Zstd (QtreexoNode, Health, Reflection)" --> BGRPC
     Client -- "HTTP/JSON (GET /health, /blocks, /l1/pegouts)" --> VRPC1
     BActor -- "OTLP gRPC + Zstd (:4317 Traces/Metrics/Logs)" --> APM
     APM -- "HTTP Scrape (GET /metrics :9090)" --> BMET
-    BActor <-- "HTTPS/HTTP Outbound 443/3002 (Peg-In QPI1 + Ancora P2TR/P2MR)" --> BitcoinL1
-    BP2P <-- "Gossipsub + Request-Response Sync + BFT (TCP Noise/Yamux)" --> VP2P1
-    BP2P <-- "Gossipsub + Request-Response Sync + BFT (TCP Noise/Yamux)" --> VP2P2
-    VP2P1 <-- "Gossipsub + Unicast Sync /qtreexo/sync/1.0.0 (TCP Noise/Yamux)" --> VP2P2
+    BActor <-- "HTTPS/HTTP Outbound 443/3002 (Peg-In QPI1 + Ancora QTRX/QTRZ P2TR/P2MR)" --> BitcoinL1
+    BP2P <-- "Gossipsub + Request-Response Sync + BFT (QUIC-v1 UDP / TCP Noise+Yamux)" --> VP2P1
+    BP2P <-- "Gossipsub + Request-Response Sync + BFT (QUIC-v1 UDP / TCP Noise+Yamux)" --> VP2P2
+    VP2P1 <-- "Gossipsub + Unicast Sync /qtreexo/sync/1.0.0 (QUIC-v1 UDP / TCP Noise+Yamux)" --> VP2P2
 ```
 
 ---
@@ -138,10 +141,11 @@ sequenceDiagram
         B-->>V: Unicast SyncResponse::Blocks(Vec<BlockPackage>)
     end
 
-    Note over B,L1: 5. Liquidacao Bitcoin L1 (Peg-In QPI1, Ancoragem P2TR/P2MR e Peg-Out)
+    Note over B,L1: 5. Liquidacao Bitcoin L1 (Peg-In QPI1, Epoca ZK-STARK QTRZ e Peg-Out)
     B->>L1: Polling Esplora (/blocks/tip/height + /address/vault/utxo)
     L1-->>B: Depositos Peg-In com 6+ confirmacoes (OP_RETURN QPI1)
-    B->>L1: POST /tx (Ancora BIP-341 P2TR ou BIP-360 P2MR OP_2 + OP_RETURN QTRX)
+    B->>B: Worker --zk-prover gera/verifica prova Plonky3 de epoca 1..=64 (Poseidon2UtxoTree + tx_io_commitment)
+    B->>L1: POST /tx (Ancora BIP-341 P2TR ou BIP-360 P2MR OP_2 + QTRZ 224B / QTRX 112B + OP_RETURN 48B)
     C->>B: GET /l1/pegouts/{txid}/{vout}/proof (PegOutBurnProof Merkle + Quorum BFT)
 ```
 
@@ -163,9 +167,11 @@ flowchart LR
     Poller["Esplora L1 Poller (spawn_blocking)"] -- "L1Settlement cache" --> Actor
     CLI["Comandos CLI (mine / send / balance / peg-out / peg-out-proof / anchor-l1)"] -- "NodeHandle" --> Ch
 
-    Ch --> Actor["Thread 'blockchain-actor' (Dona exclusiva de RedbStore + Mempool + BridgeService)"]
+    Ch --> Actor["Thread 'blockchain-actor' (Dona exclusiva de RedbStore + Mempool + BridgeService + Poseidon2UtxoTree)"]
     Actor -- "broadcast::channel(256) (NodeEvent)" --> P2P
     Actor -- "broadcast::channel(256) (NodeEvent)" --> GRPC
+    Actor -- "broadcast::channel(256) (NodeEvent)" --> ZK["ZkProverWorker (Plonky3 spawn_blocking + Semaphore(1))"]
+    ZK -- "NodeHandle" --> Ch
     Actor -- "trait StateRepository (ACID)" --> Redb["RedbStore (src/adapters/redb_store.rs)"]
     Redb -- "File I/O + Lock exclusivo" --> Disk[("Arquivo .redb em disco")]
 ```
@@ -189,8 +195,8 @@ Definidas em [src/adapters/redb_store.rs](file:///home/jc/Projetos/Rust/blockcha
 | `pegouts` | `height_be (8B) \|\| l2_txid (32B) \|\| l2_vout_be (4B)` → `postcard(PegOutReceipt)` | Gravada | Gravada | Recibos imutáveis de queima Peg-Out (permite gerar `PegOutBurnProof` e auditar saques) |
 | `l1_anchors` | `u64 (l2_height)` → `postcard(L1AnchorRecord)` | Gravada sob demanda | Gravada sob demanda | Histórico de checkpoints BIP-341 Taproot / BIP-360 P2MR (`QTRX` 112 B / `QTRZ` 224 B com fallback `v1 -> v2`) ancorados no Bitcoin L1 |
 | `zk_proofs` | `u64 (height)` → `postcard(ZkBlockProof)` | Gravada sob demanda / `--zk-prover` | Gravada sob demanda / `--zk-prover` | Provas ZK-STARK `Plonky3` comprimidas com `zstd` por bloco (removidas atomicamente em reorgs) |
-| `zk_state_roots` | `u64 (height)` → `postcard(ZkAccumulatorState)` | Gravada a cada bloco | Gravada sob demanda (`0` em operação *stateless* normal) | Estado verificador de **40 B** (`root` + `next_leaf_index`) da árvore Merkle `Poseidon2` de profundidade 32 |
-| `zk_tree_checkpoints` | `u64 (height)` → `zstd(postcard(Poseidon2UtxoTree))` | Checkpoints a cada 32 blocos + shutdown (janela 256) | Não usada | Snapshots esparsos comprimidos da `Poseidon2UtxoTree` para replay `< 1 ms` de épocas/reorgs |
+| `zk_state_roots` | `u64 (height)` → `postcard(ZkAccumulatorState)` | Gravada a cada bloco | `0` em operação *stateless* normal (`GET` *read-only*; gravada apenas se `--zk-prover` ativo) | Estado verificador de **40 B** (`root` + `next_leaf_index`) da árvore Merkle `Poseidon2` de profundidade 32 |
+| `zk_tree_checkpoints` | `u64 (height)` → `zstd(postcard(Poseidon2UtxoTree))` | Checkpoints a cada 32 blocos + shutdown (janela 256) | Não usada em operação *stateless* (gravada sob demanda apenas se `--zk-prover` ativo) | Snapshots esparsos comprimidos da `Poseidon2UtxoTree` para replay `< 1 ms` de épocas/reorgs |
 | `zk_epoch_proofs` | `end_be (8B) \|\| start_be (8B)` → `postcard(ZkEpochProof)` | Gravada sob demanda / `--zk-epoch-blocks` | Gravada sob demanda / `--zk-epoch-blocks` | Provas ZK-STARK agregadas de época (`1..=64` blocos, Merkle in-circuit, removidas atomicamente se `end >= h`) |
 | `meta` | `&str` → `bytes` (`tip`, `stump`, `committee`) | `tip`, `stump`, `committee` | `tip`, `stump`, `committee` | Metadados de ponta da cadeia, raízes Utreexo e configuração do comitê BFT |
 
