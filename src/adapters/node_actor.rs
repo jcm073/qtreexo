@@ -4,6 +4,7 @@ use crate::adapters::mempool::{
     CompactBlockReconstruction, Mempool, MempoolConfig, MempoolError, MempoolSummary,
 };
 use crate::adapters::observability::{QtreexoMetrics, WireTraceContext};
+use crate::adapters::plonky3_prover::{Plonky3BlockProver, extract_verified_block_witness};
 use crate::adapters::redb_store::RedbStore;
 use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
@@ -21,6 +22,7 @@ use crate::ports::settlement::{L1Settlement, SettlementError};
 use crate::ports::storage::{
     AtomicBlockCommit, FOREST_CHECKPOINT_INTERVAL, RepositoryError, StateRepository,
 };
+use crate::ports::zk_prover::{ZkBlockProof, ZkProverError, ZkStateProver};
 use rustreexo::node_hash::BitcoinNodeHash;
 use rustreexo::proof::Proof;
 use rustreexo::stump::Stump;
@@ -31,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 
 #[derive(Debug, Error)]
 pub enum NodeError {
@@ -45,6 +47,8 @@ pub enum NodeError {
     ProofService(#[from] ProofServiceError),
     #[error("settlement error: {0}")]
     Settlement(#[from] SettlementError),
+    #[error("zk prover error: {0}")]
+    ZkProver(#[from] ZkProverError),
     #[error("invalid peg-out request: {0}")]
     InvalidPegOut(String),
     #[error("mempool error: {0}")]
@@ -77,6 +81,7 @@ pub struct NodeConfig {
     pub committee: Option<CommitteeConfig>,
     pub mempool_config: MempoolConfig,
     pub l1_settlement: Arc<dyn L1Settlement>,
+    pub zk_prover: Option<Arc<dyn ZkStateProver>>,
     pub metrics: Arc<QtreexoMetrics>,
 }
 
@@ -89,6 +94,7 @@ impl NodeConfig {
             committee: None,
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
+            zk_prover: None,
             metrics: Arc::new(QtreexoMetrics::from_global()),
         }
     }
@@ -101,6 +107,7 @@ impl NodeConfig {
             committee: None,
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
+            zk_prover: None,
             metrics: Arc::new(QtreexoMetrics::from_global()),
         }
     }
@@ -249,6 +256,15 @@ enum NodeCommand {
     RollbackTip {
         reply: oneshot::Sender<Result<UndoData, NodeError>>,
     },
+    GetZkProof {
+        height: u64,
+        reply: oneshot::Sender<Result<Option<ZkBlockProof>, NodeError>>,
+    },
+    SaveZkProof {
+        height: u64,
+        proof: ZkBlockProof,
+        reply: oneshot::Sender<Result<(), NodeError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -264,6 +280,9 @@ struct TracedCommand {
 pub struct NodeHandle {
     tx: mpsc::Sender<TracedCommand>,
     events: broadcast::Sender<NodeEvent>,
+    zk_prover: Option<Arc<dyn ZkStateProver>>,
+    zk_prove_gate: Arc<Semaphore>,
+    metrics: Arc<QtreexoMetrics>,
 }
 
 impl NodeHandle {
@@ -541,6 +560,94 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
+    pub async fn get_zk_proof(&self, height: u64) -> Result<Option<ZkBlockProof>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::GetZkProof { height, reply })
+            .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn save_zk_proof(&self, height: u64, proof: ZkBlockProof) -> Result<(), NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::SaveZkProof {
+            height,
+            proof,
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    /// Generates (or loads cached) Plonky3 STARK validity proof for `height` on a blocking worker pool.
+    pub async fn prove_block_at_height(&self, height: u64) -> Result<ZkBlockProof, NodeError> {
+        if height == 0 {
+            return Err(ZkProverError::InvalidWitness(
+                "cannot prove genesis block (height 0)".into(),
+            )
+            .into());
+        }
+        let pkg = self
+            .get_block_package(height)
+            .await?
+            .ok_or(ZkProverError::BlockNotFound(height))?;
+        if pkg.block.header.height == 0 {
+            return Err(ZkProverError::InvalidWitness(
+                "cannot prove genesis block (height 0)".into(),
+            )
+            .into());
+        }
+        let expected_hash = pkg.block.hash();
+        if let Some(existing) = self.get_zk_proof(height).await?
+            && existing.public_inputs.block_hash == expected_hash
+        {
+            return Ok(existing);
+        }
+        let prover = self.zk_prover.clone().ok_or(ZkProverError::NotConfigured(
+            "pass --zk-prover to enable Plonky3 STARK proving",
+        ))?;
+
+        let _permit = self
+            .zk_prove_gate
+            .acquire()
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+
+        // Re-check persisted cache inside the single-flight gate to coalesce concurrent callers.
+        if let Some(existing) = self.get_zk_proof(height).await?
+            && existing.public_inputs.block_hash == expected_hash
+        {
+            return Ok(existing);
+        }
+
+        let start = Instant::now();
+        let proof = tokio::task::spawn_blocking(move || {
+            let witness = extract_verified_block_witness(&pkg)?;
+            prover.prove_block(&witness)
+        })
+        .await
+        .map_err(|e| ZkProverError::Proving(format!("prover worker failed: {e}")))??;
+
+        let elapsed = start.elapsed().as_secs_f64();
+        self.metrics
+            .record_zk_prove(elapsed, proof.proof_bytes.len() as u64);
+        self.save_zk_proof(height, proof.clone()).await?;
+        Ok(proof)
+    }
+
+    /// Cryptographically verifies a Plonky3 STARK block proof in `spawn_blocking`.
+    pub async fn verify_zk_proof(&self, proof: ZkBlockProof) -> Result<(), NodeError> {
+        let prover = self
+            .zk_prover
+            .clone()
+            .unwrap_or_else(|| Arc::new(Plonky3BlockProver::new()));
+        let start = Instant::now();
+        tokio::task::spawn_blocking(move || prover.verify_block(&proof))
+            .await
+            .map_err(|e| ZkProverError::Verification(format!("verifier worker failed: {e}")))??;
+        self.metrics.record_zk_verify(start.elapsed().as_secs_f64());
+        Ok(())
+    }
+
     /// Gracefully shuts down the `NodeActor` thread and waits until `redb` lock is released.
     pub async fn shutdown(&self) {
         let (reply, rx) = oneshot::channel();
@@ -765,6 +872,40 @@ impl NodeActor {
             }
             NodeCommand::RollbackTip { reply } => {
                 let res = self.rollback_tip();
+                let _ = reply.send(res);
+            }
+            NodeCommand::GetZkProof { height, reply } => {
+                let res = self.store.get_zk_proof(height).map_err(NodeError::from);
+                let _ = reply.send(res);
+            }
+            NodeCommand::SaveZkProof {
+                height,
+                proof,
+                reply,
+            } => {
+                let res = (|| -> Result<(), NodeError> {
+                    let Some(pkg) = self.store.get_block_package(height)? else {
+                        return Err(ZkProverError::BlockNotFound(height).into());
+                    };
+                    let hdr = &pkg.block.header;
+                    let pis = &proof.public_inputs;
+                    if pis.height != height
+                        || hdr.height != height
+                        || pis.block_hash != pkg.block.hash()
+                        || pis.prev_block_hash != hdr.prev_block_hash
+                        || pis.merkle_root != hdr.merkle_root
+                        || pis.utreexo_root_hash != hdr.utreexo_root_hash
+                        || pis.l1_anchor_height != hdr.l1_anchor_height
+                        || pis.block_subsidy != block_subsidy(height)
+                    {
+                        return Err(ZkProverError::InvalidWitness(format!(
+                            "zk proof public header mismatch at height {height}"
+                        ))
+                        .into());
+                    }
+                    self.store.save_zk_proof(height, &proof)?;
+                    Ok(())
+                })();
                 let _ = reply.send(res);
             }
             NodeCommand::Shutdown { reply } => return Some(reply),
@@ -1452,12 +1593,77 @@ fn recover_bridge_at_height(
     Ok(bridge)
 }
 
+/// Background worker handle that asynchronously proves committed blocks with Plonky3.
+pub struct ZkProverWorkerHandle {
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl ZkProverWorkerHandle {
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Subscribes to `NodeEvent::BlockCommitted` and generates Plonky3 STARK proofs off the critical
+/// `NodeActor` / BFT path via `tokio::task::spawn_blocking`.
+pub fn spawn_zk_prover_worker(handle: NodeHandle) -> ZkProverWorkerHandle {
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let mut events_rx = handle.subscribe_events();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                ev = events_rx.recv() => {
+                    match ev {
+                        Ok(NodeEvent::BlockCommitted { height, .. }) if height > 0 => {
+                            match handle.prove_block_at_height(height).await {
+                                Ok(proof) => tracing::info!(
+                                    height,
+                                    trace_rows = proof.trace_rows,
+                                    proof_bytes = proof.proof_bytes.len(),
+                                    proving_time_ms = proof.proving_time_ms,
+                                    "generated Plonky3 ZK-STARK block proof"
+                                ),
+                                Err(e) => tracing::warn!(
+                                    height,
+                                    error = %e,
+                                    "background Plonky3 ZK-STARK proving skipped"
+                                ),
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "zk prover worker lagged behind node events; catching up current tip"
+                            );
+                            if let Ok(st) = handle.status().await
+                                && st.height > 0
+                            {
+                                let _ = handle.prove_block_at_height(st.height).await;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+    ZkProverWorkerHandle { shutdown_tx }
+}
+
 /// Spawns the dedicated `NodeActor` thread isolating `!Send` Utreexo forest structures.
 pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<TracedCommand>(256);
     let (events_tx, _) = broadcast::channel::<NodeEvent>(256);
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), NodeError>>();
 
+    let handle_zk_prover = config.zk_prover.clone();
+    let handle_metrics = config.metrics.clone();
     let events_clone = events_tx.clone();
     std::thread::Builder::new()
         .name("blockchain-actor".to_string())
@@ -1532,6 +1738,9 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         Ok(Ok(())) => Ok(NodeHandle {
             tx: cmd_tx,
             events: events_tx,
+            zk_prover: handle_zk_prover,
+            zk_prove_gate: Arc::new(Semaphore::new(1)),
+            metrics: handle_metrics,
         }),
         Ok(Err(err)) => Err(err),
         Err(_) => Err(NodeError::ActorClosed),

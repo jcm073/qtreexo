@@ -7,11 +7,14 @@ use blockchain::adapters::bitcoin_taproot::{
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::keystore::EncryptedKeystore;
 use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
-use blockchain::adapters::node_actor::{NodeConfig, NodeEvent, NodeMode, spawn_node_actor};
+use blockchain::adapters::node_actor::{
+    NodeConfig, NodeEvent, NodeMode, spawn_node_actor, spawn_zk_prover_worker,
+};
 use blockchain::adapters::observability::{
     LogFormat, TelemetryConfig, init_telemetry, spawn_metrics_server,
 };
 use blockchain::adapters::p2p_network::{P2pConfig, multiaddr_transport_label, spawn_p2p};
+use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::model::{CommitteeConfig, DEFAULT_CHAIN_ID};
@@ -142,6 +145,9 @@ struct StartArgs {
     /// Enable opt-in W3C traceparent propagation across P2P TCP/QUIC wires (default: false)
     #[arg(long, default_value_t = false)]
     p2p_trace_propagation: bool,
+    /// Enable background Plonky3 ZK-STARK proving for committed blocks (default: false)
+    #[arg(long, default_value_t = false)]
+    zk_prover: bool,
 }
 
 #[derive(Subcommand)]
@@ -436,6 +442,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 api_rate_limit_rps,
                 api_rate_limit_burst,
                 p2p_trace_propagation,
+                zk_prover,
             } = *args;
             let resolved_log_format = LogFormat::from_str(&log_format)?;
             let resolved_otlp_endpoint = otlp_endpoint.or_else(|| {
@@ -495,6 +502,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 NodeMode::Bridge => NodeConfig::bridge(db_path),
                 NodeMode::Validator => NodeConfig::validator(db_path),
             };
+            if zk_prover {
+                cfg.zk_prover = Some(Arc::new(Plonky3BlockProver::new()));
+            }
             cfg.metrics = telemetry.metrics.clone();
             let committee_cfg = build_committee_from_pks(&pks)?;
             cfg.committee = committee_cfg.clone();
@@ -523,6 +533,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let handle = spawn_node_actor(cfg)?;
+            let zk_worker = if zk_prover {
+                tracing::info!("Background Plonky3 ZK-STARK prover worker active");
+                Some(spawn_zk_prover_worker(handle.clone()))
+            } else {
+                None
+            };
             let status = handle.status().await?;
             tracing::info!(
                 mode = ?status.mode,
@@ -709,9 +725,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || rpc_handle.is_some()
                 || grpc_handle.is_some()
                 || metrics_handle.is_some()
+                || zk_worker.is_some()
             {
                 tracing::info!("Node running. Press Ctrl+C to shut down gracefully.");
                 tokio::signal::ctrl_c().await?;
+                if let Some(worker) = zk_worker {
+                    worker.shutdown();
+                }
                 if let Some(stop_tx) = l1_anchor_task {
                     let _ = stop_tx.send(true);
                 }

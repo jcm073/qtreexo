@@ -6,6 +6,7 @@ use crate::domain::crypto::{Hash256, PqKem, PqKemPublicKey, PqKemSecretKey, PqSe
 use crate::domain::l1::{L1AnchorRecord, PegOutReceipt};
 use crate::domain::model::{BlockPackage, Transaction};
 use crate::ports::settlement::SettlementError;
+use crate::ports::zk_prover::{ZkBlockProof, ZkProverError};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -46,13 +47,15 @@ const MAX_STREAM_SUBMIT_TXS: usize = 4096;
 use proto::qtreexo_node_server::{QtreexoNode, QtreexoNodeServer};
 use proto::{
     BlockEvent, GetBalanceRequest, GetBalanceResponse, GetBlockRequest, GetBlockResponse,
-    GetKemPublicKeyRequest, GetKemPublicKeyResponse, GetMempoolRequest, GetMempoolResponse,
-    GetPegOutProofRequest, GetPegOutProofResponse, GetStatusRequest, GetStatusResponse,
-    L1AnchorRecordMsg, ListL1AnchorsRequest, ListL1AnchorsResponse, ListPegOutsRequest,
-    ListPegOutsResponse, PegOutReceiptMsg, PublishL1AnchorRequest, SubmitSealedTransactionRequest,
+    GetBlockZkProofRequest, GetBlockZkProofResponse, GetKemPublicKeyRequest,
+    GetKemPublicKeyResponse, GetMempoolRequest, GetMempoolResponse, GetPegOutProofRequest,
+    GetPegOutProofResponse, GetStatusRequest, GetStatusResponse, L1AnchorRecordMsg,
+    ListL1AnchorsRequest, ListL1AnchorsResponse, ListPegOutsRequest, ListPegOutsResponse,
+    PegOutReceiptMsg, PublishL1AnchorRequest, SubmitSealedTransactionRequest,
     SubmitTransactionRequest, SubmitTransactionResponse, SubmitTransactionStreamResponse,
     SubmitTxItemResult, SubscribeBlocksRequest, SubscribePegOutsRequest,
-    SubscribeTransactionsRequest, TransactionEvent, UtxoItem,
+    SubscribeTransactionsRequest, TransactionEvent, UtxoItem, VerifyBlockZkProofRequest,
+    VerifyBlockZkProofResponse,
 };
 
 #[derive(Clone)]
@@ -185,6 +188,17 @@ fn map_node_error(err: NodeError) -> Status {
             Status::invalid_argument(err.to_string())
         }
         NodeError::Settlement(_) | NodeError::ActorClosed => Status::unavailable(err.to_string()),
+        NodeError::ZkProver(ZkProverError::NotConfigured(_)) => {
+            Status::failed_precondition(err.to_string())
+        }
+        NodeError::ZkProver(ZkProverError::BlockNotFound(_)) => Status::not_found(err.to_string()),
+        NodeError::ZkProver(
+            ZkProverError::InvalidWitness(_)
+            | ZkProverError::Verification(_)
+            | ZkProverError::Serialization(_)
+            | ZkProverError::Compression(_),
+        ) => Status::invalid_argument(err.to_string()),
+        NodeError::ZkProver(ZkProverError::Proving(_)) => Status::internal(err.to_string()),
         NodeError::Repository(_) | NodeError::ProofService(_) | NodeError::ThreadSpawn(_) => {
             Status::internal(err.to_string())
         }
@@ -865,6 +879,82 @@ impl QtreexoNode for QtreexoGrpcService {
         );
 
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn get_block_zk_proof(
+        &self,
+        request: Request<GetBlockZkProofRequest>,
+    ) -> Result<Response<GetBlockZkProofResponse>, Status> {
+        let metadata = request.metadata().clone();
+        let req = request.into_inner();
+        self.run_unary("GetBlockZkProof", &metadata, async {
+            let proof = match self
+                .state
+                .handle
+                .get_zk_proof(req.height)
+                .await
+                .map_err(map_node_error)?
+            {
+                Some(p) => p,
+                None if req.generate_if_missing => self
+                    .state
+                    .handle
+                    .prove_block_at_height(req.height)
+                    .await
+                    .map_err(map_node_error)?,
+                None => {
+                    return Err(Status::not_found(format!(
+                        "zk-stark proof for block {} not found",
+                        req.height
+                    )));
+                }
+            };
+            let encoded = postcard::to_allocvec(&proof)
+                .map_err(|e| Status::internal(format!("zk proof encode error: {e}")))?;
+            Ok(Response::new(GetBlockZkProofResponse {
+                height: proof.public_inputs.height,
+                version: u32::from(proof.version),
+                trace_rows: proof.trace_rows,
+                proving_time_ms: proof.proving_time_ms,
+                total_coinbase_sats: proof.public_inputs.total_coinbase,
+                total_fees_sats: proof.public_inputs.total_fees,
+                total_pegin_sats: proof.public_inputs.total_pegin,
+                total_pegout_sats: proof.public_inputs.total_pegout,
+                block_hash: proof.public_inputs.block_hash.to_vec(),
+                utreexo_root_hash: proof.public_inputs.utreexo_root_hash.to_vec(),
+                proof_bytes: encoded,
+            }))
+        })
+        .await
+    }
+
+    async fn verify_block_zk_proof(
+        &self,
+        request: Request<VerifyBlockZkProofRequest>,
+    ) -> Result<Response<VerifyBlockZkProofResponse>, Status> {
+        let metadata = request.metadata().clone();
+        let req = request.into_inner();
+        self.run_unary("VerifyBlockZkProof", &metadata, async {
+            let proof: ZkBlockProof = postcard::from_bytes(&req.proof_bytes)
+                .map_err(|e| Status::invalid_argument(format!("invalid ZkBlockProof bytes: {e}")))?;
+            let height = proof.public_inputs.height;
+            let block_hash = proof.public_inputs.block_hash.to_vec();
+            match self.state.handle.verify_zk_proof(proof).await {
+                Ok(()) => Ok(Response::new(VerifyBlockZkProofResponse {
+                    valid: true,
+                    height,
+                    block_hash,
+                    error: String::new(),
+                })),
+                Err(e) => Ok(Response::new(VerifyBlockZkProofResponse {
+                    valid: false,
+                    height,
+                    block_hash,
+                    error: e.to_string(),
+                })),
+            }
+        })
+        .await
     }
 }
 

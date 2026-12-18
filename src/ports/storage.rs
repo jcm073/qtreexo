@@ -3,6 +3,7 @@ use crate::domain::l1::{L1AnchorRecord, PegOutReceipt};
 use crate::domain::model::{
     BlockPackage, ChainTip, CommitteeConfig, OutPoint, UndoData, UtxoEntry,
 };
+use crate::ports::zk_prover::ZkBlockProof;
 use rustreexo::stump::Stump;
 use thiserror::Error;
 
@@ -102,4 +103,10 @@ pub trait StateRepository {
 
     /// Returns the most recent persisted Bitcoin L1 anchor record (highest `l2_height`).
     fn latest_l1_anchor(&self) -> Result<Option<L1AnchorRecord>, RepositoryError>;
+
+    /// Persists a verified or proved Plonky3 ZK-STARK block proof at `height`.
+    fn save_zk_proof(&self, height: u64, proof: &ZkBlockProof) -> Result<(), RepositoryError>;
+
+    /// Loads a persisted Plonky3 ZK-STARK block proof for `height`.
+    fn get_zk_proof(&self, height: u64) -> Result<Option<ZkBlockProof>, RepositoryError>;
 }

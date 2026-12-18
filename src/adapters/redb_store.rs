@@ -7,6 +7,7 @@ use crate::ports::storage::{
     AtomicBlockCommit, FOREST_CHECKPOINT_INTERVAL, MAX_UNDO_HISTORY, RepositoryError,
     StateRepository,
 };
+use crate::ports::zk_prover::ZkBlockProof;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use rustreexo::stump::Stump;
 use std::io::Cursor;
@@ -24,6 +25,8 @@ const ADDRESS_UTXO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("
 const PEGOUTS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pegouts");
 /// Bitcoin L1 Taproot anchor records keyed by `l2_height`.
 const L1_ANCHORS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("l1_anchors");
+/// Persisted Plonky3 ZK-STARK proofs keyed by `l2_height`.
+const ZK_PROOFS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("zk_proofs");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
 const META_KEY_STUMP: &str = "stump";
@@ -89,6 +92,7 @@ impl RedbStore {
             write_txn.open_table(ADDRESS_UTXO_TABLE).map_err(map_redb)?;
             write_txn.open_table(PEGOUTS_TABLE).map_err(map_redb)?;
             write_txn.open_table(L1_ANCHORS_TABLE).map_err(map_redb)?;
+            write_txn.open_table(ZK_PROOFS_TABLE).map_err(map_redb)?;
             write_txn.open_table(META_TABLE).map_err(map_redb)?;
         }
         write_txn.commit().map_err(map_redb)?;
@@ -306,6 +310,11 @@ impl StateRepository for RedbStore {
                 let mut anchors_table =
                     write_txn.open_table(L1_ANCHORS_TABLE).map_err(map_redb)?;
                 anchors_table.remove(current_tip.height).map_err(map_redb)?;
+            }
+
+            {
+                let mut zk_table = write_txn.open_table(ZK_PROOFS_TABLE).map_err(map_redb)?;
+                zk_table.remove(current_tip.height).map_err(map_redb)?;
             }
 
             if restore_utxo_index {
@@ -603,6 +612,29 @@ impl StateRepository for RedbStore {
             Ok(Some(rec))
         } else {
             Ok(None)
+        }
+    }
+
+    fn save_zk_proof(&self, height: u64, proof: &ZkBlockProof) -> Result<(), RepositoryError> {
+        let bytes = postcard::to_allocvec(proof).map_err(map_ser)?;
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut table = write_txn.open_table(ZK_PROOFS_TABLE).map_err(map_redb)?;
+            table.insert(height, bytes.as_slice()).map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    fn get_zk_proof(&self, height: u64) -> Result<Option<ZkBlockProof>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(ZK_PROOFS_TABLE).map_err(map_redb)?;
+        match table.get(height).map_err(map_redb)? {
+            Some(guard) => {
+                let proof: ZkBlockProof = postcard::from_bytes(guard.value()).map_err(map_ser)?;
+                Ok(Some(proof))
+            }
+            None => Ok(None),
         }
     }
 }

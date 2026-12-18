@@ -22,6 +22,10 @@ service QtreexoNode {
   rpc ListL1Anchors(ListL1AnchorsRequest) returns (ListL1AnchorsResponse);
   rpc PublishL1Anchor(PublishL1AnchorRequest) returns (L1AnchorRecordMsg);
 
+  // Plonky3 ZK-STARK block validity proofs
+  rpc GetBlockZkProof(GetBlockZkProofRequest) returns (GetBlockZkProofResponse);
+  rpc VerifyBlockZkProof(VerifyBlockZkProofRequest) returns (VerifyBlockZkProofResponse);
+
   // Reactive zero-polling server streams
   rpc SubscribeBlocks(SubscribeBlocksRequest) returns (stream BlockEvent);
   rpc SubscribeTransactions(SubscribeTransactionsRequest) returns (stream TransactionEvent);
@@ -206,3 +210,33 @@ message TransactionEvent {
 }
 
 message SubscribePegOutsRequest {}
+
+message GetBlockZkProofRequest {
+  uint64 height = 1;
+  bool generate_if_missing = 2;
+}
+
+message GetBlockZkProofResponse {
+  uint64 height = 1;
+  uint32 version = 2;
+  uint32 trace_rows = 3;
+  uint64 proving_time_ms = 4;
+  uint64 total_coinbase_sats = 5;
+  uint64 total_fees_sats = 6;
+  uint64 total_pegin_sats = 7;
+  uint64 total_pegout_sats = 8;
+  bytes block_hash = 9;
+  bytes utreexo_root_hash = 10;
+  bytes proof_bytes = 11;
+}
+
+message VerifyBlockZkProofRequest {
+  bytes proof_bytes = 1;
+}
+
+message VerifyBlockZkProofResponse {
+  bool valid = 1;
+  uint64 height = 2;
+  bytes block_hash = 3;
+  string error = 4;
+}

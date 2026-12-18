@@ -17,6 +17,7 @@
 | **Liquidação Bitcoin L1 (Peg-In, Peg-Out, BIP-341 & BIP-360)** | **`BitcoinEsploraSettlement`** (`rust-bitcoin` + `esplora-client`), auto-descoberta de depósitos `OP_RETURN "QPI1"` com `MIN_L1_CONFIRMATIONS = 6`, anti-replay *stateless* via `l1_anchor_height`, **`TxOut::pegout`** (`MIN_PEGOUT_SATS = 546`), **`PegOutBurnProof`**, modo dual **Taproot BIP-341 (`TaprootVault`)** / **P2MR BIP-360 (`P2mrVault`, `OP_2 <32B>` `bc1z...`, `--l1-output-mode`)** com trava contra P2MR em `Mainnet`, e limites anti-DoS (`MAX_TXS_PER_BLOCK = 2048`, `MAX_INPUTS_PER_BLOCK = 4000` assinaturas/bloco) |
 | **Rede P2P** | **`libp2p`** (`tcp` + `noise` + `yamux` + `gossipsub` + `mdns` + `request_response` unicast `/qtreexo/sync/1.0.0`), tópico BFT `blockchain/bft/v1`, `PeerId` Ed25519 persistente (`--p2p-key`, `0o600`), **`CompactBlock` Relay** (short txids 8 B, cache limitado `MAX_PENDING_COMPACT_BLOCKS = 16`) e `zstd` streaming anti-zip-bomb (4 MiB) |
 | **Keystore Local CLI** | `wallet.key` cifrado com **`Argon2id` (64 MiB, 3 iterações, 1 thread)** + **`ChaCha20-Poly1305`** (parâmetros vinculados no AAD, isolado fora do consenso) |
+| **Provas ZK-STARK (`Plonky3`)** | **`Plonky3 0.8.0`** (`BabyBear` + `Poseidon2` + `TwoAdicFriPcs` ~100 bits FRI): `QtreexoBlockAir` prova conservação 64-bit sem wrap-around (`tx_in = tx_out + fee`), emissão (`coinbase <= subsídio + taxas`) e compromisso Poseidon2 de delta UTXO, com worker assíncrono `--zk-prover` (`spawn_blocking`), tabela ACID `zk_proofs` com rollback em reorgs, REST (`/blocks/{height}/zk-proof`) e gRPC (`GetBlockZkProof`/`VerifyBlockZkProof`) |
 
 ---
 
@@ -24,7 +25,7 @@
 
 ```text
 ├── build.rs                # Geração de stubs tonic/prost + FileDescriptorSet sem protoc C++
-├── proto/qtreexo.proto     # Contrato Protobuf v1 (15 RPCs) compilado via protox puro-Rust
+├── proto/qtreexo.proto     # Contrato Protobuf v1 (17 RPCs) compilado via protox puro-Rust
 └── src/
     ├── domain/                 # Núcleo 100% puro (zero I/O, determinístico)
     │   ├── error.rs            # DomainError tipado (thiserror)
@@ -35,11 +36,13 @@
     │   ├── state.rs            # StumpValidator 100% stateless + verificação paralela via rayon
     │   └── bft.rs              # Máquina de estados BFT pura (Propose/Prevote/Precommit, locking, equivocação)
     ├── ports/                  # Contratos (Traits de entrada/saída)
-    │   ├── storage.rs          # Trait StateRepository (commits ACID + rollback UndoData)
+    │   ├── storage.rs          # Trait StateRepository (commits ACID + rollback UndoData + zk_proofs)
     │   ├── proof_provider.rs   # Trait ProofService (filtro O(1) + Batch Proof Cache)
-    │   └── settlement.rs       # Trait L1Settlement (observação Bitcoin L1)
+    │   ├── settlement.rs       # Trait L1Settlement (observação Bitcoin L1)
+    │   └── zk_prover.rs        # Trait ZkStateProver + extrator determinístico de witness por bloco
     ├── adapters/               # Infraestrutura concreta
-    │   ├── redb_store.rs       # Persistência ACID em redb (blocks, undo, forest_checkpoints, utxos, address_utxos, pegouts, l1_anchors, meta)
+    │   ├── redb_store.rs       # Persistência ACID em redb (blocks, undo, forest_checkpoints, utxos, address_utxos, pegouts, l1_anchors, zk_proofs, meta)
+    │   ├── plonky3_prover.rs   # Motor Plonky3 0.8.0 (QtreexoBlockAir 239 cols + BabyBear/Poseidon2 + FRI ~100b + zstd)
     │   ├── bridge_service.rs   # Bridge Utreexo (MemForest + filtro anti-DoS O(1) + Batch Proof Cache)
     │   ├── mempool.rs          # Mempool ordenada por fee/byte + reconstrução de CompactBlock
     │   ├── bitcoin_taproot.rs  # Motor L1 dual-mode: BIP-341 TaprootVault e BIP-360 P2mrVault (OP_2 + CB 1+32m) + âncoras Schnorr
@@ -145,6 +148,7 @@ cargo run -- start \
   --api-rate-limit-rps 100 \
   --api-rate-limit-burst 200
 # Em clusters confiáveis/staging, adicione `--p2p-trace-propagation` para correlacionar traces inter-nó via TCP
+# Adicione `--zk-prover` (opt-in) para gerar provas ZK-STARK Plonky3 em background a cada bloco consolidado
 
 # Nó Validator 100% stateless (0 UTXOs em disco) conectado ao Bridge
 cargo run -- start \
@@ -221,6 +225,8 @@ cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network regtest --l1-o
 | `GET /l1/pegouts/{txid}/{vout}/proof` | Exporta a prova criptográfica `PegOutBurnProof` (Merkle + quórum BFT) |
 | `GET /l1/anchors` | Lista os registros de ancoragem Taproot L1 (`L1AnchorRecord`) persistidos |
 | `POST /l1/anchor` | Assina e transmite âncora **BIP-341 P2TR / BIP-360 P2MR** (`--l1-output-mode`) da ponta atual via Esplora (`503` se L1 não configurada) |
+| `GET /blocks/{height}/zk-proof` | Verifica e retorna a prova ZK-STARK (`Plonky3`) persistida para o bloco (`404` se inexistente) |
+| `POST /blocks/{height}/zk-proof` | Gera (se `--zk-prover` estiver ativo) ou carrega do cache a prova ZK-STARK do bloco e verifica |
 
 ---
 
@@ -233,6 +239,7 @@ Exposta via `--grpc-listen` ([proto/qtreexo.proto](proto/qtreexo.proto) / [src/a
 | **Consultas Unárias** | `GetStatus`, `GetBlock`, `GetBalance`, `GetMempool` | Telemetria da ponta, blocos/pacotes Utreexo binários, saldo e mempool |
 | **Submissão & PQC** | `SubmitTransaction`, `SubmitTransactionStream`, `GetKemPublicKey`, `SubmitSealedTransaction` | Envio binário individual, lote client-streaming (até 4.096 txs) e envelope `ML-KEM-768` com `GRPC_SEALED_TX_AAD` |
 | **Bitcoin L1 Bridge** | `ListPegOuts`, `GetPegOutProof`, `ListL1Anchors`, `PublishL1Anchor` | Auditoria de queimadores Peg-Out, provas Merkle+BFT e âncoras P2TR/P2MR |
+| **Provas ZK-STARK (`Plonky3`)** | `GetBlockZkProof`, `VerifyBlockZkProof` | Geração sob demanda / consulta e verificação criptográfica de provas STARK por bloco |
 | **Streaming Reativo** | `SubscribeBlocks`, `SubscribeTransactions`, `SubscribePegOuts` | Push em tempo real via HTTP/2 *zero-polling* |
 | **Infraestrutura Padrão** | `grpc.health.v1.Health/Check`, `grpc.reflection.v1*.ServerReflection` | Health probe Kubernetes/Envoy e introspecção imediata com `grpcurl` |
 
@@ -249,7 +256,7 @@ grpcurl -plaintext 127.0.0.1:50051 qtreexo.v1.QtreexoNode/GetStatus
 
 - **OTLP / APM (`--otlp-endpoint`, `--otel-service-name`, `--log-format pretty|json`)**: exporta **Traces** distribuídos (com propagação **W3C `traceparent`** do HTTP/gRPC até a thread `blockchain-actor`), **Métricas** e **Logs** via OTLP/gRPC (`:4317`, compressão `zstd`), compatível com **Jaeger**, **Grafana LGTM**, **SigNoz** e **Datadog**.
 - **Telemetria & Transporte P2P Dual-Stack (`--p2p-listen`, `--p2p-quic-listen`, `--p2p-trace-propagation`, padrão `false`)**: opera em **Dual-Stack (`TCP nodelay + Noise + Yamux` + `QUIC-v1 UDP` sem *Head-of-Line Blocking* para consenso BFT e sync unicast)** com fallback automático para TCP. Mantém métricas locais sempre ativas e, com `--p2p-trace-propagation`, propaga `WireTraceContext` (25B) rejeitando envelopes aninhados. HTTP/3 das APIs externas é recomendado no proxy reverso de borda (Caddy/NGINX) mantendo `axum`/`tonic` compatíveis com HTTP/1.1 e gRPC HTTP/2.
-- **Prometheus (`--metrics-listen` / `GET /metrics`)**: expõe `qtreexo_chain_height`, `qtreexo_utxo_count`, `qtreexo_mempool_txs`, `qtreexo_block_commit_duration_seconds`, `qtreexo_tx_submitted_total`, `qtreexo_bft_*`, `qtreexo_l1_*`, `qtreexo_p2p_peers_connected`, `qtreexo_p2p_connections_active`, `qtreexo_p2p_messages_total`, `qtreexo_p2p_wire_bytes_total`, `qtreexo_p2p_sync_rtt_seconds`, `qtreexo_api_requests_total`, `qtreexo_api_request_duration_seconds` e `qtreexo_api_rejected_total`.
+- **Prometheus (`--metrics-listen` / `GET /metrics`)**: expõe `qtreexo_chain_height`, `qtreexo_utxo_count`, `qtreexo_mempool_txs`, `qtreexo_block_commit_duration_seconds`, `qtreexo_tx_submitted_total`, `qtreexo_bft_*`, `qtreexo_l1_*`, `qtreexo_p2p_peers_connected`, `qtreexo_p2p_connections_active`, `qtreexo_p2p_messages_total`, `qtreexo_p2p_wire_bytes_total`, `qtreexo_p2p_sync_rtt_seconds`, `qtreexo_zk_prove_duration_seconds`, `qtreexo_zk_verify_duration_seconds`, `qtreexo_zk_proof_bytes`, `qtreexo_api_requests_total`, `qtreexo_api_request_duration_seconds` e `qtreexo_api_rejected_total`.
 - **Proteção de API (`--api-token`, `--api-rate-limit-rps`, `--api-rate-limit-burst`)**: verificação `Authorization: Bearer <token>` em tempo constante (`BLAKE3`) + Token-Bucket por IP (`HTTP 429` / gRPC `ResourceExhausted`), mantendo `GET /health` e `grpc.health.v1.Health` acessíveis para probes.
 
 ---
@@ -260,7 +267,7 @@ grpcurl -plaintext 127.0.0.1:50051 qtreexo.v1.QtreexoNode/GetStatus
 # Lint estrito (zero warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Suíte completa: testes unitários, BFT distribuído (TCP e QUIC-v1), Dual-Stack, MAST/BIP-360, L1/Taproot/Esplora, gRPC, OpenTelemetry/ApiGuard e proptest (46 testes)
+# Suíte completa: testes unitários, BFT distribuído (TCP e QUIC-v1), Dual-Stack, MAST/BIP-360, L1/Taproot/Esplora, gRPC, OpenTelemetry/ApiGuard, ZK-STARK (Plonky3) e proptest (49 testes)
 cargo test
 
 # Auditoria contínua de vulnerabilidades (RustSec)

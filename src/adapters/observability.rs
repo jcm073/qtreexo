@@ -110,6 +110,9 @@ pub struct QtreexoMetrics {
     p2p_messages_total: Counter<u64>,
     p2p_wire_bytes_total: Counter<u64>,
     p2p_sync_rtt_seconds: Histogram<f64>,
+    zk_prove_duration_seconds: Histogram<f64>,
+    zk_verify_duration_seconds: Histogram<f64>,
+    zk_proof_bytes: Gauge<u64>,
 }
 
 impl QtreexoMetrics {
@@ -189,6 +192,20 @@ impl QtreexoMetrics {
                 .f64_histogram("qtreexo.p2p.sync.rtt")
                 .with_unit("s")
                 .with_description("Round-trip latency of unicast /qtreexo/sync/1.0.0 TCP requests")
+                .build(),
+            zk_prove_duration_seconds: meter
+                .f64_histogram("qtreexo.zk.prove.duration")
+                .with_unit("s")
+                .with_description("Time spent proving block state transitions with Plonky3")
+                .build(),
+            zk_verify_duration_seconds: meter
+                .f64_histogram("qtreexo.zk.verify.duration")
+                .with_unit("s")
+                .with_description("Time spent verifying Plonky3 STARK block proofs")
+                .build(),
+            zk_proof_bytes: meter
+                .u64_gauge("qtreexo.zk.proof.bytes")
+                .with_description("Compressed Plonky3 ZK-STARK proof size in bytes")
                 .build(),
         }
     }
@@ -328,6 +345,15 @@ impl QtreexoMetrics {
     pub fn record_p2p_sync_rtt(&self, kind: &str, secs: f64) {
         self.p2p_sync_rtt_seconds
             .record(secs, &[KeyValue::new("kind", kind.to_string())]);
+    }
+
+    pub fn record_zk_prove(&self, secs: f64, bytes: u64) {
+        self.zk_prove_duration_seconds.record(secs, &[]);
+        self.zk_proof_bytes.record(bytes, &[]);
+    }
+
+    pub fn record_zk_verify(&self, secs: f64) {
+        self.zk_verify_duration_seconds.record(secs, &[]);
     }
 }
 

@@ -8,6 +8,7 @@ use crate::domain::crypto::{PqKem, PqKemPublicKey, PqKemSecretKey, PqSealedEnvel
 use crate::domain::l1::{L1AnchorRecord, PegOutBurnProof, PegOutReceipt};
 use crate::domain::model::{Block, Transaction};
 use crate::ports::settlement::SettlementError;
+use crate::ports::zk_prover::{ZkBlockProof, ZkBlockPublicInputs, ZkProverError};
 use axum::{
     Json, Router,
     body::Body,
@@ -86,6 +87,33 @@ pub struct BlockResponse {
     pub block: Block,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ZkProofResponse {
+    pub height: u64,
+    pub version: u8,
+    pub verified: bool,
+    pub trace_rows: u32,
+    pub proving_time_ms: u64,
+    pub proof_size_bytes: usize,
+    pub public_inputs: ZkBlockPublicInputs,
+    pub proof_hex: String,
+}
+
+impl ZkProofResponse {
+    fn from_proof(proof: ZkBlockProof, verified: bool) -> Self {
+        Self {
+            height: proof.public_inputs.height,
+            version: proof.version,
+            verified,
+            trace_rows: proof.trace_rows,
+            proving_time_ms: proof.proving_time_ms,
+            proof_size_bytes: proof.proof_bytes.len(),
+            public_inputs: proof.public_inputs,
+            proof_hex: hex::encode(&proof.proof_bytes),
+        }
+    }
+}
+
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -113,6 +141,14 @@ impl From<NodeError> for ApiError {
                 SettlementError::InvalidOriginOutput(_) | SettlementError::OriginNotFound(_),
             ) => StatusCode::BAD_REQUEST,
             NodeError::Settlement(_) => StatusCode::BAD_GATEWAY,
+            NodeError::ZkProver(ZkProverError::NotConfigured(_)) => StatusCode::SERVICE_UNAVAILABLE,
+            NodeError::ZkProver(ZkProverError::BlockNotFound(_)) => StatusCode::NOT_FOUND,
+            NodeError::ZkProver(
+                ZkProverError::InvalidWitness(_)
+                | ZkProverError::Verification(_)
+                | ZkProverError::Serialization(_)
+                | ZkProverError::Compression(_),
+            ) => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, err.to_string())
@@ -136,6 +172,9 @@ fn normalize_rest_route(path: &str) -> &'static str {
         "/l1/pegouts" => "/l1/pegouts",
         "/l1/anchors" => "/l1/anchors",
         "/l1/anchor" => "/l1/anchor",
+        _ if path.starts_with("/blocks/") && path.ends_with("/zk-proof") => {
+            "/blocks/{height}/zk-proof"
+        }
         _ if path.starts_with("/blocks/") => "/blocks/{height}",
         _ if path.starts_with("/address/") && path.ends_with("/balance") => {
             "/address/{pk_hash}/balance"
@@ -219,6 +258,10 @@ pub fn build_router(state: RpcState) -> Router {
         .route("/health", get(get_health))
         .route("/metrics", get(get_metrics))
         .route("/blocks/{height}", get(get_block))
+        .route(
+            "/blocks/{height}/zk-proof",
+            get(get_block_zk_proof).post(post_block_zk_proof),
+        )
         .route("/address/{pk_hash}/balance", get(get_balance))
         .route("/mempool", get(get_mempool))
         .route("/tx", post(post_tx))
@@ -428,6 +471,29 @@ async fn get_l1_anchors(
 
 async fn post_l1_anchor(State(state): State<RpcState>) -> Result<Json<L1AnchorRecord>, ApiError> {
     Ok(Json(state.handle.publish_l1_anchor(None).await?))
+}
+
+async fn get_block_zk_proof(
+    State(state): State<RpcState>,
+    Path(height): Path<u64>,
+) -> Result<Json<ZkProofResponse>, ApiError> {
+    let Some(proof) = state.handle.get_zk_proof(height).await? else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("zk-stark proof for block {height} not found"),
+        ));
+    };
+    state.handle.verify_zk_proof(proof.clone()).await?;
+    Ok(Json(ZkProofResponse::from_proof(proof, true)))
+}
+
+async fn post_block_zk_proof(
+    State(state): State<RpcState>,
+    Path(height): Path<u64>,
+) -> Result<Json<ZkProofResponse>, ApiError> {
+    let proof = state.handle.prove_block_at_height(height).await?;
+    state.handle.verify_zk_proof(proof.clone()).await?;
+    Ok(Json(ZkProofResponse::from_proof(proof, true)))
 }
 
 pub struct RpcServerHandle {
