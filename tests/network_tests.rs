@@ -86,6 +86,7 @@ async fn compact_block_relay_between_bridge_and_stateless_validator_with_bft() {
             bootstrap_peers: vec![],
             kem_secret: None,
             identity_path: None,
+            ..P2pConfig::default()
         },
         node_a.clone(),
     )
@@ -101,6 +102,7 @@ async fn compact_block_relay_between_bridge_and_stateless_validator_with_bft() {
             bootstrap_peers: vec![addr_a],
             kem_secret: None,
             identity_path: None,
+            ..P2pConfig::default()
         },
         node_b.clone(),
     )

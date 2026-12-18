@@ -7,7 +7,9 @@ use axum::{
 };
 use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter};
 use opentelemetry::propagation::Extractor;
-use opentelemetry::trace::TracerProvider as _;
+use opentelemetry::trace::{
+    SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState, TracerProvider as _,
+};
 use opentelemetry::{Context, KeyValue, global};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{
@@ -19,6 +21,7 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use prometheus::{Registry, TextEncoder};
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -26,6 +29,7 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tonic::metadata::{KeyRef, MetadataMap};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
@@ -101,6 +105,10 @@ pub struct QtreexoMetrics {
     api_requests_total: Counter<u64>,
     api_request_duration_seconds: Histogram<f64>,
     api_rejected_total: Counter<u64>,
+    p2p_peers_connected: Gauge<u64>,
+    p2p_messages_total: Counter<u64>,
+    p2p_wire_bytes_total: Counter<u64>,
+    p2p_sync_rtt_seconds: Histogram<f64>,
 }
 
 impl QtreexoMetrics {
@@ -159,6 +167,23 @@ impl QtreexoMetrics {
             api_rejected_total: meter
                 .u64_counter("qtreexo.api.rejected")
                 .with_description("Total API requests rejected by auth or rate limiter")
+                .build(),
+            p2p_peers_connected: meter
+                .u64_gauge("qtreexo.p2p.peers.connected")
+                .with_description("Current number of connected P2P peers")
+                .build(),
+            p2p_messages_total: meter
+                .u64_counter("qtreexo.p2p.messages")
+                .with_description("Total P2P messages handled across gossipsub, unicast sync and mDNS")
+                .build(),
+            p2p_wire_bytes_total: meter
+                .u64_counter("qtreexo.p2p.wire.bytes")
+                .with_description("Total P2P wire bytes before/after zstd compression")
+                .build(),
+            p2p_sync_rtt_seconds: meter
+                .f64_histogram("qtreexo.p2p.sync.rtt")
+                .with_unit("s")
+                .with_description("Round-trip latency of unicast /qtreexo/sync/1.0.0 TCP requests")
                 .build(),
         }
     }
@@ -246,6 +271,51 @@ impl QtreexoMetrics {
                 KeyValue::new("reason", reason.to_string()),
             ],
         );
+    }
+
+    pub fn set_p2p_peers(&self, count: u64) {
+        self.p2p_peers_connected.record(count, &[]);
+    }
+
+    pub fn record_p2p_message(&self, direction: &str, protocol: &str, kind: &str) {
+        self.p2p_messages_total.add(
+            1,
+            &[
+                KeyValue::new("direction", direction.to_string()),
+                KeyValue::new("protocol", protocol.to_string()),
+                KeyValue::new("kind", kind.to_string()),
+            ],
+        );
+    }
+
+    pub fn record_p2p_wire_bytes(
+        &self,
+        direction: &str,
+        protocol: &str,
+        compressed_bytes: u64,
+        raw_bytes: u64,
+    ) {
+        self.p2p_wire_bytes_total.add(
+            compressed_bytes,
+            &[
+                KeyValue::new("direction", direction.to_string()),
+                KeyValue::new("protocol", protocol.to_string()),
+                KeyValue::new("encoding", "compressed".to_string()),
+            ],
+        );
+        self.p2p_wire_bytes_total.add(
+            raw_bytes,
+            &[
+                KeyValue::new("direction", direction.to_string()),
+                KeyValue::new("protocol", protocol.to_string()),
+                KeyValue::new("encoding", "raw".to_string()),
+            ],
+        );
+    }
+
+    pub fn record_p2p_sync_rtt(&self, kind: &str, secs: f64) {
+        self.p2p_sync_rtt_seconds
+            .record(secs, &[KeyValue::new("kind", kind.to_string())]);
     }
 }
 
@@ -466,6 +536,46 @@ impl Extractor for GrpcMetadataExtractor<'_> {
 /// Extracts W3C `traceparent` / `tracestate` context from incoming HTTP headers.
 pub fn extract_http_context(headers: &HeaderMap) -> Context {
     global::get_text_map_propagator(|prop| prop.extract(&HttpHeaderExtractor(headers)))
+}
+
+/// Compact 25-byte fixed binary representation of W3C Trace Context propagated opt-in over P2P TCP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTraceContext {
+    pub trace_id: [u8; 16],
+    pub span_id: [u8; 8],
+    pub trace_flags: u8,
+}
+
+impl WireTraceContext {
+    /// Captures the active W3C trace context from the current `tracing::Span`, if valid.
+    pub fn from_current_span() -> Option<Self> {
+        let ctx = tracing::Span::current().context();
+        let span = ctx.span();
+        let sc = span.span_context();
+        if !sc.is_valid() {
+            return None;
+        }
+        Some(Self {
+            trace_id: sc.trace_id().to_bytes(),
+            span_id: sc.span_id().to_bytes(),
+            trace_flags: sc.trace_flags().to_u8(),
+        })
+    }
+
+    /// Reconstructs a remote OpenTelemetry `Context` to attach as parent of an incoming P2P span.
+    pub fn to_remote_context(self) -> Option<Context> {
+        let sc = SpanContext::new(
+            TraceId::from_bytes(self.trace_id),
+            SpanId::from_bytes(self.span_id),
+            TraceFlags::new(self.trace_flags),
+            true,
+            TraceState::NONE,
+        );
+        if !sc.is_valid() {
+            return None;
+        }
+        Some(Context::new().with_remote_span_context(sc))
+    }
 }
 
 /// Extracts W3C `traceparent` / `tracestate` context from incoming gRPC metadata.

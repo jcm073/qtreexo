@@ -312,6 +312,7 @@ async fn persistent_peer_id_and_unicast_request_response_sync() {
             bootstrap_peers: vec![],
             kem_secret: None,
             identity_path: Some(id_file.path.clone()),
+            ..P2pConfig::default()
         },
         node_a.clone(),
     )
@@ -326,6 +327,7 @@ async fn persistent_peer_id_and_unicast_request_response_sync() {
             bootstrap_peers: vec![],
             kem_secret: None,
             identity_path: Some(id_file.path.clone()),
+            ..P2pConfig::default()
         },
         node_a.clone(),
     )
@@ -352,6 +354,7 @@ async fn persistent_peer_id_and_unicast_request_response_sync() {
             bootstrap_peers: vec![addr_a],
             kem_secret: None,
             identity_path: None,
+            ..P2pConfig::default()
         },
         node_b.clone(),
     )
@@ -418,6 +421,7 @@ async fn live_four_node_bft_network_consensus_and_crash_view_change() {
                 bootstrap_peers: addrs.clone(),
                 kem_secret: None,
                 identity_path: None,
+                ..P2pConfig::default()
             },
             node.clone(),
         )

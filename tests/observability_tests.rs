@@ -4,7 +4,10 @@ use blockchain::adapters::grpc_api::proto::{GetStatusRequest, SubmitTransactionR
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::node_actor::{NodeConfig, spawn_node_actor};
 use blockchain::adapters::observability::{
-    QtreexoMetrics, render_prometheus_metrics, spawn_metrics_server,
+    QtreexoMetrics, WireTraceContext, render_prometheus_metrics, spawn_metrics_server,
+};
+use blockchain::adapters::p2p_network::{
+    P2pConfig, TOPIC_TX, WireMessage, decode_wire_message, encode_wire_message, spawn_p2p,
 };
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::MlDsaSecretSeed;
@@ -22,8 +25,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tonic::metadata::MetadataValue;
 use tonic::transport::Endpoint;
 use tonic::{Code, Request};
@@ -33,6 +38,8 @@ use tonic_health::pb::health_client::HealthClient;
 use tonic_reflection::pb::v1::ServerReflectionRequest;
 use tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient;
 use tonic_reflection::pb::v1::server_reflection_request::MessageRequest;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -621,4 +628,537 @@ async fn api_guard_rate_limiter_enforces_burst_on_rest_and_grpc() {
     rpc.shutdown();
     handle.shutdown().await;
     let _ = meter_provider.shutdown();
+}
+
+#[tokio::test]
+async fn p2p_tcp_traceparent_propagation_and_sync_rtt_metrics() {
+    let (exporter, tracer_provider) = test_tracer();
+    let db_a = TempDb::new("p2p_trace_bridge");
+    let db_b = TempDb::new("p2p_trace_validator");
+    let (committee, voters) = build_bft_committee();
+    let (alice_seed, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
+    let alice_hash = alice_pk.to_pubkey_hash();
+    let (bob_seed, bob_pk) = MlDsaSecretSeed::generate().expect("bob");
+    let bob_hash = bob_pk.to_pubkey_hash();
+
+    let (reg_a, mp_a, metrics_a) = isolated_prometheus_metrics();
+    let (reg_b, mp_b, metrics_b) = isolated_prometheus_metrics();
+
+    let mut cfg_a = NodeConfig::bridge(&db_a.path);
+    cfg_a.committee = Some(committee.clone());
+    cfg_a.metrics = metrics_a.clone();
+    let bridge_handle = spawn_node_actor(cfg_a).expect("spawn bridge");
+
+    let mut cfg_b = NodeConfig::validator(&db_b.path);
+    cfg_b.committee = Some(committee);
+    cfg_b.metrics = metrics_b.clone();
+    let validator_handle = spawn_node_actor(cfg_b).expect("spawn validator");
+
+    let mut p2p_a = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().expect("listen addr a"),
+            trace_propagation: true,
+            metrics: metrics_a.clone(),
+            ..P2pConfig::default()
+        },
+        bridge_handle.clone(),
+    )
+    .expect("spawn p2p_a");
+    let addr_a = timeout(Duration::from_secs(5), p2p_a.wait_for_listen_addr())
+        .await
+        .expect("timeout addr A")
+        .expect("addr A");
+
+    let mut p2p_b = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().expect("listen addr b"),
+            bootstrap_peers: vec![addr_a],
+            trace_propagation: true,
+            metrics: metrics_b.clone(),
+            ..P2pConfig::default()
+        },
+        validator_handle.clone(),
+    )
+    .expect("spawn p2p_b");
+    let _ = timeout(Duration::from_secs(5), p2p_b.wait_for_listen_addr())
+        .await
+        .expect("timeout addr B");
+
+    assert!(
+        timeout(Duration::from_secs(5), p2p_a.wait_for_peers(1))
+            .await
+            .expect("timeout peers A"),
+        "Bridge must see Validator connected"
+    );
+    assert!(
+        timeout(Duration::from_secs(5), p2p_b.wait_for_peers(1))
+            .await
+            .expect("timeout peers B"),
+        "Validator must see Bridge connected"
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // Setup blocks 1 and 2 so both Alice and Bob own mature coinbase UTXOs across the mesh.
+    let pkg1 = bridge_handle
+        .produce_block(Some(alice_hash), vec![], voters.clone(), [0u8; 32], 100)
+        .await
+        .expect("mine block 1");
+    let cb1_txid = pkg1.block.transactions[0].txid().expect("cb1 txid");
+    let cb1_entry = UtxoEntry {
+        value: pkg1.block.transactions[0].body.outputs[0].value,
+        recipient_pk_hash: alice_hash,
+        height: 1,
+    };
+
+    let mut synced_1 = false;
+    for _ in 0..40 {
+        if validator_handle.status().await.expect("status b").height == 1 {
+            synced_1 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(synced_1, "Validator must sync Block 1 over CompactBlock");
+
+    let pkg2 = bridge_handle
+        .produce_block(Some(bob_hash), vec![], voters.clone(), [0u8; 32], 100)
+        .await
+        .expect("mine block 2");
+    let cb2_txid = pkg2.block.transactions[0].txid().expect("cb2 txid");
+    let cb2_entry = UtxoEntry {
+        value: pkg2.block.transactions[0].body.outputs[0].value,
+        recipient_pk_hash: bob_hash,
+        height: 2,
+    };
+
+    let mut synced_2 = false;
+    for _ in 0..40 {
+        if validator_handle.status().await.expect("status b").height == 2 {
+            synced_2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(synced_2, "Validator must sync Block 2 over CompactBlock");
+
+    // Phase 1: gRPC SubmitTransaction on Bridge -> P2P Gossipsub -> Validator NodeActor.
+    let grpc = spawn_grpc_server(
+        "127.0.0.1:0".parse().expect("grpc addr"),
+        GrpcState {
+            handle: bridge_handle.clone(),
+            kem_keypair: None,
+            api_guard: None,
+            metrics: metrics_a,
+        },
+    )
+    .await
+    .expect("spawn grpc");
+    let mut client = QtreexoNodeClient::connect(format!("http://{}", grpc.local_addr))
+        .await
+        .expect("connect grpc");
+
+    let mut tx_gossip = Transaction::unsigned(
+        DEFAULT_CHAIN_ID,
+        vec![OutPoint {
+            txid: cb1_txid,
+            vout: 0,
+        }],
+        vec![TxOut::standard(cb1_entry.value - 500, bob_hash)],
+    );
+    tx_gossip
+        .sign_all_inputs(&[(&alice_seed, &cb1_entry)])
+        .expect("sign tx_gossip");
+
+    let tx_trace_id = "44444444444444444444444444444444";
+    let tx_tp = format!("00-{tx_trace_id}-4444444444444444-01");
+    let mut submit_req = Request::new(SubmitTransactionRequest {
+        tx_bytes: tx_gossip.serialize().expect("serialize tx_gossip"),
+    });
+    submit_req.metadata_mut().insert(
+        "traceparent",
+        MetadataValue::try_from(tx_tp.as_str()).expect("valid traceparent"),
+    );
+    client
+        .submit_transaction(submit_req)
+        .await
+        .expect("grpc submit_transaction");
+
+    let mut validator_cached = false;
+    for _ in 0..40 {
+        if validator_handle
+            .get_mempool_info()
+            .await
+            .expect("mempool info")
+            .count
+            == 1
+        {
+            validator_cached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        validator_cached,
+        "Validator must receive gRPC tx via P2P Gossipsub"
+    );
+
+    // Phase 2: Bridge produces Block 3 containing an unseen extra tx (Bob -> Alice)
+    // under a distinct trace_id, forcing Validator into a CompactBlock miss ->
+    // unicast GetBlockTxs -> Bridge p2p.sync.handle_request -> Validator node.apply_package.
+    let mut tx_unseen = Transaction::unsigned(
+        DEFAULT_CHAIN_ID,
+        vec![OutPoint {
+            txid: cb2_txid,
+            vout: 0,
+        }],
+        vec![TxOut::standard(cb2_entry.value - 700, alice_hash)],
+    );
+    tx_unseen
+        .sign_all_inputs(&[(&bob_seed, &cb2_entry)])
+        .expect("sign tx_unseen");
+
+    let block3_trace_id = "55555555555555555555555555555555";
+    let block3_cx = WireTraceContext {
+        trace_id: [0x55; 16],
+        span_id: [0x55; 8],
+        trace_flags: 0x01,
+    }
+    .to_remote_context()
+    .expect("valid block3 remote context");
+    let block3_span = tracing::info_span!("test.produce_block_unseen");
+    let _ = block3_span.set_parent(block3_cx);
+
+    let _pkg3 = bridge_handle
+        .produce_block(Some(alice_hash), vec![tx_unseen], voters, [0u8; 32], 100)
+        .instrument(block3_span)
+        .await
+        .expect("mine block 3");
+
+    let mut synced_3 = false;
+    for _ in 0..50 {
+        if validator_handle.status().await.expect("status b").height == 3 {
+            synced_3 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        synced_3,
+        "Validator must recover unseen tx via unicast GetBlockTxs and commit Block 3"
+    );
+
+    tracer_provider.force_flush().expect("flush traces");
+    let spans = exporter.get_finished_spans().expect("finished spans");
+
+    let has_span = |tid: &str, name: &str| {
+        spans
+            .iter()
+            .any(|s| s.span_context.trace_id().to_string() == tid && s.name == name)
+    };
+    let has_span_mode = |tid: &str, name: &str, mode: &str| {
+        spans.iter().any(|s| {
+            s.span_context.trace_id().to_string() == tid
+                && s.name == name
+                && s.attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "mode" && kv.value.as_str() == mode)
+        })
+    };
+
+    assert!(
+        has_span(tx_trace_id, "grpc.request"),
+        "expected Bridge grpc.request span with trace_id {tx_trace_id}"
+    );
+    assert!(
+        has_span(tx_trace_id, "p2p.gossip.recv"),
+        "expected Validator p2p.gossip.recv span inheriting gRPC trace_id over TCP"
+    );
+    assert!(
+        has_span_mode(tx_trace_id, "node.submit_transaction", "validator"),
+        "expected Validator node.submit_transaction span inheriting gRPC trace_id"
+    );
+
+    assert!(
+        has_span(block3_trace_id, "p2p.gossip.recv"),
+        "expected Validator p2p.gossip.recv span for CompactBlock trace_id {block3_trace_id}"
+    );
+    assert!(
+        has_span(block3_trace_id, "p2p.sync.handle_request"),
+        "expected Bridge p2p.sync.handle_request span for unicast GetBlockTxs under {block3_trace_id}"
+    );
+    assert!(
+        has_span_mode(block3_trace_id, "node.apply_package", "validator"),
+        "expected Validator node.apply_package span after GetBlockTxs completion under {block3_trace_id}"
+    );
+
+    let prom_a = render_prometheus_metrics(&reg_a).expect("render prom bridge");
+    let prom_b = render_prometheus_metrics(&reg_b).expect("render prom validator");
+
+    assert!(prom_a.contains("qtreexo_p2p_peers_connected"));
+    assert!(prom_a.contains("qtreexo_p2p_messages_total"));
+    assert!(prom_a.contains(r#"protocol="gossipsub""#));
+    assert!(prom_a.contains(r#"kind="get_block_txs""#));
+    assert!(prom_a.contains("qtreexo_p2p_wire_bytes_total"));
+    assert!(prom_a.contains(r#"encoding="compressed""#));
+    assert!(prom_a.contains(r#"encoding="raw""#));
+
+    assert!(prom_b.contains("qtreexo_p2p_peers_connected"));
+    assert!(prom_b.contains("qtreexo_p2p_wire_bytes_total"));
+    assert!(prom_b.contains("qtreexo_p2p_sync_rtt_seconds"));
+    assert!(prom_b.contains(r#"protocol="sync_unicast""#));
+    assert!(prom_b.contains(r#"kind="get_block_txs""#));
+    assert!(prom_a.contains(r#"protocol="sync_unicast""#));
+
+    grpc.shutdown();
+    p2p_b.shutdown();
+    p2p_a.shutdown();
+    validator_handle.shutdown().await;
+    bridge_handle.shutdown().await;
+    let _ = mp_b.shutdown();
+    let _ = mp_a.shutdown();
+}
+
+#[tokio::test]
+async fn p2p_trace_propagation_disabled_by_default_ignores_remote_context() {
+    assert!(
+        !P2pConfig::default().trace_propagation,
+        "P2P trace_propagation must stay disabled (opt-in) by default"
+    );
+
+    let (exporter, tracer_provider) = test_tracer();
+    let db_a = TempDb::new("p2p_default_bridge");
+    let db_b = TempDb::new("p2p_default_validator");
+    let (committee, voters) = build_bft_committee();
+    let (alice_seed, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
+    let alice_hash = alice_pk.to_pubkey_hash();
+    let (_, bob_pk) = MlDsaSecretSeed::generate().expect("bob");
+    let bob_hash = bob_pk.to_pubkey_hash();
+
+    let (_reg_a, mp_a, metrics_a) = isolated_prometheus_metrics();
+    let (reg_b, mp_b, metrics_b) = isolated_prometheus_metrics();
+
+    let mut cfg_a = NodeConfig::bridge(&db_a.path);
+    cfg_a.committee = Some(committee.clone());
+    cfg_a.metrics = metrics_a.clone();
+    let bridge_handle = spawn_node_actor(cfg_a).expect("spawn bridge");
+
+    let mut cfg_b = NodeConfig::validator(&db_b.path);
+    cfg_b.committee = Some(committee);
+    cfg_b.metrics = metrics_b.clone();
+    let validator_handle = spawn_node_actor(cfg_b).expect("spawn validator");
+
+    // Sender enables trace_propagation = true while Validator keeps default (false).
+    let mut p2p_a = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().expect("listen addr a"),
+            trace_propagation: true,
+            metrics: metrics_a,
+            ..P2pConfig::default()
+        },
+        bridge_handle.clone(),
+    )
+    .expect("spawn p2p_a");
+    let addr_a = timeout(Duration::from_secs(5), p2p_a.wait_for_listen_addr())
+        .await
+        .expect("timeout addr A")
+        .expect("addr A");
+
+    let mut p2p_b = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().expect("listen addr b"),
+            bootstrap_peers: vec![addr_a],
+            metrics: metrics_b,
+            ..P2pConfig::default()
+        },
+        validator_handle.clone(),
+    )
+    .expect("spawn p2p_b");
+    let _ = timeout(Duration::from_secs(5), p2p_b.wait_for_listen_addr())
+        .await
+        .expect("timeout addr B");
+
+    assert!(
+        timeout(Duration::from_secs(5), p2p_a.wait_for_peers(1))
+            .await
+            .expect("timeout peers A")
+    );
+    assert!(
+        timeout(Duration::from_secs(5), p2p_b.wait_for_peers(1))
+            .await
+            .expect("timeout peers B")
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // Mint Block 1 and ensure mixed-mode unwrapping delivers CompactBlock cleanly to Validator.
+    let pkg1 = bridge_handle
+        .produce_block(Some(alice_hash), vec![], voters, [0u8; 32], 100)
+        .await
+        .expect("mine block 1");
+    let cb1_txid = pkg1.block.transactions[0].txid().expect("cb1 txid");
+    let cb1_entry = UtxoEntry {
+        value: pkg1.block.transactions[0].body.outputs[0].value,
+        recipient_pk_hash: alice_hash,
+        height: 1,
+    };
+
+    let mut synced_1 = false;
+    for _ in 0..40 {
+        if validator_handle.status().await.expect("status b").height == 1 {
+            synced_1 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        synced_1,
+        "Validator with default config must unwrap WireMessage::Traced in mixed mode"
+    );
+
+    // Bridge submits tx under trace_id = 6666... and wraps it in WireMessage::Traced.
+    let mut tx = Transaction::unsigned(
+        DEFAULT_CHAIN_ID,
+        vec![OutPoint {
+            txid: cb1_txid,
+            vout: 0,
+        }],
+        vec![TxOut::standard(cb1_entry.value - 500, bob_hash)],
+    );
+    tx.sign_all_inputs(&[(&alice_seed, &cb1_entry)])
+        .expect("sign tx");
+
+    let ignored_trace_id = "66666666666666666666666666666666";
+    let ignored_cx = WireTraceContext {
+        trace_id: [0x66; 16],
+        span_id: [0x66; 8],
+        trace_flags: 0x01,
+    }
+    .to_remote_context()
+    .expect("valid remote context");
+    let sender_span = tracing::info_span!("test.traced_sender_tx");
+    let _ = sender_span.set_parent(ignored_cx);
+
+    bridge_handle
+        .submit_tx(tx.clone())
+        .instrument(sender_span)
+        .await
+        .expect("submit tx on bridge");
+
+    let mut cached = false;
+    for _ in 0..40 {
+        if validator_handle
+            .get_mempool_info()
+            .await
+            .expect("mempool b")
+            .count
+            == 1
+        {
+            cached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        cached,
+        "Validator must still accept the unwrapped Transaction into mempool"
+    );
+
+    // Anti-DoS test: deeply nested Traced layers (2,000x) must decode in O(1) stack depth without overflow
+    // and live Gossipsub must reject nested Traced wrappers with invalid_nested_traced.
+    let mut deep = WireMessage::NewTransaction(tx.clone());
+    let deep_ctx = WireTraceContext {
+        trace_id: [0x99; 16],
+        span_id: [0x99; 8],
+        trace_flags: 0x01,
+    };
+    for _ in 0..2_000 {
+        deep = WireMessage::Traced {
+            ctx: deep_ctx,
+            payload: postcard::to_allocvec(&deep).expect("encode layer"),
+        };
+    }
+    let deep_wire = encode_wire_message(&deep).expect("compress deep traced wire");
+    assert!(matches!(
+        decode_wire_message(&deep_wire).expect("O(1) stack decode"),
+        WireMessage::Traced { .. }
+    ));
+
+    let inner_traced = WireMessage::Traced {
+        ctx: WireTraceContext {
+            trace_id: [0x88; 16],
+            span_id: [0x88; 8],
+            trace_flags: 0x01,
+        },
+        payload: postcard::to_allocvec(&WireMessage::NewTransaction(tx)).expect("encode inner tx"),
+    };
+    let nested = WireMessage::Traced {
+        ctx: WireTraceContext {
+            trace_id: [0x77; 16],
+            span_id: [0x77; 8],
+            trace_flags: 0x01,
+        },
+        payload: postcard::to_allocvec(&inner_traced).expect("encode nested inner"),
+    };
+    p2p_a
+        .publish_message(TOPIC_TX, &nested)
+        .await
+        .expect("publish nested traced message");
+
+    let mut rejected_nested = false;
+    for _ in 0..40 {
+        let prom_b = render_prometheus_metrics(&reg_b).expect("render prom b");
+        if prom_b.contains(r#"kind="invalid_nested_traced""#) {
+            rejected_nested = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        rejected_nested,
+        "Validator must reject recursive WireMessage::Traced and increment invalid_nested_traced"
+    );
+
+    tracer_provider.force_flush().expect("flush traces");
+    let spans = exporter.get_finished_spans().expect("finished spans");
+
+    assert!(
+        spans.iter().any(|s| {
+            s.span_context.trace_id().to_string() == ignored_trace_id
+                && s.name == "node.submit_transaction"
+                && s.attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "mode" && kv.value.as_str() == "bridge")
+        }),
+        "expected Bridge node.submit_transaction span under {ignored_trace_id}"
+    );
+    assert!(
+        !spans.iter().any(|s| {
+            s.span_context.trace_id().to_string() == ignored_trace_id
+                && s.name == "p2p.gossip.recv"
+        }),
+        "Validator with trace_propagation=false MUST ignore Bridge remote trace_id {ignored_trace_id} in p2p.gossip.recv"
+    );
+    assert!(
+        !spans.iter().any(|s| {
+            s.span_context.trace_id().to_string() == ignored_trace_id
+                && s.name == "node.submit_transaction"
+                && s.attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "mode" && kv.value.as_str() == "validator")
+        }),
+        "Validator NodeActor MUST NOT inherit remote trace_id {ignored_trace_id} when trace_propagation=false"
+    );
+    assert!(
+        !spans.iter().any(|s| {
+            let tid = s.span_context.trace_id().to_string();
+            tid == "77777777777777777777777777777777" || tid == "88888888888888888888888888888888"
+        }),
+        "nested Traced envelopes must never create spans with injected trace IDs"
+    );
+
+    p2p_b.shutdown();
+    p2p_a.shutdown();
+    validator_handle.shutdown().await;
+    bridge_handle.shutdown().await;
+    let _ = mp_b.shutdown();
+    let _ = mp_a.shutdown();
 }

@@ -795,7 +795,7 @@ impl QtreexoNode for QtreexoGrpcService {
 
         tokio::spawn(
             forward_node_events(events_rx, tx, "transaction", move |event| async move {
-                if let NodeEvent::NewTransaction(tx_obj) = event {
+                if let NodeEvent::NewTransaction(tx_obj, _) = event {
                     let txid = tx_obj
                         .txid()
                         .map_err(|e| Status::internal(format!("failed to compute txid: {e}")))?;

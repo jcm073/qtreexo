@@ -1,4 +1,5 @@
 use crate::adapters::node_actor::{CompactBlockOutcome, NodeError, NodeEvent, NodeHandle};
+use crate::adapters::observability::{QtreexoMetrics, WireTraceContext};
 use crate::domain::bft::BftMessage;
 use crate::domain::crypto::{Hash256, PqKem, PqKemSecretKey, PqSealedEnvelope, hash};
 use crate::domain::error::DomainError;
@@ -7,18 +8,20 @@ use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
     futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt},
     gossipsub, identity, mdns, noise,
-    request_response::{self, ProtocolSupport},
+    request_response::{self, OutboundRequestId, ProtocolSupport},
     swarm::SwarmEvent,
     tcp, yamux,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, watch};
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub const TOPIC_TX: &str = "blockchain/tx/v1";
 pub const TOPIC_BLOCKS: &str = "blockchain/blocks/v1";
@@ -73,6 +76,12 @@ pub enum WireMessage {
     /// Post-quantum encrypted application-layer envelope (ML-KEM-768 + ChaCha20-Poly1305)
     /// containing a `postcard`-serialized inner `WireMessage`.
     Sealed(PqSealedEnvelope),
+    /// Optional 25-byte W3C trace context wrapper (emitted only when `--p2p-trace-propagation` is enabled).
+    /// Stores the encoded inner message as opaque bytes (`payload`) to avoid recursive deserialization DoS.
+    Traced {
+        ctx: WireTraceContext,
+        payload: Vec<u8>,
+    },
 }
 
 /// Unicast `libp2p::request_response` sync protocol requests.
@@ -86,6 +95,34 @@ pub enum SyncRequest {
         block_hash: Hash256,
         missing_indices: Vec<u32>,
     },
+    /// Optional 25-byte W3C trace context wrapper for `/qtreexo/sync/1.0.0` (opaque non-recursive payload).
+    Traced {
+        ctx: WireTraceContext,
+        payload: Vec<u8>,
+    },
+}
+
+fn wire_message_kind(msg: &WireMessage) -> &'static str {
+    match msg {
+        WireMessage::NewTransaction(_) => "tx",
+        WireMessage::CompactBlock(_) => "compact_block",
+        WireMessage::GetBlockTxs { .. } => "get_block_txs",
+        WireMessage::BlockTxs { .. } => "block_txs",
+        WireMessage::FullBlock(_) => "full_block",
+        WireMessage::SyncRequest { .. } => "sync_req",
+        WireMessage::SyncResponse { .. } => "sync_resp",
+        WireMessage::Bft(_) => "bft",
+        WireMessage::Sealed(_) => "sealed",
+        WireMessage::Traced { .. } => "traced",
+    }
+}
+
+fn sync_request_kind(req: &SyncRequest) -> &'static str {
+    match req {
+        SyncRequest::GetBlocks { .. } => "get_blocks",
+        SyncRequest::GetBlockTxs { .. } => "get_block_txs",
+        SyncRequest::Traced { .. } => "traced",
+    }
 }
 
 /// Unicast `libp2p::request_response` sync protocol responses.
@@ -98,27 +135,40 @@ pub enum SyncResponse {
     },
 }
 
-fn encode_zstd_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, NetworkError> {
+fn encode_zstd_with_stats<T: Serialize>(value: &T) -> Result<(Vec<u8>, usize), NetworkError> {
     let raw = postcard::to_allocvec(value)?;
-    if raw.len() > MAX_WIRE_DECOMPRESSED_BYTES {
+    let raw_len = raw.len();
+    if raw_len > MAX_WIRE_DECOMPRESSED_BYTES {
         return Err(NetworkError::PayloadTooLarge {
             max: MAX_WIRE_DECOMPRESSED_BYTES,
         });
     }
-    Ok(zstd::bulk::compress(&raw, ZSTD_COMPRESSION_LEVEL)?)
+    let compressed = zstd::bulk::compress(&raw, ZSTD_COMPRESSION_LEVEL)?;
+    Ok((compressed, raw_len))
 }
 
-fn decode_zstd_bytes<T: for<'de> Deserialize<'de>>(compressed: &[u8]) -> Result<T, NetworkError> {
+fn encode_zstd_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, NetworkError> {
+    Ok(encode_zstd_with_stats(value)?.0)
+}
+
+fn decode_zstd_with_stats<T: for<'de> Deserialize<'de>>(
+    compressed: &[u8],
+) -> Result<(T, usize), NetworkError> {
     let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))?;
     let mut limited = decoder.take((MAX_WIRE_DECOMPRESSED_BYTES as u64) + 1);
     let mut decompressed = Vec::new();
     limited.read_to_end(&mut decompressed)?;
-    if decompressed.len() > MAX_WIRE_DECOMPRESSED_BYTES {
+    let raw_len = decompressed.len();
+    if raw_len > MAX_WIRE_DECOMPRESSED_BYTES {
         return Err(NetworkError::PayloadTooLarge {
             max: MAX_WIRE_DECOMPRESSED_BYTES,
         });
     }
-    Ok(postcard::from_bytes(&decompressed)?)
+    Ok((postcard::from_bytes(&decompressed)?, raw_len))
+}
+
+fn decode_zstd_bytes<T: for<'de> Deserialize<'de>>(compressed: &[u8]) -> Result<T, NetworkError> {
+    Ok(decode_zstd_with_stats(compressed)?.0)
 }
 
 /// Serializes `msg` with `postcard` and compresses it using `zstd`.
@@ -133,23 +183,45 @@ pub fn decode_wire_message(compressed: &[u8]) -> Result<WireMessage, NetworkErro
 }
 
 /// Framed `zstd + postcard` codec for unicast `libp2p::request_response` sync streams.
-#[derive(Clone, Default)]
-pub struct SyncCodec;
+#[derive(Clone)]
+pub struct SyncCodec {
+    metrics: Arc<QtreexoMetrics>,
+}
+
+impl SyncCodec {
+    pub fn new(metrics: Arc<QtreexoMetrics>) -> Self {
+        Self { metrics }
+    }
+}
+
+impl Default for SyncCodec {
+    fn default() -> Self {
+        Self {
+            metrics: Arc::new(QtreexoMetrics::from_global()),
+        }
+    }
+}
 
 async fn write_framed<T: Serialize, W: AsyncWrite + Unpin + Send>(
     io: &mut W,
     val: &T,
+    metrics: &QtreexoMetrics,
 ) -> io::Result<()> {
-    let compressed = encode_zstd_bytes(val).map_err(|e| io::Error::other(e.to_string()))?;
-    let len = u32::try_from(compressed.len())
+    let (compressed, raw_len) =
+        encode_zstd_with_stats(val).map_err(|e| io::Error::other(e.to_string()))?;
+    let comp_len = compressed.len();
+    let len = u32::try_from(comp_len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame exceeds u32 length"))?;
     io.write_all(&len.to_le_bytes()).await?;
     io.write_all(&compressed).await?;
-    io.flush().await
+    io.flush().await?;
+    metrics.record_p2p_wire_bytes("out", "sync_unicast", comp_len as u64, raw_len as u64);
+    Ok(())
 }
 
 async fn read_framed<T: for<'de> Deserialize<'de>, R: AsyncRead + Unpin + Send>(
     io: &mut R,
+    metrics: &QtreexoMetrics,
 ) -> io::Result<T> {
     let mut len_buf = [0u8; 4];
     io.read_exact(&mut len_buf).await?;
@@ -162,7 +234,10 @@ async fn read_framed<T: for<'de> Deserialize<'de>, R: AsyncRead + Unpin + Send>(
     }
     let mut buf = vec![0u8; len];
     io.read_exact(&mut buf).await?;
-    decode_zstd_bytes(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    let (decoded, raw_len) = decode_zstd_with_stats(&buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    metrics.record_p2p_wire_bytes("in", "sync_unicast", len as u64, raw_len as u64);
+    Ok(decoded)
 }
 
 impl request_response::Codec for SyncCodec {
@@ -174,14 +249,14 @@ impl request_response::Codec for SyncCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        read_framed(io).await
+        read_framed(io, &self.metrics).await
     }
 
     async fn read_response<T>(&mut self, _: &StreamProtocol, io: &mut T) -> io::Result<SyncResponse>
     where
         T: AsyncRead + Unpin + Send,
     {
-        read_framed(io).await
+        read_framed(io, &self.metrics).await
     }
 
     async fn write_request<T>(
@@ -193,7 +268,7 @@ impl request_response::Codec for SyncCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        write_framed(io, &req).await
+        write_framed(io, &req, &self.metrics).await
     }
 
     async fn write_response<T>(
@@ -205,7 +280,7 @@ impl request_response::Codec for SyncCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        write_framed(io, &res).await
+        write_framed(io, &res, &self.metrics).await
     }
 }
 
@@ -261,26 +336,42 @@ pub struct P2pConfig {
     pub kem_secret: Option<Arc<PqKemSecretKey>>,
     /// Optional path to persist the libp2p Ed25519 identity keypair for a stable `PeerId`.
     pub identity_path: Option<PathBuf>,
+    /// Opt-in W3C trace context propagation over P2P TCP wires (`default = false` anti-trace-flooding).
+    pub trace_propagation: bool,
+    pub metrics: Arc<QtreexoMetrics>,
 }
 
 impl Default for P2pConfig {
     fn default() -> Self {
         Self {
-            listen_addr: "/ip4/0.0.0.0/tcp/0"
-                .parse()
-                .expect("valid default multiaddr"),
+            listen_addr: Multiaddr::from(std::net::Ipv4Addr::UNSPECIFIED)
+                .with(libp2p::multiaddr::Protocol::Tcp(0)),
             bootstrap_peers: Vec::new(),
             kem_secret: None,
             identity_path: None,
+            trace_propagation: false,
+            metrics: Arc::new(QtreexoMetrics::from_global()),
         }
     }
 }
 
 enum P2pControl {
     Dial(Multiaddr),
-    RequestSync { from_height: u64, max_blocks: u32 },
-    PublishRaw { topic: String, data: Vec<u8> },
+    RequestSync {
+        from_height: u64,
+        max_blocks: u32,
+        trace_ctx: Option<WireTraceContext>,
+        span: tracing::Span,
+    },
+    PublishRaw {
+        topic: String,
+        kind: &'static str,
+        compressed: Vec<u8>,
+        raw_len: usize,
+    },
 }
+
+type BftBroadcastPayload = (BftMessage, Option<WireTraceContext>);
 
 #[derive(Clone)]
 pub struct P2pHandle {
@@ -288,8 +379,9 @@ pub struct P2pHandle {
     ctrl_tx: mpsc::Sender<P2pControl>,
     listen_addrs_rx: watch::Receiver<Vec<Multiaddr>>,
     peer_count_rx: watch::Receiver<usize>,
-    bft_tx: broadcast::Sender<BftMessage>,
+    bft_tx: broadcast::Sender<BftBroadcastPayload>,
     shutdown_tx: watch::Sender<bool>,
+    trace_propagation: bool,
 }
 
 impl P2pHandle {
@@ -335,10 +427,17 @@ impl P2pHandle {
         from_height: u64,
         max_blocks: u32,
     ) -> Result<(), NetworkError> {
+        let trace_ctx = if self.trace_propagation {
+            WireTraceContext::from_current_span()
+        } else {
+            None
+        };
         self.ctrl_tx
             .send(P2pControl::RequestSync {
                 from_height,
                 max_blocks,
+                trace_ctx,
+                span: tracing::Span::current(),
             })
             .await
             .map_err(|_| NetworkError::ChannelClosed)
@@ -349,17 +448,28 @@ impl P2pHandle {
         topic: &str,
         msg: &WireMessage,
     ) -> Result<(), NetworkError> {
-        let data = encode_wire_message(msg)?;
+        let kind = wire_message_kind(msg);
+        let (compressed, raw_len) = if self.trace_propagation
+            && !matches!(msg, WireMessage::Traced { .. })
+            && let Some(ctx) = WireTraceContext::from_current_span()
+            && let Some(payload) = encode_traced_payload(msg)
+        {
+            encode_zstd_with_stats(&WireMessage::Traced { ctx, payload })?
+        } else {
+            encode_zstd_with_stats(msg)?
+        };
         self.ctrl_tx
             .send(P2pControl::PublishRaw {
                 topic: topic.to_string(),
-                data,
+                kind,
+                compressed,
+                raw_len,
             })
             .await
             .map_err(|_| NetworkError::ChannelClosed)
     }
 
-    pub fn subscribe_bft(&self) -> broadcast::Receiver<BftMessage> {
+    pub fn subscribe_bft(&self) -> broadcast::Receiver<BftBroadcastPayload> {
         self.bft_tx.subscribe()
     }
 
@@ -379,6 +489,13 @@ pub fn build_swarm() -> Result<Swarm<BlockchainBehaviour>, NetworkError> {
 
 pub fn build_swarm_with_identity(
     keypair: Option<identity::Keypair>,
+) -> Result<Swarm<BlockchainBehaviour>, NetworkError> {
+    build_swarm_with_metrics(keypair, Arc::new(QtreexoMetrics::from_global()))
+}
+
+fn build_swarm_with_metrics(
+    keypair: Option<identity::Keypair>,
+    metrics: Arc<QtreexoMetrics>,
 ) -> Result<Swarm<BlockchainBehaviour>, NetworkError> {
     let builder = match keypair {
         Some(kp) => SwarmBuilder::with_existing_identity(kp),
@@ -419,7 +536,7 @@ pub fn build_swarm_with_identity(
             )?;
 
             let sync = request_response::Behaviour::with_codec(
-                SyncCodec,
+                SyncCodec::new(metrics.clone()),
                 [(SYNC_PROTOCOL, ProtocolSupport::Full)],
                 request_response::Config::default(),
             );
@@ -441,7 +558,8 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         Some(ref path) => Some(load_or_generate_identity(path)?),
         None => None,
     };
-    let mut swarm = build_swarm_with_identity(keypair)?;
+    let metrics = config.metrics.clone();
+    let mut swarm = build_swarm_with_metrics(keypair, metrics.clone())?;
     let peer_id = *swarm.local_peer_id();
 
     let tx_topic = gossipsub::IdentTopic::new(TOPIC_TX);
@@ -468,16 +586,19 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<P2pControl>(128);
     let (listen_addrs_tx, listen_addrs_rx) = watch::channel::<Vec<Multiaddr>>(Vec::new());
     let (peer_count_tx, peer_count_rx) = watch::channel::<usize>(0);
-    let (bft_tx, _) = broadcast::channel::<BftMessage>(512);
+    let (bft_tx, _) = broadcast::channel::<BftBroadcastPayload>(512);
     let (shutdown_tx, mut shutdown_rx) = watch::channel::<bool>(false);
 
     let kem_secret = config.kem_secret;
+    let trace_propagation = config.trace_propagation;
     let bft_tx_loop = bft_tx.clone();
     let mut node_events = node_handle.subscribe_events();
 
     tokio::spawn(async move {
         let mut known_addrs: Vec<Multiaddr> = Vec::new();
         let mut connected_peers: HashSet<PeerId> = HashSet::new();
+        let mut pending_sync: HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)> =
+            HashMap::new();
 
         loop {
             tokio::select! {
@@ -491,35 +612,133 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                         P2pControl::Dial(addr) => {
                             let _ = swarm.dial(addr);
                         }
-                        P2pControl::RequestSync { from_height, max_blocks } => {
+                        P2pControl::RequestSync {
+                            from_height,
+                            max_blocks,
+                            trace_ctx,
+                            span,
+                        } => {
                             if let Some(peer) = connected_peers.iter().next().copied() {
-                                swarm.behaviour_mut().sync.send_request(
+                                let req = SyncRequest::GetBlocks {
+                                    from_height,
+                                    max_blocks,
+                                };
+                                dispatch_sync_request(
+                                    &mut swarm,
                                     &peer,
-                                    SyncRequest::GetBlocks { from_height, max_blocks },
+                                    req,
+                                    trace_propagation,
+                                    trace_ctx,
+                                    span,
+                                    &mut pending_sync,
+                                    &metrics,
                                 );
-                            } else if let Ok(bytes) = encode_wire_message(&WireMessage::SyncRequest { from_height, max_blocks }) {
-                                let _ = swarm.behaviour_mut().gossipsub.publish(sync_topic.clone(), bytes);
+                            } else {
+                                let inner_req = WireMessage::SyncRequest {
+                                    from_height,
+                                    max_blocks,
+                                };
+                                let kind = wire_message_kind(&inner_req);
+                                let wire_msg = wrap_traced_wire_if_enabled(
+                                    inner_req,
+                                    trace_propagation,
+                                    trace_ctx,
+                                );
+                                if let Ok((compressed, raw_len)) = encode_zstd_with_stats(&wire_msg) {
+                                    let comp_len = compressed.len() as u64;
+                                    if swarm
+                                        .behaviour_mut()
+                                        .gossipsub
+                                        .publish(sync_topic.clone(), compressed)
+                                        .is_ok()
+                                    {
+                                        metrics.record_p2p_message("out", "gossipsub", kind);
+                                        metrics.record_p2p_wire_bytes(
+                                            "out",
+                                            "gossipsub",
+                                            comp_len,
+                                            raw_len as u64,
+                                        );
+                                    }
+                                }
                             }
                         }
-                        P2pControl::PublishRaw { topic, data } => {
+                        P2pControl::PublishRaw {
+                            topic,
+                            kind,
+                            compressed,
+                            raw_len,
+                        } => {
+                            let comp_len = compressed.len() as u64;
                             let ident = gossipsub::IdentTopic::new(topic);
-                            let _ = swarm.behaviour_mut().gossipsub.publish(ident, data);
+                            if swarm.behaviour_mut().gossipsub.publish(ident, compressed).is_ok() {
+                                metrics.record_p2p_message("out", "gossipsub", kind);
+                                metrics.record_p2p_wire_bytes(
+                                    "out",
+                                    "gossipsub",
+                                    comp_len,
+                                    raw_len as u64,
+                                );
+                            }
                         }
                     }
                 }
                 Ok(event) = node_events.recv() => {
                     match event {
-                        NodeEvent::NewTransaction(tx) => {
-                            if let Ok(bytes) = encode_wire_message(&WireMessage::NewTransaction(tx)) {
-                                let _ = swarm.behaviour_mut().gossipsub.publish(tx_topic.clone(), bytes);
+                        NodeEvent::NewTransaction(tx, trace_ctx) => {
+                            let wire_msg = wrap_traced_wire_if_enabled(
+                                WireMessage::NewTransaction(tx),
+                                trace_propagation,
+                                trace_ctx,
+                            );
+                            if let Ok((compressed, raw_len)) = encode_zstd_with_stats(&wire_msg) {
+                                let comp_len = compressed.len() as u64;
+                                if swarm
+                                    .behaviour_mut()
+                                    .gossipsub
+                                    .publish(tx_topic.clone(), compressed)
+                                    .is_ok()
+                                {
+                                    metrics.record_p2p_message("out", "gossipsub", "tx");
+                                    metrics.record_p2p_wire_bytes(
+                                        "out",
+                                        "gossipsub",
+                                        comp_len,
+                                        raw_len as u64,
+                                    );
+                                }
                             }
                         }
-                        NodeEvent::NewBlockPackage(pkg) => {
+                        NodeEvent::NewBlockPackage(pkg, trace_ctx) => {
                             // Propagate as CompactBlock for >90% PQC witness bandwidth savings!
-                            if let Ok(compact) = CompactBlock::from_package(&pkg)
-                                && let Ok(bytes) = encode_wire_message(&WireMessage::CompactBlock(compact))
-                            {
-                                let _ = swarm.behaviour_mut().gossipsub.publish(block_topic.clone(), bytes);
+                            if let Ok(compact) = CompactBlock::from_package(&pkg) {
+                                let wire_msg = wrap_traced_wire_if_enabled(
+                                    WireMessage::CompactBlock(compact),
+                                    trace_propagation,
+                                    trace_ctx,
+                                );
+                                if let Ok((compressed, raw_len)) = encode_zstd_with_stats(&wire_msg)
+                                {
+                                    let comp_len = compressed.len() as u64;
+                                    if swarm
+                                        .behaviour_mut()
+                                        .gossipsub
+                                        .publish(block_topic.clone(), compressed)
+                                        .is_ok()
+                                    {
+                                        metrics.record_p2p_message(
+                                            "out",
+                                            "gossipsub",
+                                            "compact_block",
+                                        );
+                                        metrics.record_p2p_wire_bytes(
+                                            "out",
+                                            "gossipsub",
+                                            comp_len,
+                                            raw_len as u64,
+                                        );
+                                    }
+                                }
                             }
                         }
                         NodeEvent::BlockCommitted { .. } => {}
@@ -536,25 +755,32 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                         SwarmEvent::ConnectionEstablished { peer_id: remote_peer, .. } => {
                             connected_peers.insert(remote_peer);
                             swarm.behaviour_mut().gossipsub.add_explicit_peer(&remote_peer);
-                            let _ = peer_count_tx.send(connected_peers.len());
-                            tracing::info!(%remote_peer, peers = connected_peers.len(), "P2P peer connected");
+                            let count = connected_peers.len();
+                            let _ = peer_count_tx.send(count);
+                            metrics.set_p2p_peers(count as u64);
+                            tracing::info!(%remote_peer, peers = count, "P2P peer connected");
                         }
                         SwarmEvent::ConnectionClosed { peer_id: remote_peer, num_established, .. } => {
                             if num_established == 0 {
                                 connected_peers.remove(&remote_peer);
                                 swarm.behaviour_mut().gossipsub.remove_explicit_peer(&remote_peer);
-                                let _ = peer_count_tx.send(connected_peers.len());
-                                tracing::info!(%remote_peer, peers = connected_peers.len(), "P2P peer disconnected");
+                                let count = connected_peers.len();
+                                let _ = peer_count_tx.send(count);
+                                metrics.set_p2p_peers(count as u64);
+                                tracing::info!(%remote_peer, peers = count, "P2P peer disconnected");
                             }
                         }
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
                             for (peer, addr) in peers {
+                                metrics.record_p2p_message("in", "mdns", "discovered");
+                                tracing::debug!(%peer, %addr, "mDNS UDP discovered peer");
                                 swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer);
                                 let _ = swarm.dial(addr);
                             }
                         }
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Mdns(mdns::Event::Expired(peers))) => {
                             for (peer, _) in peers {
+                                metrics.record_p2p_message("in", "mdns", "expired");
                                 if !connected_peers.contains(&peer) {
                                     swarm.behaviour_mut().gossipsub.remove_explicit_peer(&peer);
                                 }
@@ -565,9 +791,37 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                             message,
                             ..
                         })) => {
-                            match decode_wire_message(&message.data) {
-                                Ok(wire_msg) => {
+                            let comp_len = message.data.len() as u64;
+                            match decode_zstd_with_stats::<WireMessage>(&message.data) {
+                                Ok((decoded_msg, raw_len)) => {
+                                    let (wire_msg, remote_ctx) =
+                                        match unwrap_traced_wire_message(decoded_msg, trace_propagation) {
+                                            Ok(unwrapped) => unwrapped,
+                                            Err(err_kind) => {
+                                                metrics.record_p2p_message("in", "gossipsub", err_kind);
+                                                tracing::warn!(%propagation_source, err_kind, "rejected invalid WireMessage::Traced");
+                                                continue;
+                                            }
+                                        };
+                                    let kind = wire_message_kind(&wire_msg);
+                                    metrics.record_p2p_message("in", "gossipsub", kind);
+                                    metrics.record_p2p_wire_bytes(
+                                        "in",
+                                        "gossipsub",
+                                        comp_len,
+                                        raw_len as u64,
+                                    );
                                     let source = message.source.unwrap_or(propagation_source);
+                                    let span = tracing::info_span!(
+                                        "p2p.gossip.recv",
+                                        kind,
+                                        peer = %source
+                                    );
+                                    if let Some(ctx) = remote_ctx
+                                        && let Some(otel_cx) = ctx.to_remote_context()
+                                    {
+                                        let _ = span.set_parent(otel_cx);
+                                    }
                                     handle_wire_message(
                                         &mut swarm,
                                         &sync_topic,
@@ -576,20 +830,48 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                         &connected_peers,
                                         Some(source),
                                         kem_secret.as_deref(),
+                                        trace_propagation,
+                                        remote_ctx,
+                                        &mut pending_sync,
+                                        &metrics,
                                         wire_msg,
                                     )
+                                    .instrument(span)
                                     .await;
                                 }
                                 Err(err) => {
+                                    metrics.record_p2p_message("in", "gossipsub", "decode_error");
                                     tracing::warn!(%propagation_source, error = %err, "rejected malformed or oversized gossipsub message");
                                 }
                             }
                         }
-                        SwarmEvent::Behaviour(BlockchainBehaviourEvent::Sync(request_response::Event::Message {
-                            message,
-                            ..
-                        })) => {
-                            handle_sync_event(&mut swarm, &node_handle, message).await;
+                        SwarmEvent::Behaviour(BlockchainBehaviourEvent::Sync(sync_ev)) => {
+                            match sync_ev {
+                                request_response::Event::Message { peer, message, .. } => {
+                                    handle_sync_event(
+                                        &mut swarm,
+                                        &node_handle,
+                                        peer,
+                                        message,
+                                        trace_propagation,
+                                        &mut pending_sync,
+                                        &metrics,
+                                    )
+                                    .await;
+                                }
+                                request_response::Event::OutboundFailure {
+                                    peer,
+                                    request_id,
+                                    error,
+                                    ..
+                                } => {
+                                    if let Some((_, kind, _)) = pending_sync.remove(&request_id) {
+                                        metrics.record_p2p_message("in", "sync_unicast", "failure");
+                                        tracing::warn!(%peer, kind, error = %error, "unicast sync request failed");
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                         _ => {}
                     }
@@ -605,61 +887,239 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         peer_count_rx,
         bft_tx,
         shutdown_tx,
+        trace_propagation,
     })
+}
+
+fn encode_traced_payload<T: Serialize>(value: &T) -> Option<Vec<u8>> {
+    let payload = postcard::to_allocvec(value).ok()?;
+    if payload.len() > MAX_WIRE_DECOMPRESSED_BYTES {
+        return None;
+    }
+    Some(payload)
+}
+
+fn wrap_traced_wire_if_enabled(
+    msg: WireMessage,
+    trace_propagation: bool,
+    trace_ctx: Option<WireTraceContext>,
+) -> WireMessage {
+    if trace_propagation
+        && let Some(ctx) = trace_ctx
+        && !matches!(msg, WireMessage::Traced { .. })
+        && let Some(payload) = encode_traced_payload(&msg)
+    {
+        return WireMessage::Traced { ctx, payload };
+    }
+    msg
+}
+
+fn unwrap_traced_payload<T: for<'de> Deserialize<'de>>(
+    ctx: WireTraceContext,
+    payload: &[u8],
+    trace_propagation: bool,
+    is_traced: fn(&T) -> bool,
+) -> Result<(T, Option<WireTraceContext>), &'static str> {
+    if payload.len() > MAX_WIRE_DECOMPRESSED_BYTES {
+        return Err("decode_error");
+    }
+    let inner: T = postcard::from_bytes(payload).map_err(|_| "decode_error")?;
+    if is_traced(&inner) {
+        return Err("invalid_nested_traced");
+    }
+    let effective_ctx = if trace_propagation { Some(ctx) } else { None };
+    Ok((inner, effective_ctx))
+}
+
+/// Strips at most one non-recursive `WireMessage::Traced` layer, rejecting nested `Traced` payloads,
+/// and retains the remote `WireTraceContext` only when `trace_propagation == true`.
+fn unwrap_traced_wire_message(
+    msg: WireMessage,
+    trace_propagation: bool,
+) -> Result<(WireMessage, Option<WireTraceContext>), &'static str> {
+    match msg {
+        WireMessage::Traced { ctx, payload } => unwrap_traced_payload(
+            ctx,
+            &payload,
+            trace_propagation,
+            |inner| matches!(inner, WireMessage::Traced { .. }),
+        ),
+        other => Ok((other, None)),
+    }
+}
+
+fn unwrap_traced_sync_request(
+    req: SyncRequest,
+    trace_propagation: bool,
+) -> Result<(SyncRequest, Option<WireTraceContext>), &'static str> {
+    match req {
+        SyncRequest::Traced { ctx, payload } => unwrap_traced_payload(
+            ctx,
+            &payload,
+            trace_propagation,
+            |inner| matches!(inner, SyncRequest::Traced { .. }),
+        ),
+        other => Ok((other, None)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_sync_request(
+    swarm: &mut Swarm<BlockchainBehaviour>,
+    peer: &PeerId,
+    req: SyncRequest,
+    trace_propagation: bool,
+    trace_ctx: Option<WireTraceContext>,
+    span: tracing::Span,
+    pending_sync: &mut HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)>,
+    metrics: &QtreexoMetrics,
+) {
+    let kind = sync_request_kind(&req);
+    let wire_req = if trace_propagation
+        && let Some(ctx) = trace_ctx
+        && !matches!(req, SyncRequest::Traced { .. })
+        && let Some(payload) = encode_traced_payload(&req)
+    {
+        SyncRequest::Traced { ctx, payload }
+    } else {
+        req
+    };
+    if pending_sync.len() >= 128 {
+        pending_sync.retain(|_, (started, _, _)| started.elapsed() < Duration::from_secs(60));
+    }
+    let req_id = swarm.behaviour_mut().sync.send_request(peer, wire_req);
+    pending_sync.insert(req_id, (Instant::now(), kind, span));
+    metrics.record_p2p_message("out", "sync_unicast", kind);
 }
 
 async fn handle_sync_event(
     swarm: &mut Swarm<BlockchainBehaviour>,
     node_handle: &NodeHandle,
+    peer: PeerId,
     message: request_response::Message<SyncRequest, SyncResponse>,
+    trace_propagation: bool,
+    pending_sync: &mut HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)>,
+    metrics: &QtreexoMetrics,
 ) {
     match message {
         request_response::Message::Request {
             request, channel, ..
         } => {
-            let response = match request {
-                SyncRequest::GetBlocks {
-                    from_height,
-                    max_blocks,
-                } => {
-                    let capped = max_blocks.min(64);
-                    let blocks = node_handle
-                        .get_blocks_from(from_height, capped)
-                        .await
-                        .unwrap_or_default();
-                    tracing::debug!(from_height, returned = blocks.len(), "serving unicast GetBlocks sync request");
-                    SyncResponse::Blocks(blocks)
-                }
-                SyncRequest::GetBlockTxs {
-                    block_hash,
-                    missing_indices,
-                } => {
-                    let mut txs = Vec::new();
-                    if let Ok(Some(pkg)) = node_handle.get_block_by_hash(block_hash).await {
-                        for idx in missing_indices {
-                            if let Some(tx) = pkg.block.transactions.get(idx as usize) {
-                                txs.push((idx, tx.clone()));
+            let (inner_req, remote_ctx) =
+                match unwrap_traced_sync_request(request, trace_propagation) {
+                    Ok(unwrapped) => unwrapped,
+                    Err(err_kind) => {
+                        metrics.record_p2p_message("in", "sync_unicast", err_kind);
+                        tracing::warn!(%peer, err_kind, "rejected invalid SyncRequest::Traced");
+                        return;
+                    }
+                };
+            let kind = sync_request_kind(&inner_req);
+            metrics.record_p2p_message("in", "sync_unicast", kind);
+
+            let span = tracing::info_span!("p2p.sync.handle_request", kind, %peer);
+            if let Some(ctx) = remote_ctx
+                && let Some(otel_cx) = ctx.to_remote_context()
+            {
+                let _ = span.set_parent(otel_cx);
+            }
+
+            let response = async {
+                match inner_req {
+                    SyncRequest::GetBlocks {
+                        from_height,
+                        max_blocks,
+                    } => {
+                        let capped = max_blocks.min(64);
+                        let blocks = node_handle
+                            .get_blocks_from(from_height, capped)
+                            .await
+                            .unwrap_or_default();
+                        tracing::debug!(
+                            from_height,
+                            returned = blocks.len(),
+                            "serving unicast GetBlocks sync request"
+                        );
+                        SyncResponse::Blocks(blocks)
+                    }
+                    SyncRequest::GetBlockTxs {
+                        block_hash,
+                        missing_indices,
+                    } => {
+                        let mut txs = Vec::new();
+                        if let Ok(Some(pkg)) = node_handle.get_block_by_hash(block_hash).await {
+                            for idx in missing_indices {
+                                if let Some(tx) = pkg.block.transactions.get(idx as usize) {
+                                    txs.push((idx, tx.clone()));
+                                }
                             }
                         }
+                        tracing::debug!(
+                            tx_count = txs.len(),
+                            "serving unicast GetBlockTxs sync request"
+                        );
+                        SyncResponse::BlockTxs { block_hash, txs }
                     }
-                    SyncResponse::BlockTxs { block_hash, txs }
+                    SyncRequest::Traced { .. } => SyncResponse::Blocks(Vec::new()),
                 }
+            }
+            .instrument(span)
+            .await;
+
+            let resp_kind = match &response {
+                SyncResponse::Blocks(_) => "blocks_resp",
+                SyncResponse::BlockTxs { .. } => "block_txs_resp",
             };
-            let _ = swarm.behaviour_mut().sync.send_response(channel, response);
+            if swarm
+                .behaviour_mut()
+                .sync
+                .send_response(channel, response)
+                .is_ok()
+            {
+                metrics.record_p2p_message("out", "sync_unicast", resp_kind);
+            }
         }
-        request_response::Message::Response { response, .. } => match response {
-            SyncResponse::Blocks(mut blocks) => {
-                tracing::debug!(count = blocks.len(), "applying unicast SyncResponse::Blocks");
-                blocks.sort_by_key(|p| p.block.header.height);
-                for pkg in blocks {
-                    let _ = node_handle.apply_remote_block(pkg).await;
+        request_response::Message::Response {
+            request_id,
+            response,
+        } => {
+            let caller_span = if let Some((started, kind, span)) = pending_sync.remove(&request_id) {
+                metrics.record_p2p_sync_rtt(kind, started.elapsed().as_secs_f64());
+                span
+            } else {
+                tracing::Span::none()
+            };
+
+            let resp_kind = match &response {
+                SyncResponse::Blocks(_) => "blocks_resp",
+                SyncResponse::BlockTxs { .. } => "block_txs_resp",
+            };
+            metrics.record_p2p_message("in", "sync_unicast", resp_kind);
+
+            async {
+                match response {
+                    SyncResponse::Blocks(mut blocks) => {
+                        tracing::debug!(
+                            count = blocks.len(),
+                            "applying unicast SyncResponse::Blocks"
+                        );
+                        blocks.sort_by_key(|p| p.block.header.height);
+                        for pkg in blocks {
+                            let _ = node_handle.apply_remote_block(pkg).await;
+                        }
+                    }
+                    SyncResponse::BlockTxs { block_hash, txs } => {
+                        tracing::debug!(
+                            tx_count = txs.len(),
+                            "applying unicast SyncResponse::BlockTxs"
+                        );
+                        let _ = node_handle.complete_compact_block(block_hash, txs).await;
+                    }
                 }
             }
-            SyncResponse::BlockTxs { block_hash, txs } => {
-                tracing::debug!(tx_count = txs.len(), "applying unicast SyncResponse::BlockTxs");
-                let _ = node_handle.complete_compact_block(block_hash, txs).await;
-            }
-        },
+            .instrument(caller_span)
+            .await;
+        }
     }
 }
 
@@ -677,10 +1137,14 @@ fn handle_wire_message<'a>(
     swarm: &'a mut Swarm<BlockchainBehaviour>,
     sync_topic: &'a gossipsub::IdentTopic,
     node_handle: &'a NodeHandle,
-    bft_tx: &'a broadcast::Sender<BftMessage>,
+    bft_tx: &'a broadcast::Sender<BftBroadcastPayload>,
     connected_peers: &'a HashSet<PeerId>,
     source_peer: Option<PeerId>,
     kem_secret: Option<&'a PqKemSecretKey>,
+    trace_propagation: bool,
+    remote_ctx: Option<WireTraceContext>,
+    pending_sync: &'a mut HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)>,
+    metrics: &'a QtreexoMetrics,
     msg: WireMessage,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
@@ -689,7 +1153,7 @@ fn handle_wire_message<'a>(
                 let _ = node_handle.submit_remote_tx(tx).await;
             }
             WireMessage::Bft(bft_msg) => {
-                let _ = bft_tx.send(*bft_msg);
+                let _ = bft_tx.send((*bft_msg, remote_ctx));
             }
             WireMessage::CompactBlock(compact) => {
                 match node_handle.apply_compact_block(compact).await {
@@ -699,12 +1163,23 @@ fn handle_wire_message<'a>(
                         missing_indices,
                     }) => {
                         if let Some(peer) = pick_sync_peer(source_peer, connected_peers) {
-                            swarm.behaviour_mut().sync.send_request(
+                            let active_ctx = if trace_propagation {
+                                WireTraceContext::from_current_span()
+                            } else {
+                                None
+                            };
+                            dispatch_sync_request(
+                                swarm,
                                 &peer,
                                 SyncRequest::GetBlockTxs {
                                     block_hash,
                                     missing_indices,
                                 },
+                                trace_propagation,
+                                active_ctx,
+                                tracing::Span::current(),
+                                pending_sync,
+                                metrics,
                             );
                         } else if let Ok(req) = encode_wire_message(&WireMessage::GetBlockTxs {
                             block_hash,
@@ -720,12 +1195,23 @@ fn handle_wire_message<'a>(
                         if actual > expected =>
                     {
                         if let Some(peer) = pick_sync_peer(source_peer, connected_peers) {
-                            swarm.behaviour_mut().sync.send_request(
+                            let active_ctx = if trace_propagation {
+                                WireTraceContext::from_current_span()
+                            } else {
+                                None
+                            };
+                            dispatch_sync_request(
+                                swarm,
                                 &peer,
                                 SyncRequest::GetBlocks {
                                     from_height: expected,
                                     max_blocks: 64,
                                 },
+                                trace_propagation,
+                                active_ctx,
+                                tracing::Span::current(),
+                                pending_sync,
+                                metrics,
                             );
                         }
                     }
@@ -763,12 +1249,23 @@ fn handle_wire_message<'a>(
                     if actual > expected =>
                 {
                     if let Some(peer) = pick_sync_peer(source_peer, connected_peers) {
-                        swarm.behaviour_mut().sync.send_request(
+                        let active_ctx = if trace_propagation {
+                            WireTraceContext::from_current_span()
+                        } else {
+                            None
+                        };
+                        dispatch_sync_request(
+                            swarm,
                             &peer,
                             SyncRequest::GetBlocks {
                                 from_height: expected,
                                 max_blocks: 64,
                             },
+                            trace_propagation,
+                            active_ctx,
+                            tracing::Span::current(),
+                            pending_sync,
+                            metrics,
                         );
                     }
                 }
@@ -799,7 +1296,7 @@ fn handle_wire_message<'a>(
                 if let Some(dk) = kem_secret
                     && let Ok(inner_bytes) = PqKem::open_envelope(dk, P2P_SEALED_AAD, &envelope)
                     && let Ok(inner_msg) = postcard::from_bytes::<WireMessage>(&inner_bytes)
-                    && !matches!(inner_msg, WireMessage::Sealed(_))
+                    && !matches!(inner_msg, WireMessage::Sealed(_) | WireMessage::Traced { .. })
                 {
                     handle_wire_message(
                         swarm,
@@ -809,10 +1306,17 @@ fn handle_wire_message<'a>(
                         connected_peers,
                         source_peer,
                         None,
+                        trace_propagation,
+                        remote_ctx,
+                        pending_sync,
+                        metrics,
                         inner_msg,
                     )
                     .await;
                 }
+            }
+            WireMessage::Traced { .. } => {
+                // Top-level Traced envelopes are unwrapped before dispatch; reject unexpected nested forms.
             }
         }
     })

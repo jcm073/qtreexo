@@ -136,6 +136,9 @@ struct StartArgs {
     /// Maximum burst capacity per client IP when `--api-rate-limit-rps` > 0
     #[arg(long, default_value_t = 200)]
     api_rate_limit_burst: u32,
+    /// Enable opt-in W3C traceparent propagation across P2P TCP wires (default: false)
+    #[arg(long, default_value_t = false)]
+    p2p_trace_propagation: bool,
 }
 
 #[derive(Subcommand)]
@@ -428,6 +431,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 api_token,
                 api_rate_limit_rps,
                 api_rate_limit_burst,
+                p2p_trace_propagation,
             } = *args;
             let resolved_log_format = LogFormat::from_str(&log_format)?;
             let resolved_otlp_endpoint = otlp_endpoint.or_else(|| {
@@ -577,12 +581,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .iter()
                     .map(|s| s.parse())
                     .collect::<Result<Vec<_>, _>>()?;
+                if p2p_trace_propagation {
+                    tracing::info!("P2P TCP traceparent propagation enabled (opt-in)");
+                }
                 let mut p2p = spawn_p2p(
                     P2pConfig {
                         listen_addr,
                         bootstrap_peers,
                         kem_secret: Some(Arc::new(kem_pair.0.clone())),
                         identity_path: p2p_key,
+                        trace_propagation: p2p_trace_propagation,
+                        metrics: telemetry.metrics.clone(),
                     },
                     handle.clone(),
                 )?;

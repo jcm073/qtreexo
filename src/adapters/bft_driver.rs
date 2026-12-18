@@ -1,5 +1,5 @@
 use crate::adapters::node_actor::{NodeError, NodeEvent, NodeHandle};
-use crate::adapters::observability::QtreexoMetrics;
+use crate::adapters::observability::{QtreexoMetrics, WireTraceContext};
 use crate::adapters::p2p_network::P2pHandle;
 use crate::domain::bft::{BftAction, BftEngine, BftMessage, BftStep, EquivocationEvidence};
 use crate::domain::crypto::{Hash256, MlDsaSecretSeed};
@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 const MAX_FUTURE_BFT_HEIGHTS: usize = 2;
 const MAX_FUTURE_MSGS_PER_HEIGHT: usize = 64;
@@ -103,7 +105,8 @@ pub async fn spawn_bft_driver(
         let mut last_state = (engine.height(), engine.round(), engine.step());
         let mut step_deadline = Instant::now() + step_timeout_duration(&config, engine.round());
         let mut propose_deadline = compute_propose_deadline(&engine, &config);
-        let mut future_msgs: BTreeMap<u64, Vec<BftMessage>> = BTreeMap::new();
+        let mut future_msgs: BTreeMap<u64, Vec<(BftMessage, Option<WireTraceContext>)>> =
+            BTreeMap::new();
         let mut last_sync_req = Instant::now() - Duration::from_secs(10);
 
         loop {
@@ -123,7 +126,7 @@ pub async fn spawn_bft_driver(
                 }
                 res = bft_rx.recv() => {
                     match res {
-                        Ok(msg) => {
+                        Ok((msg, trace_ctx)) => {
                             let msg_height = match &msg {
                                 BftMessage::Proposal(p) => p.height,
                                 BftMessage::Vote(v) => v.height,
@@ -134,7 +137,7 @@ pub async fn spawn_bft_driver(
                                 if msg_height <= engine.height() + MAX_FUTURE_BFT_HEIGHTS as u64 {
                                     let entry = future_msgs.entry(msg_height).or_default();
                                     if entry.len() < MAX_FUTURE_MSGS_PER_HEIGHT {
-                                        entry.push(msg);
+                                        entry.push((msg, trace_ctx));
                                     }
                                 }
                                 if last_sync_req.elapsed() >= Duration::from_millis(250) {
@@ -142,10 +145,11 @@ pub async fn spawn_bft_driver(
                                     let _ = p2p_handle.request_sync(engine.height(), 64).await;
                                 }
                             } else if msg_height == engine.height() {
-                                let actions = dispatch_bft_msg(&mut engine, msg, &equivocations_loop);
-                                drain_actions(
+                                process_bft_message(
                                     &mut engine,
-                                    actions,
+                                    msg,
+                                    trace_ctx,
+                                    false,
                                     &node_handle,
                                     &p2p_handle,
                                     &equivocations_loop,
@@ -165,11 +169,12 @@ pub async fn spawn_bft_driver(
                                 engine.advance_to_height(height);
                                 future_msgs.retain(|&h, _| h >= engine.height());
                                 if let Some(buffered) = future_msgs.remove(&engine.height()) {
-                                    for msg in buffered {
-                                        let actions = dispatch_bft_msg(&mut engine, msg, &equivocations_loop);
-                                        drain_actions(
+                                    for (msg, trace_ctx) in buffered {
+                                        process_bft_message(
                                             &mut engine,
-                                            actions,
+                                            msg,
+                                            trace_ctx,
+                                            true,
                                             &node_handle,
                                             &p2p_handle,
                                             &equivocations_loop,
@@ -191,30 +196,39 @@ pub async fn spawn_bft_driver(
                         && engine.is_local_proposer()
                         && !engine.has_proposed_current_round()
                     {
-                        let candidate_res = match engine.locked_or_valid_package() {
-                            Some(pkg) => Ok(pkg),
-                            None => {
-                                node_handle
-                                    .build_candidate_package(
-                                        config.reward_to,
-                                        config.anchor_txid,
-                                        config.max_txs_per_block,
-                                    )
-                                    .await
+                        let prop_span = tracing::info_span!(
+                            "bft.propose",
+                            height = engine.height(),
+                            round = engine.round()
+                        );
+                        async {
+                            let candidate_res = match engine.locked_or_valid_package() {
+                                Some(pkg) => Ok(pkg),
+                                None => {
+                                    node_handle
+                                        .build_candidate_package(
+                                            config.reward_to,
+                                            config.anchor_txid,
+                                            config.max_txs_per_block,
+                                        )
+                                        .await
+                                }
+                            };
+                            if let Ok(candidate) = candidate_res {
+                                let actions = engine.propose_local(candidate);
+                                drain_actions(
+                                    &mut engine,
+                                    actions,
+                                    &node_handle,
+                                    &p2p_handle,
+                                    &equivocations_loop,
+                                    &metrics,
+                                )
+                                .await;
                             }
-                        };
-                        if let Ok(candidate) = candidate_res {
-                            let actions = engine.propose_local(candidate);
-                            drain_actions(
-                                &mut engine,
-                                actions,
-                                &node_handle,
-                                &p2p_handle,
-                                &equivocations_loop,
-                                &metrics,
-                            )
-                            .await;
                         }
+                        .instrument(prop_span)
+                        .await;
                     }
                 }
                 _ = timeout_fut => {
@@ -256,6 +270,43 @@ pub async fn spawn_bft_driver(
         equivocations: equivocations_store,
         shutdown_tx,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_bft_message(
+    engine: &mut BftEngine,
+    msg: BftMessage,
+    trace_ctx: Option<WireTraceContext>,
+    buffered: bool,
+    node_handle: &NodeHandle,
+    p2p_handle: &P2pHandle,
+    equivocations_store: &Arc<Mutex<Vec<EquivocationEvidence>>>,
+    metrics: &QtreexoMetrics,
+) {
+    let span = tracing::info_span!(
+        "bft.handle_message",
+        height = engine.height(),
+        buffered
+    );
+    if let Some(ctx) = trace_ctx
+        && let Some(remote_cx) = ctx.to_remote_context()
+    {
+        let _ = span.set_parent(remote_cx);
+    }
+    async {
+        let actions = dispatch_bft_msg(engine, msg, equivocations_store);
+        drain_actions(
+            engine,
+            actions,
+            node_handle,
+            p2p_handle,
+            equivocations_store,
+            metrics,
+        )
+        .await;
+    }
+    .instrument(span)
+    .await;
 }
 
 fn dispatch_bft_msg(

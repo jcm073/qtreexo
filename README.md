@@ -143,6 +143,7 @@ cargo run -- start \
   --api-token "troque-este-segredo" \
   --api-rate-limit-rps 100 \
   --api-rate-limit-burst 200
+# Em clusters confiáveis/staging, adicione `--p2p-trace-propagation` para correlacionar traces inter-nó via TCP
 
 # Nó Validator 100% stateless (0 UTXOs em disco) conectado ao Bridge
 cargo run -- start \
@@ -246,7 +247,8 @@ grpcurl -plaintext 127.0.0.1:50051 qtreexo.v1.QtreexoNode/GetStatus
 ## Observabilidade APM (`OpenTelemetry` + `Prometheus`) & Segurança de Borda (`ApiGuard`)
 
 - **OTLP / APM (`--otlp-endpoint`, `--otel-service-name`, `--log-format pretty|json`)**: exporta **Traces** distribuídos (com propagação **W3C `traceparent`** do HTTP/gRPC até a thread `blockchain-actor`), **Métricas** e **Logs** via OTLP/gRPC (`:4317`, compressão `zstd`), compatível com **Jaeger**, **Grafana LGTM**, **SigNoz** e **Datadog**.
-- **Prometheus (`--metrics-listen` / `GET /metrics`)**: expõe `qtreexo_chain_height`, `qtreexo_utxo_count`, `qtreexo_mempool_txs`, `qtreexo_block_commit_duration_seconds`, `qtreexo_tx_submitted_total`, `qtreexo_bft_*`, `qtreexo_l1_*`, `qtreexo_api_requests_total`, `qtreexo_api_request_duration_seconds` e `qtreexo_api_rejected_total`.
+- **Telemetria P2P Inter-Nó (`--p2p-trace-propagation`, padrão `false`)**: mantém métricas locais de TCP/UDP sempre ativas e, quando habilitada explicitamente (*opt-in* recomendado apenas em clusters confiáveis/staging contra *trace flooding*), propaga o `WireTraceContext` (25 bytes) via `WireMessage::Traced` (Gossipsub) e `SyncRequest::Traced` (`/qtreexo/sync/1.0.0`) rejeitando envelopes aninhados. Descoberta LAN via mDNS (`5353/UDP`) registra eventos e contadores locais sem modificar o protocolo RFC 6762.
+- **Prometheus (`--metrics-listen` / `GET /metrics`)**: expõe `qtreexo_chain_height`, `qtreexo_utxo_count`, `qtreexo_mempool_txs`, `qtreexo_block_commit_duration_seconds`, `qtreexo_tx_submitted_total`, `qtreexo_bft_*`, `qtreexo_l1_*`, `qtreexo_p2p_peers_connected`, `qtreexo_p2p_messages_total`, `qtreexo_p2p_wire_bytes_total`, `qtreexo_p2p_sync_rtt_seconds`, `qtreexo_api_requests_total`, `qtreexo_api_request_duration_seconds` e `qtreexo_api_rejected_total`.
 - **Proteção de API (`--api-token`, `--api-rate-limit-rps`, `--api-rate-limit-burst`)**: verificação `Authorization: Bearer <token>` em tempo constante (`BLAKE3`) + Token-Bucket por IP (`HTTP 429` / gRPC `ResourceExhausted`), mantendo `GET /health` e `grpc.health.v1.Health` acessíveis para probes.
 
 ---
@@ -257,7 +259,7 @@ grpcurl -plaintext 127.0.0.1:50051 qtreexo.v1.QtreexoNode/GetStatus
 # Lint estrito (zero warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Suíte completa: testes unitários, BFT distribuído, MAST/BIP-360, L1/Taproot/Esplora, P2P/RPC, gRPC, OpenTelemetry/ApiGuard e proptest (41 testes)
+# Suíte completa: testes unitários, BFT distribuído, MAST/BIP-360, L1/Taproot/Esplora, P2P/RPC, gRPC, OpenTelemetry/ApiGuard (incl. P2P TCP/UDP) e proptest (43 testes)
 cargo test
 
 # Auditoria contínua de vulnerabilidades (RustSec)

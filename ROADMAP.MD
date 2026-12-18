@@ -42,7 +42,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Servidor HTTP/JSON **`axum`** (`/health`, `/blocks/{height}`, `/address/{pk_hash}/balance`, `/mempool`, `/tx`, `/kem/pubkey`, `/tx/sealed`)
 - [x] Keystore local CLI (`wallet.key`) com **`Argon2id` (64 MiB, 3 iterações, 1 thread) + `ChaCha20-Poly1305`** e parâmetros vinculados no AAD contra ataque de downgrade
 - [x] CLI completa (`keygen --out`, `start --mode bridge|validator`, `mine`, `send --wallet`, `balance`)
-- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 41 testes de integração/propriedade nas 9 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs`, `mast_bip360_tests.rs`, `grpc_tests.rs` e `observability_tests.rs`) e `cargo audit` (0 vulnerabilidades)
+- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 43 testes de integração/propriedade nas 9 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs`, `mast_bip360_tests.rs`, `grpc_tests.rs` e `observability_tests.rs`) e `cargo audit` (0 vulnerabilidades)
 
 ## Marco 0 — Hardening do Núcleo, Escalabilidade de Disco & Baseline Git
 - [x] Blindagem do `.gitignore` (`*.redb`, `pql2_db*`, `*.key`) e commit baseline inicial da arquitetura Hexagonal
@@ -78,6 +78,11 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Módulo central [observability.rs](src/adapters/observability.rs) unificando **Traces + Métricas + Logs estruturados (`pretty`/`json`)** via `tracing` + `opentelemetry-otlp` (`:4317`, `zstd`) e `opentelemetry-prometheus` (`GET /metrics` na API REST e listener dedicado `--metrics-listen`)
 - [x] Propagação W3C `traceparent` ponta-a-ponta do REST (`axum`) e gRPC (`tonic`) até a thread dedicada `NodeActor` (`TracedCommand`) + instrumentação em `BftDriver` e `libp2p`
 - [x] Guarda de borda compartilhada [api_guard.rs](src/adapters/api_guard.rs) (`--api-token` com comparação em tempo constante via `BLAKE3` + Token-Bucket por IP `--api-rate-limit-rps` / `--api-rate-limit-burst`), isentando `/health` e `grpc.health.v1.Health` e validada em `tests/observability_tests.rs`
+
+## Marco 3C — Telemetria P2P Inter-Nó (TCP Gossipsub/Sync + UDP mDNS + Propagação Opt-In)
+- [x] Propagação inter-nó de contexto W3C (`WireTraceContext`, 25 bytes) sobre TCP em `WireMessage::Traced` (Gossipsub TX/Block/BFT) e `SyncRequest::Traced` (`/qtreexo/sync/1.0.0`), controlada pela flag opt-in `--p2p-trace-propagation` (`default = false`) com rejeição anti-DoS de envelopes aninhados (`Traced(Traced(..))`) e compatibilidade mista
+- [x] Métricas locais P2P sempre ativas em `QtreexoMetrics`: `qtreexo_p2p_peers_connected`, `qtreexo_p2p_messages_total`, `qtreexo_p2p_wire_bytes_total` (`encoding="compressed"|"raw"`) e `qtreexo_p2p_sync_rtt_seconds` (latência unicast de `GetBlocks`/`GetBlockTxs`), mais telemetria local de descoberta/expiração mDNS `5353/UDP` sem alterar pacotes RFC 6762
+- [x] Validação multi-nó ponta-a-ponta (`Bridge ↔ Validator`) em [observability_tests.rs](tests/observability_tests.rs): propagação `gRPC -> P2P Gossipsub -> NodeActor`, fallback unicast `GetBlockTxs` sob o mesmo `trace_id`, isolamento quando opt-in está desligado e rejeição `invalid_nested_traced`
 
 ## Etapa 5 — Liquidação Bitcoin L1 Real & Provas ZK-STARK
 - [x] Adaptador concreto `BitcoinEsploraSettlement` usando `rust-bitcoin` + `esplora-client` (Signet / Testnet / Regtest / Mainnet) para observar depósitos Peg-In com 6+ confirmações reais

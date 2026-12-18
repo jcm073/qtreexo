@@ -3,7 +3,7 @@ use crate::adapters::l1_settlement::StaticL1Settlement;
 use crate::adapters::mempool::{
     CompactBlockReconstruction, Mempool, MempoolConfig, MempoolError, MempoolSummary,
 };
-use crate::adapters::observability::QtreexoMetrics;
+use crate::adapters::observability::{QtreexoMetrics, WireTraceContext};
 use crate::adapters::redb_store::RedbStore;
 use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
@@ -130,8 +130,8 @@ pub struct BalanceInfo {
 
 #[derive(Clone, Debug)]
 pub enum NodeEvent {
-    NewTransaction(Transaction),
-    NewBlockPackage(BlockPackage),
+    NewTransaction(Transaction, Option<WireTraceContext>),
+    NewBlockPackage(BlockPackage, Option<WireTraceContext>),
     /// Emitted for every committed block (local BFT, CompactBlock, or Sync) so BFT drivers advance reliably.
     BlockCommitted { height: u64, tip_hash: Hash256 },
 }
@@ -826,7 +826,8 @@ impl NodeActor {
         self.metrics
             .set_mempool_size(self.mode_label(), self.mempool.len() as u64);
         if broadcast {
-            let _ = self.events.send(NodeEvent::NewTransaction(tx));
+            let trace_ctx = WireTraceContext::from_current_span();
+            let _ = self.events.send(NodeEvent::NewTransaction(tx, trace_ctx));
         }
         Ok(txid)
     }
@@ -1120,7 +1121,10 @@ impl NodeActor {
         });
 
         if broadcast {
-            let _ = self.events.send(NodeEvent::NewBlockPackage(package));
+            let trace_ctx = WireTraceContext::from_current_span();
+            let _ = self
+                .events
+                .send(NodeEvent::NewBlockPackage(package, trace_ctx));
         }
 
         let elapsed = start.elapsed().as_secs_f64();
