@@ -279,4 +279,4 @@ cargo test
 cargo audit
 ```
 
-Para acompanhar o progresso completo, topologia e licença, consulte [ROADMAP.MD](ROADMAP.MD), [TOPOLOGY.md](TOPOLOGY.md) e [license.md](license.md).
+Para acompanhar o progresso completo, topologia, arquitetura ZK-STARK e licença, consulte [ROADMAP.MD](ROADMAP.MD), [TOPOLOGY.md](TOPOLOGY.md), [ZK_STARK_GUIDE.md](ZK_STARK_GUIDE.md) e [license.md](license.md).
