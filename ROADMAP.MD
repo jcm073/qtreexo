@@ -42,7 +42,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Servidor HTTP/JSON **`axum`** (`/health`, `/blocks/{height}`, `/address/{pk_hash}/balance`, `/mempool`, `/tx`, `/kem/pubkey`, `/tx/sealed`)
 - [x] Keystore local CLI (`wallet.key`) com **`Argon2id` (64 MiB, 3 iterações, 1 thread) + `ChaCha20-Poly1305`** e parâmetros vinculados no AAD contra ataque de downgrade
 - [x] CLI completa (`keygen --out`, `start --mode bridge|validator`, `mine`, `send --wallet`, `balance`)
-- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 43 testes de integração/propriedade nas 9 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs`, `mast_bip360_tests.rs`, `grpc_tests.rs` e `observability_tests.rs`) e `cargo audit` (0 vulnerabilidades)
+- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 46 testes de integração/propriedade nas 9 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs`, `mast_bip360_tests.rs`, `grpc_tests.rs`, `network_tests.rs` e `observability_tests.rs`) e `cargo audit` (0 vulnerabilidades)
 
 ## Marco 0 — Hardening do Núcleo, Escalabilidade de Disco & Baseline Git
 - [x] Blindagem do `.gitignore` (`*.redb`, `pql2_db*`, `*.key`) e commit baseline inicial da arquitetura Hexagonal
@@ -83,6 +83,11 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Propagação inter-nó de contexto W3C (`WireTraceContext`, 25 bytes) sobre TCP em `WireMessage::Traced` (Gossipsub TX/Block/BFT) e `SyncRequest::Traced` (`/qtreexo/sync/1.0.0`), controlada pela flag opt-in `--p2p-trace-propagation` (`default = false`) com rejeição anti-DoS de envelopes aninhados (`Traced(Traced(..))`) e compatibilidade mista
 - [x] Métricas locais P2P sempre ativas em `QtreexoMetrics`: `qtreexo_p2p_peers_connected`, `qtreexo_p2p_messages_total`, `qtreexo_p2p_wire_bytes_total` (`encoding="compressed"|"raw"`) e `qtreexo_p2p_sync_rtt_seconds` (latência unicast de `GetBlocks`/`GetBlockTxs`), mais telemetria local de descoberta/expiração mDNS `5353/UDP` sem alterar pacotes RFC 6762
 - [x] Validação multi-nó ponta-a-ponta (`Bridge ↔ Validator`) em [observability_tests.rs](tests/observability_tests.rs): propagação `gRPC -> P2P Gossipsub -> NodeActor`, fallback unicast `GetBlockTxs` sob o mesmo `trace_id`, isolamento quando opt-in está desligado e rejeição `invalid_nested_traced`
+
+## Marco 3D — Transporte P2P QUIC-v1 Dual-Stack (`TCP + QUIC`)
+- [x] Feature `"quic"` habilitada no `libp2p 0.57.1` com composição Dual-Stack em [p2p_network.rs](src/adapters/p2p_network.rs): `TCP (nodelay=true) + Noise + Yamux` e `QUIC-v1 (quinn + TLS 1.3)` (`keep_alive=5s`, `idle_timeout=30s`), configuráveis via `--p2p-listen` e `--p2p-quic-listen` com validação explícita de `/quic-v1`
+- [x] Métrica Prometheus `qtreexo_p2p_connections_active` (`transport="tcp"|"quic"`) em [observability.rs](src/adapters/observability.rs) rastreada por `ConnectionId`, mantendo `qtreexo_p2p_peers_connected` para peers únicos e delegando **HTTP/3** para a borda (Caddy/NGINX) na Etapa 6
+- [x] Testes multi-nó sobre QUIC-v1 puro e Dual-Stack: `quic_v1_compact_block_relay_and_unicast_sync`, `dual_stack_tcp_and_quic_interop_and_fallback` ([network_tests.rs](tests/network_tests.rs)) e `live_four_node_bft_consensus_over_quic_v1` ([bft_network_tests.rs](tests/bft_network_tests.rs))
 
 ## Etapa 5 — Liquidação Bitcoin L1 Real & Provas ZK-STARK
 - [x] Adaptador concreto `BitcoinEsploraSettlement` usando `rust-bitcoin` + `esplora-client` (Signet / Testnet / Regtest / Mainnet) para observar depósitos Peg-In com 6+ confirmações reais

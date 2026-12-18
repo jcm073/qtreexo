@@ -106,6 +106,7 @@ pub struct QtreexoMetrics {
     api_request_duration_seconds: Histogram<f64>,
     api_rejected_total: Counter<u64>,
     p2p_peers_connected: Gauge<u64>,
+    p2p_connections_active: Gauge<u64>,
     p2p_messages_total: Counter<u64>,
     p2p_wire_bytes_total: Counter<u64>,
     p2p_sync_rtt_seconds: Histogram<f64>,
@@ -171,6 +172,10 @@ impl QtreexoMetrics {
             p2p_peers_connected: meter
                 .u64_gauge("qtreexo.p2p.peers.connected")
                 .with_description("Current number of connected P2P peers")
+                .build(),
+            p2p_connections_active: meter
+                .u64_gauge("qtreexo.p2p.connections.active")
+                .with_description("Active P2P transport connections partitioned by transport (tcp/quic)")
                 .build(),
             p2p_messages_total: meter
                 .u64_counter("qtreexo.p2p.messages")
@@ -275,6 +280,13 @@ impl QtreexoMetrics {
 
     pub fn set_p2p_peers(&self, count: u64) {
         self.p2p_peers_connected.record(count, &[]);
+    }
+
+    pub fn set_p2p_transport_connections(&self, tcp: u64, quic: u64) {
+        self.p2p_connections_active
+            .record(tcp, &[KeyValue::new("transport", "tcp")]);
+        self.p2p_connections_active
+            .record(quic, &[KeyValue::new("transport", "quic")]);
     }
 
     pub fn record_p2p_message(&self, direction: &str, protocol: &str, kind: &str) {

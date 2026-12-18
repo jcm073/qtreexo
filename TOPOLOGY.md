@@ -69,7 +69,7 @@ Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis 
 
 | Serviço / Camada | Protocolo / Transporte | Porta Padrão / Configurável | Flag CLI | Finalidade |
 | :--- | :--- | :--- | :--- | :--- |
-| **P2P Swarm (`libp2p`)** | `TCP` + `Noise` + `Yamux` + `Gossipsub` + `Request-Response` | `/ip4/0.0.0.0/tcp/0` (efêmera se omitida); recomendado **`9001`..`900N`** | `--p2p-listen` / `--bootstrap-peer` / `--p2p-key` / `--p2p-trace-propagation` | Propagação de transações, consenso BFT (`blockchain/bft/v1`), `CompactBlock` Relay, sync unicast (`/qtreexo/sync/1.0.0`) com `PeerId` persistente e propagação opt-in de trace TCP (`default = false`) |
+| **P2P Swarm (`libp2p`)** | Dual-Stack: `QUIC-v1` (`UDP` + TLS 1.3, 1-RTT, sem HoL) + `TCP` (`nodelay=true` + `Noise` + `Yamux`) | **`9001/TCP`** (`--p2p-listen`) e **`9001/UDP`** (`--p2p-quic-listen`, `/udp/9001/quic-v1`) | `--p2p-listen` / `--p2p-quic-listen` / `--bootstrap-peer` / `--p2p-key` / `--p2p-trace-propagation` | Propagação Gossipsub (TX, `CompactBlock`, BFT `blockchain/bft/v1`) e sync unicast (`/qtreexo/sync/1.0.0`) com isolamento de streams no QUIC e fallback automático para TCP |
 | **Descoberta LAN (`mDNS`)** | `UDP` Multicast (`224.0.0.251` / `ff02::fb`) | **`5353/UDP`** (padrão `libp2p::mdns`) | Automática quando P2P está ativo | Descoberta zero-config de peers na mesma rede local (RFC 6762 puro, com telemetria/contadores apenas locais; opcional em WAN via `--bootstrap-peer`) |
 | **API HTTP/JSON (`axum`)** | `TCP` / `HTTP/1.1` + `JSON` | Desativada por padrão; recomendado **`8080`** (Bridge), **`8081`+** (Validators) | `--rpc-listen` | Consulta de estado (`/health`, `/blocks/{height}`, `/address/{pk}/balance`, `/mempool`), envio de txs (`/tx`, `/kem/pubkey`, `/tx/sealed`) e L1 (`/l1/pegouts`, `/l1/pegouts/{txid}/{vout}/proof`, `/l1/anchors`, `POST /l1/anchor`) |
 | **API gRPC (`tonic` + `protox`)** | `TCP` / `HTTP/2` + Protobuf + `zstd` | Desativada por padrão; recomendado **`50051`** | `--grpc-listen` / `--api-token` / `--api-rate-limit-rps` | Interface binária (`qtreexo.v1.QtreexoNode`, 15 RPCs), **`grpc.health.v1.Health`** (isentada de token para K8s), **Reflection v1/v1alpha** e `ApiGuard` |
@@ -91,10 +91,10 @@ Definidos em [src/adapters/p2p_network.rs](file:///home/jc/Projetos/Rust/blockch
 | `/qtreexo/sync/1.0.0` (Unicast) | `SyncRequest::{GetBlocks, GetBlockTxs}` ↔ `SyncResponse` | `libp2p::request_response` ponto-a-ponto (`zstd` + `postcard` enquadrado com teto **4 MiB**), envelopado em `SyncRequest::Traced` (25B) se `--p2p-trace-propagation` estiver ativo |
 
 > **Telemetria TCP vs UDP e Proteção contra Trace Flooding:**
-> Quando `--p2p-trace-propagation` está habilitado (*opt-in*, `default = false`), mensagens TCP Gossipsub (`WireMessage::Traced`) e unicast (`/qtreexo/sync/1.0.0`, `SyncRequest::Traced`) carregam um cabeçalho binário fixo de **25 bytes** (`WireTraceContext`). Nós com a flag desabilitada removem com segurança apenas 1 camada de `Traced` em redes mistas, descartam o `trace_id` remoto e **rejeitam envelopes aninhados** (`Traced(Traced(..))`). O tráfego multicast **UDP `5353` (mDNS)** nunca recebe extensão binária — eventos `Discovered`/`Expired` são apenas medidos localmente em `QtreexoMetrics` e `tracing`.
+> Quando `--p2p-trace-propagation` está habilitado (*opt-in*, `default = false`), mensagens P2P (TCP e QUIC-v1) via Gossipsub (`WireMessage::Traced`) e unicast (`/qtreexo/sync/1.0.0`, `SyncRequest::Traced`) carregam um cabeçalho binário fixo de **25 bytes** (`WireTraceContext`). Nós com a flag desabilitada removem com segurança apenas 1 camada de `Traced` em redes mistas, descartam o `trace_id` remoto e **rejeitam envelopes aninhados** (`Traced(Traced(..))`). O tráfego multicast **UDP `5353` (mDNS)** nunca recebe extensão binária — eventos `Discovered`/`Expired` são apenas medidos localmente em `QtreexoMetrics` e `tracing`.
 
 > **Sigilo Pós-Quântico na Camada de Aplicação:**
-> Embora o transporte `libp2p-noise` utilize X25519 clássico, cargas sensíveis podem trafegar encapsuladas em `WireMessage::Sealed(PqSealedEnvelope)` (no P2P), `POST /tx/sealed` (no REST) e `SubmitSealedTransaction` (no gRPC) usando **ML-KEM-768 (FIPS 203) + BLAKE3-KDF (256 bits) + ChaCha20-Poly1305 (RFC 8439)** com AADs separados por protocolo.
+> O transporte `libp2p-noise` (TCP) usa X25519 e o `libp2p-tls` (QUIC-v1) utiliza backend clássico `ring`; portanto, cargas sensíveis continuam protegidas contra ataques *harvest-now, decrypt-later* via `WireMessage::Sealed(PqSealedEnvelope)` (no P2P), `POST /tx/sealed` (no REST) e `SubmitSealedTransaction` (no gRPC) com **ML-KEM-768 (FIPS 203) + BLAKE3-KDF (256 bits) + ChaCha20-Poly1305 (RFC 8439)**.
 
 ---
 
@@ -201,9 +201,10 @@ Definidas em [src/adapters/redb_store.rs](file:///home/jc/Projetos/Rust/blockcha
 
 | Direção | Porta | Protocolo | Origem / Destino | Observação |
 | :--- | :---: | :---: | :--- | :--- |
-| **Inbound / Outbound** | `9001` (ou porta `--p2p-listen`) | TCP | Outros nós da rede (`Bridge` / `Validators`) | Comunicação `libp2p` (`Noise` + `Yamux` + `Gossipsub`) |
+| **Inbound / Outbound** | `9001` (ou porta `--p2p-listen`) | TCP | Outros nós da rede (`Bridge` / `Validators`) | Comunicação `libp2p` (`Noise` + `Yamux`, fallback automático e `nodelay`) |
+| **Inbound / Outbound** | `9001` (ou porta `--p2p-quic-listen`) | UDP (`quic-v1`) | Outros nós da rede (`Bridge` / `Validators`) | Transporte QUIC-v1 preferencial para BFT/sync sem HoL blocking; em Linux ajustar `sysctl`: `net.core.rmem_max=2500000` e `wmem_max=2500000` |
 | **LAN apenas** | `5353` | UDP | Rede local (multicast) | Opcional; em nuvem/WAN use `--bootstrap-peer` |
-| **Inbound (restrito)** | `8080` (ou porta `--rpc-listen`) | TCP | Clientes autorizados / Reverse Proxy TLS | Recomenda-se `127.0.0.1:8080` atrás de Nginx/Caddy com TLS em produção |
+| **Inbound (restrito)** | `8080` (ou porta `--rpc-listen`) | TCP | Clientes autorizados / Reverse Proxy TLS | Recomenda-se `127.0.0.1:8080` atrás de Caddy/Nginx com TLS + HTTP/3 (`443/UDP`) na borda |
 | **Inbound (restrito)** | `50051` (ou porta `--grpc-listen`) | TCP (HTTP/2) | Indexadores / Wallets / Kubernetes Probes | Expor atrás de proxy HTTP/2 com mTLS ou `--api-token` + `--api-rate-limit-rps` |
 | **Inbound (VPC/interno)** | `9090` (ou porta `--metrics-listen`) | TCP (HTTP/1.1) | Prometheus Scraper (interno) | Manter restrito à rede interna/VPC (nunca publicar em Ingress externo) |
 | **Outbound (APM OTLP)** | `4317` | TCP (gRPC Zstd) | Collector OpenTelemetry (`--otlp-endpoint`) | Necessária apenas quando telemetria OTLP ativa |

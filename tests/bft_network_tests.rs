@@ -1,6 +1,6 @@
 use blockchain::adapters::bft_driver::{BftDriverConfig, spawn_bft_driver};
 use blockchain::adapters::node_actor::{NodeConfig, spawn_node_actor};
-use blockchain::adapters::p2p_network::{P2pConfig, spawn_p2p};
+use blockchain::adapters::p2p_network::{P2pConfig, multiaddr_transport_label, spawn_p2p};
 use blockchain::domain::bft::{
     BftAction, BftEngine, BftMessage, BftStep, BftVote, VoteKind, proposer_for,
 };
@@ -533,6 +533,116 @@ async fn live_four_node_bft_network_consensus_and_crash_view_change() {
             .unwrap()
             .unwrap();
         assert_eq!(got.block.hash(), ref_pkg.block.hash());
+    }
+
+    for d in drivers {
+        d.shutdown();
+    }
+    for p in p2ps {
+        p.shutdown();
+    }
+    for n in nodes {
+        n.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn live_four_node_bft_consensus_over_quic_v1() {
+    let seeds: Vec<MlDsaSecretSeed> = (20u8..24)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
+    let committee = CommitteeConfig::bft(pks.clone()).unwrap();
+
+    let dbs: Vec<TempPath> = (0..4)
+        .map(|i| TempPath::new(&format!("quic_bft_{i}"), "redb"))
+        .collect();
+
+    let mut nodes = Vec::new();
+    for (i, db) in dbs.iter().enumerate() {
+        let mut cfg = if i == 0 {
+            NodeConfig::bridge(&db.path)
+        } else {
+            NodeConfig::validator(&db.path)
+        };
+        cfg.committee = Some(committee.clone());
+        nodes.push(spawn_node_actor(cfg).unwrap());
+    }
+
+    let mut p2ps = Vec::new();
+    let mut addrs = Vec::new();
+    for node in &nodes {
+        let mut p2p = spawn_p2p(
+            P2pConfig {
+                listen_addr: "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+                bootstrap_peers: addrs.clone(),
+                ..P2pConfig::default()
+            },
+            node.clone(),
+        )
+        .unwrap();
+        let addr = tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_listen_addr())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(multiaddr_transport_label(&addr), "quic");
+        addrs.push(addr);
+        p2ps.push(p2p);
+    }
+
+    for p2p in &mut p2ps {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_peers(3))
+                .await
+                .unwrap(),
+            "all 4 BFT nodes must mesh over QUIC-v1"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut drivers = Vec::new();
+    for i in 0..4 {
+        let mut bft_cfg = BftDriverConfig::new(committee.clone(), Some((i as u16, seeds[i].clone())));
+        bft_cfg.reward_to = Some(pks[i].to_pubkey_hash());
+        bft_cfg.propose_interval_ms = 120;
+        bft_cfg.base_timeout_ms = 600;
+        bft_cfg.max_timeout_ms = 2_400;
+        drivers.push(
+            spawn_bft_driver(bft_cfg, nodes[i].clone(), p2ps[i].clone())
+                .await
+                .unwrap(),
+        );
+    }
+
+    let mut reached_h3 = false;
+    for _ in 0..100 {
+        let mut min_h = u64::MAX;
+        for n in &nodes {
+            min_h = min_h.min(n.status().await.unwrap().height);
+        }
+        if min_h >= 3 {
+            reached_h3 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        reached_h3,
+        "4-node BFT network over QUIC-v1 must autonomously finalize >= 3 blocks"
+    );
+
+    let tip_at_3 = nodes[0].get_block_package(3).await.unwrap().unwrap();
+    assert!(tip_at_3.block.committee_votes.len() >= 3);
+    for (i, n) in nodes.iter().enumerate() {
+        let pkg_3 = n.get_block_package(3).await.unwrap().unwrap();
+        assert_eq!(pkg_3.block.hash(), tip_at_3.block.hash());
+        if i > 0 {
+            assert_eq!(
+                n.status().await.unwrap().utxo_count,
+                0,
+                "stateless validator {i} must store 0 UTXOs"
+            );
+        }
     }
 
     for d in drivers {

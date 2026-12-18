@@ -1,11 +1,18 @@
 use blockchain::adapters::node_actor::{NodeConfig, NodeMode, spawn_node_actor};
+use blockchain::adapters::observability::{QtreexoMetrics, render_prometheus_metrics};
 use blockchain::adapters::p2p_network::{
     MAX_WIRE_DECOMPRESSED_BYTES, NetworkError, P2pConfig, WireMessage, ZSTD_COMPRESSION_LEVEL,
-    decode_wire_message, encode_wire_message, spawn_p2p,
+    decode_wire_message, encode_wire_message, multiaddr_transport_label, spawn_p2p,
 };
 use blockchain::domain::crypto::MlDsaSecretSeed;
-use blockchain::domain::model::{CommitteeConfig, CompactBlock, DEFAULT_CHAIN_ID, Transaction, TxOut};
+use blockchain::domain::model::{
+    CommitteeConfig, CompactBlock, DEFAULT_CHAIN_ID, OutPoint, Transaction, TxOut, UtxoEntry,
+};
+use opentelemetry::metrics::MeterProvider as _;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
+use prometheus::Registry;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -199,4 +206,385 @@ async fn compact_block_relay_between_bridge_and_stateless_validator_with_bft() {
     p2p_b.shutdown();
     node_a.shutdown().await;
     node_b.shutdown().await;
+}
+
+fn isolated_prom_metrics() -> (Registry, SdkMeterProvider, Arc<QtreexoMetrics>) {
+    let registry = Registry::new();
+    let exporter = opentelemetry_prometheus::exporter()
+        .with_registry(registry.clone())
+        .build()
+        .expect("build prometheus exporter");
+    let meter_provider = SdkMeterProvider::builder().with_reader(exporter).build();
+    let meter = meter_provider.meter("qtreexo-network-test");
+    let metrics = Arc::new(QtreexoMetrics::from_meter(&meter));
+    (registry, meter_provider, metrics)
+}
+
+fn prom_metric_value(rendered: &str, metric: &str, label_substr: &str) -> Option<f64> {
+    rendered
+        .lines()
+        .filter(|line| {
+            !line.starts_with('#')
+                && line.starts_with(metric)
+                && (label_substr.is_empty() || line.contains(label_substr))
+        })
+        .filter_map(|line| line.split_whitespace().last()?.parse::<f64>().ok())
+        .max_by(|a, b| a.total_cmp(b))
+}
+
+#[tokio::test]
+async fn quic_v1_compact_block_relay_and_unicast_sync() {
+    let db_a = TempDb::new("quic_bridge");
+    let db_b = TempDb::new("quic_validator");
+
+    let seeds: Vec<MlDsaSecretSeed> = (0..4)
+        .map(|_| MlDsaSecretSeed::generate().expect("committee seed").0)
+        .collect();
+    let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
+    let committee = CommitteeConfig::bft(pks).expect("committee");
+    let voters: Vec<(u16, MlDsaSecretSeed)> =
+        seeds.into_iter().take(3).enumerate().map(|(i, s)| (i as u16, s)).collect();
+
+    let (_, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
+    let alice_hash = alice_pk.to_pubkey_hash();
+    let (bob_seed, bob_pk) = MlDsaSecretSeed::generate().expect("bob");
+    let bob_hash = bob_pk.to_pubkey_hash();
+    let (_, carol_pk) = MlDsaSecretSeed::generate().expect("carol");
+    let carol_hash = carol_pk.to_pubkey_hash();
+
+    let (reg_a, mp_a, metrics_a) = isolated_prom_metrics();
+    let (reg_b, mp_b, metrics_b) = isolated_prom_metrics();
+
+    let mut cfg_a = NodeConfig::bridge(&db_a.path);
+    cfg_a.committee = Some(committee.clone());
+    cfg_a.metrics = metrics_a.clone();
+    let node_a = spawn_node_actor(cfg_a).expect("spawn bridge");
+
+    let mut cfg_b = NodeConfig::validator(&db_b.path);
+    cfg_b.committee = Some(committee);
+    cfg_b.metrics = metrics_b.clone();
+    let node_b = spawn_node_actor(cfg_b).expect("spawn validator");
+
+    let mut p2p_a = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/udp/0/quic-v1".parse().expect("quic addr a"),
+            trace_propagation: true,
+            metrics: metrics_a,
+            ..P2pConfig::default()
+        },
+        node_a.clone(),
+    )
+    .expect("spawn p2p_a");
+    let addr_a = tokio::time::timeout(Duration::from_secs(5), p2p_a.wait_for_listen_addr())
+        .await
+        .expect("timeout addr A")
+        .expect("addr A");
+    assert_eq!(multiaddr_transport_label(&addr_a), "quic");
+
+    let mut p2p_b = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/udp/0/quic-v1".parse().expect("quic addr b"),
+            bootstrap_peers: vec![addr_a],
+            trace_propagation: true,
+            metrics: metrics_b,
+            ..P2pConfig::default()
+        },
+        node_b.clone(),
+    )
+    .expect("spawn p2p_b");
+    let addr_b = tokio::time::timeout(Duration::from_secs(5), p2p_b.wait_for_listen_addr())
+        .await
+        .expect("timeout addr B")
+        .expect("addr B");
+    assert_eq!(multiaddr_transport_label(&addr_b), "quic");
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), p2p_a.wait_for_peers(1))
+            .await
+            .expect("timeout peers A")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), p2p_b.wait_for_peers(1))
+            .await
+            .expect("timeout peers B")
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // Blocks 1 & 2 over pure QUIC-v1 CompactBlock Relay
+    let _pkg1 = node_a
+        .produce_block(Some(alice_hash), vec![], voters.clone(), [0u8; 32], 100)
+        .await
+        .expect("block 1");
+    let mut synced_1 = false;
+    for _ in 0..40 {
+        if node_b.status().await.expect("status b").height == 1 {
+            synced_1 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(synced_1, "Validator must sync Block 1 over QUIC-v1");
+
+    let pkg2 = node_a
+        .produce_block(Some(bob_hash), vec![], voters.clone(), [0u8; 32], 100)
+        .await
+        .expect("block 2");
+    let cb2_txid = pkg2.block.transactions[0].txid().expect("cb2 txid");
+    let cb2_entry = UtxoEntry {
+        value: pkg2.block.transactions[0].body.outputs[0].value,
+        recipient_pk_hash: bob_hash,
+        height: 2,
+    };
+
+    let mut synced_2 = false;
+    for _ in 0..40 {
+        if node_b.status().await.expect("status b").height == 2 {
+            synced_2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(synced_2, "Validator must sync Block 2 over QUIC-v1");
+
+    // Unseen transaction in Block 3 forces unicast `/qtreexo/sync/1.0.0` GetBlockTxs over QUIC-v1
+    let mut tx_unseen = Transaction::unsigned(
+        DEFAULT_CHAIN_ID,
+        vec![OutPoint {
+            txid: cb2_txid,
+            vout: 0,
+        }],
+        vec![TxOut::standard(cb2_entry.value - 500, carol_hash)],
+    );
+    tx_unseen
+        .sign_all_inputs(&[(&bob_seed, &cb2_entry)])
+        .expect("sign unseen tx");
+    let pkg3 = node_a
+        .produce_block(
+            Some(alice_hash),
+            vec![tx_unseen],
+            voters,
+            [0u8; 32],
+            100,
+        )
+        .await
+        .expect("block 3");
+
+    let mut synced_3 = false;
+    for _ in 0..40 {
+        if node_b.status().await.expect("status b").height == 3 {
+            synced_3 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        synced_3,
+        "Validator must recover missing tx via unicast GetBlockTxs over QUIC-v1"
+    );
+    assert_eq!(
+        node_b.status().await.expect("status b").tip_hash,
+        hex::encode(pkg3.block.hash())
+    );
+
+    let prom_a = render_prometheus_metrics(&reg_a).expect("render prom a");
+    let prom_b = render_prometheus_metrics(&reg_b).expect("render prom b");
+    assert!(
+        prom_metric_value(&prom_a, "qtreexo_p2p_connections_active", r#"transport="quic""#)
+            .unwrap_or(0.0)
+            >= 1.0,
+        "Bridge must report active QUIC connection: {prom_a}"
+    );
+    assert!(
+        prom_metric_value(&prom_b, "qtreexo_p2p_connections_active", r#"transport="quic""#)
+            .unwrap_or(0.0)
+            >= 1.0,
+        "Validator must report active QUIC connection: {prom_b}"
+    );
+    assert!(prom_b.contains("qtreexo_p2p_sync_rtt_seconds"));
+    assert!(prom_b.contains("qtreexo_p2p_wire_bytes_total"));
+    assert!(prom_b.contains(r#"protocol="sync_unicast""#));
+
+    p2p_b.shutdown();
+    p2p_a.shutdown();
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+    let _ = mp_b.shutdown();
+    let _ = mp_a.shutdown();
+}
+
+#[tokio::test]
+async fn dual_stack_tcp_and_quic_interop_and_fallback() {
+    let db_bridge = TempDb::new("dual_bridge");
+    let db_quic = TempDb::new("dual_val_q");
+    let db_tcp = TempDb::new("dual_val_t");
+
+    let seeds: Vec<MlDsaSecretSeed> = (0..4)
+        .map(|_| MlDsaSecretSeed::generate().expect("committee seed").0)
+        .collect();
+    let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
+    let committee = CommitteeConfig::bft(pks).expect("committee");
+    let voters: Vec<(u16, MlDsaSecretSeed)> =
+        seeds.into_iter().take(3).enumerate().map(|(i, s)| (i as u16, s)).collect();
+
+    let (alice_seed, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
+    let alice_hash = alice_pk.to_pubkey_hash();
+    let (_, bob_pk) = MlDsaSecretSeed::generate().expect("bob");
+    let bob_hash = bob_pk.to_pubkey_hash();
+
+    let (reg_bridge, mp_bridge, metrics_bridge) = isolated_prom_metrics();
+
+    let mut cfg_bridge = NodeConfig::bridge(&db_bridge.path);
+    cfg_bridge.committee = Some(committee.clone());
+    cfg_bridge.metrics = metrics_bridge.clone();
+    let bridge = spawn_node_actor(cfg_bridge).expect("spawn bridge");
+
+    // Reject non-quic-v1 multiaddr when explicitly supplied to `quic_listen_addr`.
+    let invalid_res = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().expect("tcp addr"),
+            quic_listen_addr: Some("/ip4/127.0.0.1/tcp/0".parse().expect("tcp addr")),
+            ..P2pConfig::default()
+        },
+        bridge.clone(),
+    );
+    assert!(matches!(invalid_res, Err(NetworkError::Libp2p(_))));
+
+    let mut cfg_q = NodeConfig::validator(&db_quic.path);
+    cfg_q.committee = Some(committee.clone());
+    let val_q = spawn_node_actor(cfg_q).expect("spawn validator q");
+
+    let mut cfg_t = NodeConfig::validator(&db_tcp.path);
+    cfg_t.committee = Some(committee);
+    let val_t = spawn_node_actor(cfg_t).expect("spawn validator t");
+
+    // Bridge listens Dual-Stack (TCP + QUIC-v1 simultaneously).
+    let mut p2p_bridge = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().expect("tcp addr"),
+            quic_listen_addr: Some("/ip4/127.0.0.1/udp/0/quic-v1".parse().expect("quic addr")),
+            metrics: metrics_bridge,
+            ..P2pConfig::default()
+        },
+        bridge.clone(),
+    )
+    .expect("spawn dual-stack bridge");
+
+    let bridge_addrs = tokio::time::timeout(
+        Duration::from_secs(5),
+        p2p_bridge.wait_for_transports(true, true),
+    )
+    .await
+    .expect("timeout dual-stack listen addrs");
+    let tcp_addr = bridge_addrs
+        .iter()
+        .find(|a| multiaddr_transport_label(a) == "tcp")
+        .cloned()
+        .expect("bridge must bind TCP listener");
+    let quic_addr = bridge_addrs
+        .iter()
+        .find(|a| multiaddr_transport_label(a) == "quic")
+        .cloned()
+        .expect("bridge must bind QUIC-v1 listener");
+
+    // Validator Q connects over QUIC-v1; Validator T falls back to TCP only.
+    let mut p2p_val_q = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/udp/0/quic-v1".parse().expect("quic addr"),
+            bootstrap_peers: vec![quic_addr],
+            ..P2pConfig::default()
+        },
+        val_q.clone(),
+    )
+    .expect("spawn p2p_val_q");
+    let _ = tokio::time::timeout(Duration::from_secs(5), p2p_val_q.wait_for_listen_addr())
+        .await
+        .expect("timeout val_q addr");
+
+    let mut p2p_val_t = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().expect("tcp addr"),
+            bootstrap_peers: vec![tcp_addr],
+            ..P2pConfig::default()
+        },
+        val_t.clone(),
+    )
+    .expect("spawn p2p_val_t");
+    let _ = tokio::time::timeout(Duration::from_secs(5), p2p_val_t.wait_for_listen_addr())
+        .await
+        .expect("timeout val_t addr");
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), p2p_bridge.wait_for_peers(2))
+            .await
+            .expect("timeout bridge peers")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), p2p_val_q.wait_for_peers(1))
+            .await
+            .expect("timeout val_q peers")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), p2p_val_t.wait_for_peers(1))
+            .await
+            .expect("timeout val_t peers")
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let pkg1 = bridge
+        .produce_block(Some(alice_hash), vec![], voters.clone(), [0u8; 32], 100)
+        .await
+        .expect("block 1");
+    bridge
+        .build_and_submit_payment(alice_seed, bob_hash, 10_000, 500)
+        .await
+        .expect("submit payment");
+    let pkg2 = bridge
+        .produce_block(Some(alice_hash), vec![], voters, [0u8; 32], 100)
+        .await
+        .expect("block 2");
+    assert_ne!(pkg1.block.hash(), pkg2.block.hash());
+
+    let mut both_synced = false;
+    for _ in 0..50 {
+        let h_q = val_q.status().await.expect("status q").height;
+        let h_t = val_t.status().await.expect("status t").height;
+        if h_q == 2 && h_t == 2 {
+            both_synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        both_synced,
+        "Dual-stack Bridge must keep both QUIC-only and TCP-only validators synced at height 2"
+    );
+    let expected_tip = hex::encode(pkg2.block.hash());
+    assert_eq!(val_q.status().await.expect("status q").tip_hash, expected_tip);
+    assert_eq!(val_t.status().await.expect("status t").tip_hash, expected_tip);
+
+    let prom_bridge = render_prometheus_metrics(&reg_bridge).expect("render dual prom");
+    assert!(
+        prom_metric_value(&prom_bridge, "qtreexo_p2p_connections_active", r#"transport="quic""#)
+            .unwrap_or(0.0)
+            >= 1.0,
+        "Dual-stack Bridge must report >=1 active QUIC connection: {prom_bridge}"
+    );
+    assert!(
+        prom_metric_value(&prom_bridge, "qtreexo_p2p_connections_active", r#"transport="tcp""#)
+            .unwrap_or(0.0)
+            >= 1.0,
+        "Dual-stack Bridge must report >=1 active TCP connection: {prom_bridge}"
+    );
+    assert!(
+        prom_metric_value(&prom_bridge, "qtreexo_p2p_peers_connected", "").unwrap_or(0.0) >= 2.0,
+        "Dual-stack Bridge must report >=2 unique peers: {prom_bridge}"
+    );
+
+    p2p_val_t.shutdown();
+    p2p_val_q.shutdown();
+    p2p_bridge.shutdown();
+    val_t.shutdown().await;
+    val_q.shutdown().await;
+    bridge.shutdown().await;
+    let _ = mp_bridge.shutdown();
 }

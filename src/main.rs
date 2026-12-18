@@ -11,7 +11,7 @@ use blockchain::adapters::node_actor::{NodeConfig, NodeEvent, NodeMode, spawn_no
 use blockchain::adapters::observability::{
     LogFormat, TelemetryConfig, init_telemetry, spawn_metrics_server,
 };
-use blockchain::adapters::p2p_network::{P2pConfig, spawn_p2p};
+use blockchain::adapters::p2p_network::{P2pConfig, multiaddr_transport_label, spawn_p2p};
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::model::{CommitteeConfig, DEFAULT_CHAIN_ID};
@@ -58,9 +58,12 @@ struct StartArgs {
     /// Committee member ML-DSA-65 public keys (hex); specify 4+ for BFT quorum or 1 for local dev
     #[arg(long)]
     committee_pk: Vec<String>,
-    /// Optional libp2p listen multiaddr (e.g. /ip4/0.0.0.0/tcp/9000)
+    /// Optional libp2p listen multiaddr (e.g. /ip4/0.0.0.0/tcp/9001 or /ip4/0.0.0.0/udp/9001/quic-v1)
     #[arg(long)]
     p2p_listen: Option<String>,
+    /// Optional secondary QUIC-v1 listen multiaddr for dual-stack P2P (e.g. /ip4/0.0.0.0/udp/9001/quic-v1)
+    #[arg(long)]
+    p2p_quic_listen: Option<String>,
     /// Optional bootstrap peer multiaddr(s) to dial
     #[arg(long)]
     bootstrap_peer: Vec<String>,
@@ -136,7 +139,7 @@ struct StartArgs {
     /// Maximum burst capacity per client IP when `--api-rate-limit-rps` > 0
     #[arg(long, default_value_t = 200)]
     api_rate_limit_burst: u32,
-    /// Enable opt-in W3C traceparent propagation across P2P TCP wires (default: false)
+    /// Enable opt-in W3C traceparent propagation across P2P TCP/QUIC wires (default: false)
     #[arg(long, default_value_t = false)]
     p2p_trace_propagation: bool,
 }
@@ -406,6 +409,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mode,
                 committee_pk,
                 p2p_listen,
+                p2p_quic_listen,
                 bootstrap_peer,
                 p2p_key,
                 rpc_listen,
@@ -575,18 +579,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let kem_pair = Arc::new(PqKemSecretKey::generate()?);
 
             let mut p2p_handle = None;
-            if let Some(listen_str) = p2p_listen {
-                let listen_addr = listen_str.parse()?;
+            let p2p_addrs = match (p2p_listen, p2p_quic_listen) {
+                (Some(primary), Some(quic)) => Some((primary.parse()?, Some(quic.parse()?))),
+                (Some(primary), None) => Some((primary.parse()?, None)),
+                (None, Some(quic)) => {
+                    // Reuse `quic` as primary while still enforcing `/quic-v1` validation in `spawn_p2p`.
+                    Some((quic.parse()?, Some(quic.parse()?)))
+                }
+                (None, None) => None,
+            };
+            if let Some((listen_addr, quic_listen_addr)) = p2p_addrs {
+                let require_tcp = multiaddr_transport_label(&listen_addr) == "tcp";
+                let require_quic =
+                    multiaddr_transport_label(&listen_addr) == "quic" || quic_listen_addr.is_some();
                 let bootstrap_peers = bootstrap_peer
                     .iter()
                     .map(|s| s.parse())
                     .collect::<Result<Vec<_>, _>>()?;
                 if p2p_trace_propagation {
-                    tracing::info!("P2P TCP traceparent propagation enabled (opt-in)");
+                    tracing::info!("P2P TCP/QUIC traceparent propagation enabled (opt-in)");
                 }
                 let mut p2p = spawn_p2p(
                     P2pConfig {
                         listen_addr,
+                        quic_listen_addr,
                         bootstrap_peers,
                         kem_secret: Some(Arc::new(kem_pair.0.clone())),
                         identity_path: p2p_key,
@@ -595,8 +611,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                     handle.clone(),
                 )?;
-                if let Some(bound) = p2p.wait_for_listen_addr().await {
-                    tracing::info!(%bound, peer_id = %p2p.peer_id, "P2P listening");
+                let bound_addrs = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    p2p.wait_for_transports(require_tcp, require_quic),
+                )
+                .await
+                .unwrap_or_else(|_| p2p.listen_addrs());
+                for bound in bound_addrs {
+                    tracing::info!(
+                        %bound,
+                        transport = multiaddr_transport_label(&bound),
+                        peer_id = %p2p.peer_id,
+                        "P2P listening"
+                    );
                 }
                 p2p_handle = Some(p2p);
             }
@@ -605,7 +632,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(val_idx) = validator_index {
                 let p2p = p2p_handle
                     .as_ref()
-                    .ok_or("--p2p-listen is required when --validator-index is set")?;
+                    .ok_or("--p2p-listen or --p2p-quic-listen is required when --validator-index is set")?;
                 let committee = committee_cfg
                     .ok_or("--committee-pk is required when --validator-index is set")?;
                 let seed = load_ml_dsa_seed(validator_wallet, validator_password, validator_sk)?

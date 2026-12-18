@@ -7,9 +7,11 @@ use crate::domain::model::{BlockPackage, CompactBlock, Transaction};
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
     futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt},
-    gossipsub, identity, mdns, noise,
+    gossipsub, identity, mdns,
+    multiaddr::Protocol,
+    noise,
     request_response::{self, OutboundRequestId, ProtocolSupport},
-    swarm::SwarmEvent,
+    swarm::{ConnectionId, SwarmEvent},
     tcp, yamux,
 };
 use serde::{Deserialize, Serialize};
@@ -328,15 +330,48 @@ pub fn load_or_generate_identity(path: &Path) -> Result<identity::Keypair, Netwo
     Ok(keypair)
 }
 
+/// Classifies a multiaddr into `"quic"` (`/quic-v1` or `/quic`) or `"tcp"` transport labels.
+pub fn multiaddr_transport_label(addr: &Multiaddr) -> &'static str {
+    if addr
+        .iter()
+        .any(|p| matches!(p, Protocol::QuicV1 | Protocol::Quic))
+    {
+        "quic"
+    } else {
+        "tcp"
+    }
+}
+
+fn is_quic_v1_addr(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| matches!(p, Protocol::QuicV1))
+}
+
+fn record_transport_gauges(
+    active_connections: &HashMap<ConnectionId, &'static str>,
+    metrics: &QtreexoMetrics,
+) {
+    let mut tcp = 0u64;
+    let mut quic = 0u64;
+    for transport in active_connections.values() {
+        match *transport {
+            "quic" => quic += 1,
+            _ => tcp += 1,
+        }
+    }
+    metrics.set_p2p_transport_connections(tcp, quic);
+}
+
 #[derive(Clone)]
 pub struct P2pConfig {
     pub listen_addr: Multiaddr,
+    /// Optional `/udp/<port>/quic-v1` multiaddr for dual-stack QUIC-v1 listening alongside `listen_addr`.
+    pub quic_listen_addr: Option<Multiaddr>,
     pub bootstrap_peers: Vec<Multiaddr>,
     /// Optional ML-KEM-768 decapsulation key allowing this peer to open `WireMessage::Sealed`.
     pub kem_secret: Option<Arc<PqKemSecretKey>>,
     /// Optional path to persist the libp2p Ed25519 identity keypair for a stable `PeerId`.
     pub identity_path: Option<PathBuf>,
-    /// Opt-in W3C trace context propagation over P2P TCP wires (`default = false` anti-trace-flooding).
+    /// Opt-in W3C trace context propagation over P2P TCP/QUIC wires (`default = false` anti-trace-flooding).
     pub trace_propagation: bool,
     pub metrics: Arc<QtreexoMetrics>,
 }
@@ -344,8 +379,8 @@ pub struct P2pConfig {
 impl Default for P2pConfig {
     fn default() -> Self {
         Self {
-            listen_addr: Multiaddr::from(std::net::Ipv4Addr::UNSPECIFIED)
-                .with(libp2p::multiaddr::Protocol::Tcp(0)),
+            listen_addr: Multiaddr::from(std::net::Ipv4Addr::UNSPECIFIED).with(Protocol::Tcp(0)),
+            quic_listen_addr: None,
             bootstrap_peers: Vec::new(),
             kem_secret: None,
             identity_path: None,
@@ -411,6 +446,42 @@ impl P2pHandle {
             }
             if self.listen_addrs_rx.changed().await.is_err() {
                 return None;
+            }
+        }
+    }
+
+    pub async fn wait_for_listen_addrs(&mut self, min_addrs: usize) -> Vec<Multiaddr> {
+        loop {
+            {
+                let addrs = self.listen_addrs_rx.borrow();
+                if addrs.len() >= min_addrs {
+                    return addrs.clone();
+                }
+            }
+            if self.listen_addrs_rx.changed().await.is_err() {
+                return self.listen_addrs_rx.borrow().clone();
+            }
+        }
+    }
+
+    pub async fn wait_for_transports(
+        &mut self,
+        require_tcp: bool,
+        require_quic: bool,
+    ) -> Vec<Multiaddr> {
+        loop {
+            {
+                let addrs = self.listen_addrs_rx.borrow();
+                let has_tcp =
+                    !require_tcp || addrs.iter().any(|a| multiaddr_transport_label(a) == "tcp");
+                let has_quic =
+                    !require_quic || addrs.iter().any(|a| multiaddr_transport_label(a) == "quic");
+                if has_tcp && has_quic {
+                    return addrs.clone();
+                }
+            }
+            if self.listen_addrs_rx.changed().await.is_err() {
+                return self.listen_addrs_rx.borrow().clone();
             }
         }
     }
@@ -505,11 +576,16 @@ fn build_swarm_with_metrics(
     let swarm = builder
         .with_tokio()
         .with_tcp(
-            tcp::Config::default(),
+            tcp::Config::default().nodelay(true),
             noise::Config::new,
             yamux::Config::default,
         )
         .map_err(|e| NetworkError::Libp2p(format!("{e:?}")))?
+        .with_quic_config(|mut cfg| {
+            cfg.keep_alive_interval = Duration::from_secs(5);
+            cfg.max_idle_timeout = 30_000;
+            cfg
+        })
         .with_behaviour(|key| {
             let message_id_fn = |message: &gossipsub::Message| {
                 let h = hash::raw(&message.data);
@@ -575,9 +651,26 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
             .map_err(|e| NetworkError::Libp2p(format!("{e:?}")))?;
     }
 
+    if let Some(ref quic_addr) = config.quic_listen_addr
+        && !is_quic_v1_addr(quic_addr)
+    {
+        return Err(NetworkError::Libp2p(
+            "quic_listen_addr must include /quic-v1 protocol (e.g. /ip4/0.0.0.0/udp/9001/quic-v1)"
+                .to_string(),
+        ));
+    }
+
     swarm
         .listen_on(config.listen_addr.clone())
         .map_err(|e| NetworkError::Libp2p(format!("{e:?}")))?;
+
+    if let Some(quic_addr) = config.quic_listen_addr
+        && quic_addr != config.listen_addr
+    {
+        swarm
+            .listen_on(quic_addr)
+            .map_err(|e| NetworkError::Libp2p(format!("{e:?}")))?;
+    }
 
     for peer_addr in config.bootstrap_peers {
         let _ = swarm.dial(peer_addr);
@@ -597,8 +690,10 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
     tokio::spawn(async move {
         let mut known_addrs: Vec<Multiaddr> = Vec::new();
         let mut connected_peers: HashSet<PeerId> = HashSet::new();
+        let mut active_connections: HashMap<ConnectionId, &'static str> = HashMap::new();
         let mut pending_sync: HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)> =
             HashMap::new();
+        metrics.set_p2p_transport_connections(0, 0);
 
         loop {
             tokio::select! {
@@ -752,22 +847,55 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                 let _ = listen_addrs_tx.send(known_addrs.clone());
                             }
                         }
-                        SwarmEvent::ConnectionEstablished { peer_id: remote_peer, .. } => {
+                        SwarmEvent::ConnectionEstablished {
+                            peer_id: remote_peer,
+                            connection_id,
+                            endpoint,
+                            ..
+                        } => {
+                            let transport = multiaddr_transport_label(endpoint.get_remote_address());
+                            active_connections.insert(connection_id, transport);
+                            record_transport_gauges(&active_connections, &metrics);
                             connected_peers.insert(remote_peer);
                             swarm.behaviour_mut().gossipsub.add_explicit_peer(&remote_peer);
                             let count = connected_peers.len();
                             let _ = peer_count_tx.send(count);
                             metrics.set_p2p_peers(count as u64);
-                            tracing::info!(%remote_peer, peers = count, "P2P peer connected");
+                            tracing::info!(
+                                %remote_peer,
+                                transport,
+                                peers = count,
+                                "P2P peer connected"
+                            );
                         }
-                        SwarmEvent::ConnectionClosed { peer_id: remote_peer, num_established, .. } => {
+                        SwarmEvent::ConnectionClosed {
+                            peer_id: remote_peer,
+                            connection_id,
+                            num_established,
+                            ..
+                        } => {
+                            let transport =
+                                active_connections.remove(&connection_id).unwrap_or("unknown");
+                            record_transport_gauges(&active_connections, &metrics);
                             if num_established == 0 {
                                 connected_peers.remove(&remote_peer);
                                 swarm.behaviour_mut().gossipsub.remove_explicit_peer(&remote_peer);
                                 let count = connected_peers.len();
                                 let _ = peer_count_tx.send(count);
                                 metrics.set_p2p_peers(count as u64);
-                                tracing::info!(%remote_peer, peers = count, "P2P peer disconnected");
+                                tracing::info!(
+                                    %remote_peer,
+                                    transport,
+                                    peers = count,
+                                    "P2P peer disconnected"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    %remote_peer,
+                                    transport,
+                                    remaining = num_established,
+                                    "P2P transport connection closed"
+                                );
                             }
                         }
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
