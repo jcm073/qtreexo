@@ -101,7 +101,13 @@ flowchart LR
 
 ---
 
-## 7. Mapa Rápido no Código-Fonte
+## 7. Observabilidade (Marco 4C)
+
+- **Traces:** `zk.block.*` e `zk.epoch.*` (`build_trace`, `stark_prove`, `compress_zstd`, `decompress_zstd`, `stark_verify`), `zk.accumulator.*`, `zk.stateless.io_commitment` e `zk.l1.pre_anchor_verify`. O contexto atravessa `spawn_blocking`; o worker assíncrono abre um trace próprio com *span link* para o commit do bloco.
+- **Métricas:** `qtreexo_zk_proofs_total` / `qtreexo_zk_verifications_total` (`kind`, `result`, `reason`), fila e espera do gate, provas em execução, `qtreexo_zk_last_proven_height` (atraso = `qtreexo_chain_height` − valor), UTXOs vivos vs folhas, `qtreexo_l1_anchors_total` (`qtrx`/`qtrz`) e `qtreexo_actor_command_duration_seconds{command}` (mede o bloqueio da thread do actor).
+- Labels vêm de conjuntos fechados; `height`, `trace_rows` e tamanhos ficam só em atributos de span.
+
+## 8. Mapa Rápido no Código-Fonte
 
 | Arquivo | Responsabilidade |
 | :--- | :--- |

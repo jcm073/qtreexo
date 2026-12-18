@@ -826,25 +826,42 @@ impl Plonky3BlockProver {
 impl ZkStateProver for Plonky3BlockProver {
     fn prove_block(&self, witness: &ZkBlockWitness) -> Result<ZkBlockProof, ZkProverError> {
         let start = Instant::now();
-        let (trace, public_values) = build_witness_trace_and_public_values(witness)?;
+        let (trace, public_values) = tracing::info_span!(
+            "zk.block.build_trace",
+            height = witness.public_inputs.height,
+            events = witness.events.len()
+        )
+        .in_scope(|| build_witness_trace_and_public_values(witness))?;
         let trace_rows = u32::try_from(trace.height())
             .map_err(|_| ZkProverError::Proving("trace height exceeds u32".into()))?;
         let config = build_stark_config();
 
-        let stark_proof = prove(&config, &QtreexoBlockAir, trace, &public_values)
+        let stark_proof = tracing::info_span!("zk.block.stark_prove", trace_rows)
+            .in_scope(|| prove(&config, &QtreexoBlockAir, trace, &public_values))
             .map_err(|e| ZkProverError::Proving(format!("{e:?}")))?;
 
-        let raw_bytes = postcard::to_allocvec(&stark_proof)
-            .map_err(|e| ZkProverError::Serialization(e.to_string()))?;
-        if raw_bytes.len() > MAX_ZK_PROOF_DECOMPRESSED_BYTES {
-            return Err(ZkProverError::Serialization(format!(
-                "raw proof {} bytes exceeds limit {}",
-                raw_bytes.len(),
-                MAX_ZK_PROOF_DECOMPRESSED_BYTES
-            )));
-        }
-        let proof_bytes = zstd::bulk::compress(&raw_bytes, ZSTD_LEVEL)
-            .map_err(|e| ZkProverError::Compression(e.to_string()))?;
+        let proof_bytes = {
+            let span = tracing::info_span!(
+                "zk.block.compress_zstd",
+                raw_bytes = tracing::field::Empty,
+                compressed_bytes = tracing::field::Empty
+            );
+            let _e = span.enter();
+            let raw_bytes = postcard::to_allocvec(&stark_proof)
+                .map_err(|e| ZkProverError::Serialization(e.to_string()))?;
+            if raw_bytes.len() > MAX_ZK_PROOF_DECOMPRESSED_BYTES {
+                return Err(ZkProverError::Serialization(format!(
+                    "raw proof {} bytes exceeds limit {}",
+                    raw_bytes.len(),
+                    MAX_ZK_PROOF_DECOMPRESSED_BYTES
+                )));
+            }
+            span.record("raw_bytes", raw_bytes.len() as u64);
+            let compressed = zstd::bulk::compress(&raw_bytes, ZSTD_LEVEL)
+                .map_err(|e| ZkProverError::Compression(e.to_string()))?;
+            span.record("compressed_bytes", compressed.len() as u64);
+            compressed
+        };
 
         let proving_time_ms = start.elapsed().as_millis() as u64;
         Ok(ZkBlockProof {
@@ -863,54 +880,77 @@ impl ZkStateProver for Plonky3BlockProver {
                 proof.version
             )));
         }
-        let decoder = zstd::stream::read::Decoder::new(Cursor::new(&proof.proof_bytes))
-            .map_err(|e| ZkProverError::Compression(e.to_string()))?;
-        let mut limited = decoder.take((MAX_ZK_PROOF_DECOMPRESSED_BYTES as u64) + 1);
-        let mut raw_bytes = Vec::new();
-        limited
-            .read_to_end(&mut raw_bytes)
-            .map_err(|e| ZkProverError::Compression(e.to_string()))?;
-        if raw_bytes.len() > MAX_ZK_PROOF_DECOMPRESSED_BYTES {
-            return Err(ZkProverError::Verification(
-                "decompressed zk proof exceeds 8 MiB limit".into(),
-            ));
-        }
+        let stark_proof = {
+            let _e = tracing::info_span!("zk.block.decompress_zstd").entered();
+            let decoder = zstd::stream::read::Decoder::new(Cursor::new(&proof.proof_bytes))
+                .map_err(|e| ZkProverError::Compression(e.to_string()))?;
+            let mut limited = decoder.take((MAX_ZK_PROOF_DECOMPRESSED_BYTES as u64) + 1);
+            let mut raw_bytes = Vec::new();
+            limited
+                .read_to_end(&mut raw_bytes)
+                .map_err(|e| ZkProverError::Compression(e.to_string()))?;
+            if raw_bytes.len() > MAX_ZK_PROOF_DECOMPRESSED_BYTES {
+                return Err(ZkProverError::Verification(
+                    "decompressed zk proof exceeds 8 MiB limit".into(),
+                ));
+            }
 
-        let (stark_proof, rem) = postcard::take_from_bytes::<Proof<StarkCfg>>(&raw_bytes)
-            .map_err(|e| ZkProverError::Serialization(e.to_string()))?;
-        if !rem.is_empty() {
-            return Err(ZkProverError::Serialization(
-                "trailing bytes in serialized Plonky3 block proof".into(),
-            ));
-        }
+            let (stark_proof, rem) = postcard::take_from_bytes::<Proof<StarkCfg>>(&raw_bytes)
+                .map_err(|e| ZkProverError::Serialization(e.to_string()))?;
+            if !rem.is_empty() {
+                return Err(ZkProverError::Serialization(
+                    "trailing bytes in serialized Plonky3 block proof".into(),
+                ));
+            }
+            stark_proof
+        };
         let public_values = public_inputs_to_field_elements(&proof.public_inputs)?;
         let config = build_stark_config();
 
-        verify(&config, &QtreexoBlockAir, &stark_proof, &public_values)
+        tracing::info_span!("zk.block.stark_verify", trace_rows = proof.trace_rows)
+            .in_scope(|| verify(&config, &QtreexoBlockAir, &stark_proof, &public_values))
             .map_err(|e| ZkProverError::Verification(format!("{e:?}")))
     }
 
     fn prove_epoch(&self, witness: &ZkEpochWitness) -> Result<ZkEpochProof, ZkProverError> {
         let start = Instant::now();
-        let (trace, public_values) = build_epoch_trace_and_public_values(witness)?;
+        let (trace, public_values) = tracing::info_span!(
+            "zk.epoch.build_trace",
+            start_height = witness.public_inputs.start_height,
+            end_height = witness.public_inputs.end_height,
+            num_blocks = witness.blocks.len()
+        )
+        .in_scope(|| build_epoch_trace_and_public_values(witness))?;
         let trace_rows = u32::try_from(trace.height())
             .map_err(|_| ZkProverError::Proving("epoch trace height exceeds u32".into()))?;
         let config = build_stark_config();
 
-        let stark_proof = prove(&config, &QtreexoEpochStateAir, trace, &public_values)
+        let stark_proof = tracing::info_span!("zk.epoch.stark_prove", trace_rows)
+            .in_scope(|| prove(&config, &QtreexoEpochStateAir, trace, &public_values))
             .map_err(|e| ZkProverError::Proving(format!("{e:?}")))?;
 
-        let raw_bytes = postcard::to_allocvec(&stark_proof)
-            .map_err(|e| ZkProverError::Serialization(e.to_string()))?;
-        if raw_bytes.len() > MAX_ZK_PROOF_DECOMPRESSED_BYTES {
-            return Err(ZkProverError::Serialization(format!(
-                "raw epoch proof {} bytes exceeds limit {}",
-                raw_bytes.len(),
-                MAX_ZK_PROOF_DECOMPRESSED_BYTES
-            )));
-        }
-        let proof_bytes = zstd::bulk::compress(&raw_bytes, ZSTD_LEVEL)
-            .map_err(|e| ZkProverError::Compression(e.to_string()))?;
+        let proof_bytes = {
+            let span = tracing::info_span!(
+                "zk.epoch.compress_zstd",
+                raw_bytes = tracing::field::Empty,
+                compressed_bytes = tracing::field::Empty
+            );
+            let _e = span.enter();
+            let raw_bytes = postcard::to_allocvec(&stark_proof)
+                .map_err(|e| ZkProverError::Serialization(e.to_string()))?;
+            if raw_bytes.len() > MAX_ZK_PROOF_DECOMPRESSED_BYTES {
+                return Err(ZkProverError::Serialization(format!(
+                    "raw epoch proof {} bytes exceeds limit {}",
+                    raw_bytes.len(),
+                    MAX_ZK_PROOF_DECOMPRESSED_BYTES
+                )));
+            }
+            span.record("raw_bytes", raw_bytes.len() as u64);
+            let compressed = zstd::bulk::compress(&raw_bytes, ZSTD_LEVEL)
+                .map_err(|e| ZkProverError::Compression(e.to_string()))?;
+            span.record("compressed_bytes", compressed.len() as u64);
+            compressed
+        };
 
         let proving_time_ms = start.elapsed().as_millis() as u64;
         Ok(ZkEpochProof {
@@ -929,30 +969,35 @@ impl ZkStateProver for Plonky3BlockProver {
                 proof.version
             )));
         }
-        let decoder = zstd::stream::read::Decoder::new(Cursor::new(&proof.proof_bytes))
-            .map_err(|e| ZkProverError::Compression(e.to_string()))?;
-        let mut limited = decoder.take((MAX_ZK_PROOF_DECOMPRESSED_BYTES as u64) + 1);
-        let mut raw_bytes = Vec::new();
-        limited
-            .read_to_end(&mut raw_bytes)
-            .map_err(|e| ZkProverError::Compression(e.to_string()))?;
-        if raw_bytes.len() > MAX_ZK_PROOF_DECOMPRESSED_BYTES {
-            return Err(ZkProverError::Verification(
-                "decompressed zk epoch proof exceeds 8 MiB limit".into(),
-            ));
-        }
+        let stark_proof = {
+            let _e = tracing::info_span!("zk.epoch.decompress_zstd").entered();
+            let decoder = zstd::stream::read::Decoder::new(Cursor::new(&proof.proof_bytes))
+                .map_err(|e| ZkProverError::Compression(e.to_string()))?;
+            let mut limited = decoder.take((MAX_ZK_PROOF_DECOMPRESSED_BYTES as u64) + 1);
+            let mut raw_bytes = Vec::new();
+            limited
+                .read_to_end(&mut raw_bytes)
+                .map_err(|e| ZkProverError::Compression(e.to_string()))?;
+            if raw_bytes.len() > MAX_ZK_PROOF_DECOMPRESSED_BYTES {
+                return Err(ZkProverError::Verification(
+                    "decompressed zk epoch proof exceeds 8 MiB limit".into(),
+                ));
+            }
 
-        let (stark_proof, rem) = postcard::take_from_bytes::<Proof<StarkCfg>>(&raw_bytes)
-            .map_err(|e| ZkProverError::Serialization(e.to_string()))?;
-        if !rem.is_empty() {
-            return Err(ZkProverError::Serialization(
-                "trailing bytes in serialized Plonky3 epoch proof".into(),
-            ));
-        }
+            let (stark_proof, rem) = postcard::take_from_bytes::<Proof<StarkCfg>>(&raw_bytes)
+                .map_err(|e| ZkProverError::Serialization(e.to_string()))?;
+            if !rem.is_empty() {
+                return Err(ZkProverError::Serialization(
+                    "trailing bytes in serialized Plonky3 epoch proof".into(),
+                ));
+            }
+            stark_proof
+        };
         let public_values = epoch_public_inputs_to_field_elements(&proof.public_inputs)?;
         let config = build_stark_config();
 
-        verify(&config, &QtreexoEpochStateAir, &stark_proof, &public_values)
+        tracing::info_span!("zk.epoch.stark_verify", trace_rows = proof.trace_rows)
+            .in_scope(|| verify(&config, &QtreexoEpochStateAir, &stark_proof, &public_values))
             .map_err(|e| ZkProverError::Verification(format!("{e:?}")))
     }
 }

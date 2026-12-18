@@ -1,3 +1,4 @@
+use crate::ports::zk_prover::ZkProverError;
 use axum::{
     Router,
     extract::State,
@@ -5,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter};
+use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, UpDownCounter};
 use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::{
     SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState, TracerProvider as _,
@@ -25,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -85,6 +87,126 @@ impl TelemetryConfig {
     }
 }
 
+/// Histogram buckets (seconds) for sub-second operations: verification, accumulator apply, actor commands.
+const FAST_OP_BUCKETS_SECS: [f64; 14] = [
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+/// Histogram buckets (seconds) for queueing behind the single-flight proving gate.
+const GATE_WAIT_BUCKETS_SECS: [f64; 12] = [
+    0.01, 0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+];
+/// Histogram buckets for STARK trace heights (`2^k` rows).
+const TRACE_ROWS_BUCKETS: [f64; 9] = [
+    16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0,
+];
+
+/// Closed set of proof kinds used as a low-cardinality Prometheus label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZkKind {
+    Block,
+    Epoch,
+    PreAnchor,
+}
+
+impl ZkKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Epoch => "epoch",
+            Self::PreAnchor => "pre_anchor",
+        }
+    }
+}
+
+/// Closed set of outcomes used as a low-cardinality Prometheus label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZkResult {
+    Generated,
+    CacheHit,
+    Valid,
+    Invalid,
+    Error,
+}
+
+impl ZkResult {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generated => "generated",
+            Self::CacheHit => "cache_hit",
+            Self::Valid => "valid",
+            Self::Invalid => "invalid",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Closed set of failure reasons, one per `ZkProverError` variant (never client-controlled text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZkReason {
+    InvalidWitness,
+    Proving,
+    Verification,
+    Serialization,
+    Compression,
+    NotConfigured,
+    BlockNotFound,
+}
+
+impl ZkReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidWitness => "invalid_witness",
+            Self::Proving => "proving",
+            Self::Verification => "verification",
+            Self::Serialization => "serialization",
+            Self::Compression => "compression",
+            Self::NotConfigured => "not_configured",
+            Self::BlockNotFound => "block_not_found",
+        }
+    }
+
+    pub fn from_error(err: &ZkProverError) -> Self {
+        match err {
+            ZkProverError::NotConfigured(_) => Self::NotConfigured,
+            ZkProverError::BlockNotFound(_) => Self::BlockNotFound,
+            ZkProverError::InvalidWitness(_) => Self::InvalidWitness,
+            ZkProverError::Proving(_) => Self::Proving,
+            ZkProverError::Verification(_) => Self::Verification,
+            ZkProverError::Serialization(_) => Self::Serialization,
+            ZkProverError::Compression(_) => Self::Compression,
+        }
+    }
+
+    /// Classifies a verification failure: malformed or forged proofs are `invalid`,
+    /// everything else (e.g. prover not configured) is an internal `error`.
+    pub fn verification_outcome(err: &ZkProverError) -> (ZkResult, Self) {
+        let reason = Self::from_error(err);
+        let result = match reason {
+            Self::Verification | Self::Serialization | Self::Compression | Self::InvalidWitness => {
+                ZkResult::Invalid
+            }
+            _ => ZkResult::Error,
+        };
+        (result, reason)
+    }
+}
+
+/// Closed set of Bitcoin L1 anchor formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorFormat {
+    Qtrx,
+    Qtrz,
+}
+
+impl AnchorFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qtrx => "qtrx",
+            Self::Qtrz => "qtrz",
+        }
+    }
+}
+
 /// Centralized OpenTelemetry metric instruments exported via both OTLP and Prometheus `/metrics`.
 ///
 /// Note on naming: OpenTelemetry metric names use dot-separated identifiers without `_total`;
@@ -116,6 +238,22 @@ pub struct QtreexoMetrics {
     zk_epoch_prove_duration_seconds: Histogram<f64>,
     zk_epoch_proof_bytes: Gauge<u64>,
     zk_accumulator_leaves: Gauge<u64>,
+    zk_proofs_total: Counter<u64>,
+    zk_verifications_total: Counter<u64>,
+    zk_verification_duration_seconds: Histogram<f64>,
+    zk_gate_wait_seconds: Histogram<f64>,
+    zk_gate_waiters: UpDownCounter<i64>,
+    zk_prover_inflight: UpDownCounter<i64>,
+    zk_last_proven_height: Gauge<u64>,
+    zk_worker_lagged_total: Counter<u64>,
+    zk_trace_rows: Histogram<u64>,
+    zk_accumulator_live_utxos: Gauge<u64>,
+    zk_accumulator_apply_duration_seconds: Histogram<f64>,
+    zk_checkpoint_bytes: Gauge<u64>,
+    l1_anchors_total: Counter<u64>,
+    actor_command_duration_seconds: Histogram<f64>,
+    zk_last_proven_block: Arc<AtomicU64>,
+    zk_last_proven_epoch: Arc<AtomicU64>,
 }
 
 impl QtreexoMetrics {
@@ -223,6 +361,73 @@ impl QtreexoMetrics {
                 .u64_gauge("qtreexo.zk.accumulator.leaves")
                 .with_description("Monotonic leaf count in the dual Poseidon2 UTXO Merkle accumulator")
                 .build(),
+            zk_proofs_total: meter
+                .u64_counter("qtreexo.zk.proofs")
+                .with_description("ZK-STARK proof requests by kind and result (generated, cache_hit, error)")
+                .build(),
+            zk_verifications_total: meter
+                .u64_counter("qtreexo.zk.verifications")
+                .with_description("ZK-STARK verifications by kind and result (valid, invalid, error)")
+                .build(),
+            zk_verification_duration_seconds: meter
+                .f64_histogram("qtreexo.zk.verification.duration")
+                .with_unit("s")
+                .with_description("ZK-STARK verification latency by kind")
+                .with_boundaries(FAST_OP_BUCKETS_SECS.to_vec())
+                .build(),
+            zk_gate_wait_seconds: meter
+                .f64_histogram("qtreexo.zk.gate.wait")
+                .with_unit("s")
+                .with_description("Time spent queued behind the single-flight proving gate")
+                .with_boundaries(GATE_WAIT_BUCKETS_SECS.to_vec())
+                .build(),
+            zk_gate_waiters: meter
+                .i64_up_down_counter("qtreexo.zk.gate.waiters")
+                .with_description("Requests currently queued behind the single-flight proving gate")
+                .build(),
+            zk_prover_inflight: meter
+                .i64_up_down_counter("qtreexo.zk.prover.inflight")
+                .with_description("Plonky3 proofs currently executing on the blocking pool")
+                .build(),
+            zk_last_proven_height: meter
+                .u64_gauge("qtreexo.zk.last_proven_height")
+                .with_description("Highest L2 height covered by a generated ZK-STARK proof, by kind")
+                .build(),
+            zk_worker_lagged_total: meter
+                .u64_counter("qtreexo.zk.worker.lagged")
+                .with_description("Times the ZK prover worker lagged behind node events")
+                .build(),
+            zk_trace_rows: meter
+                .u64_histogram("qtreexo.zk.trace.rows")
+                .with_description("STARK execution trace height (rows) by kind")
+                .with_boundaries(TRACE_ROWS_BUCKETS.to_vec())
+                .build(),
+            zk_accumulator_live_utxos: meter
+                .u64_gauge("qtreexo.zk.accumulator.live.utxos")
+                .with_description("Live (unspent) UTXOs tracked by the Poseidon2 accumulator")
+                .build(),
+            zk_accumulator_apply_duration_seconds: meter
+                .f64_histogram("qtreexo.zk.accumulator.apply.duration")
+                .with_unit("s")
+                .with_description("Per-block Poseidon2UtxoTree apply latency")
+                .with_boundaries(FAST_OP_BUCKETS_SECS.to_vec())
+                .build(),
+            zk_checkpoint_bytes: meter
+                .u64_gauge("qtreexo.zk.checkpoint.bytes")
+                .with_description("Compressed size of the latest Poseidon2UtxoTree checkpoint")
+                .build(),
+            l1_anchors_total: meter
+                .u64_counter("qtreexo.l1.anchors")
+                .with_description("Bitcoin L1 anchor commitments built by format and result")
+                .build(),
+            actor_command_duration_seconds: meter
+                .f64_histogram("qtreexo.actor.command.duration")
+                .with_unit("s")
+                .with_description("Time each command occupies the single NodeActor thread")
+                .with_boundaries(FAST_OP_BUCKETS_SECS.to_vec())
+                .build(),
+            zk_last_proven_block: Arc::new(AtomicU64::new(0)),
+            zk_last_proven_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -379,6 +584,118 @@ impl QtreexoMetrics {
 
     pub fn set_zk_accumulator_leaves(&self, leaves: u64) {
         self.zk_accumulator_leaves.record(leaves, &[]);
+    }
+
+    pub fn record_zk_proof(&self, kind: ZkKind, result: ZkResult, reason: Option<ZkReason>) {
+        let mut attrs = vec![
+            KeyValue::new("kind", kind.as_str()),
+            KeyValue::new("result", result.as_str()),
+        ];
+        if let Some(r) = reason {
+            attrs.push(KeyValue::new("reason", r.as_str()));
+        }
+        self.zk_proofs_total.add(1, &attrs);
+    }
+
+    pub fn record_zk_verification(
+        &self,
+        kind: ZkKind,
+        result: ZkResult,
+        reason: Option<ZkReason>,
+        secs: f64,
+    ) {
+        let mut attrs = vec![
+            KeyValue::new("kind", kind.as_str()),
+            KeyValue::new("result", result.as_str()),
+        ];
+        if let Some(r) = reason {
+            attrs.push(KeyValue::new("reason", r.as_str()));
+        }
+        self.zk_verifications_total.add(1, &attrs);
+        self.zk_verification_duration_seconds
+            .record(secs, &[KeyValue::new("kind", kind.as_str())]);
+    }
+
+    pub fn record_zk_gate_wait(&self, kind: ZkKind, secs: f64) {
+        self.zk_gate_wait_seconds
+            .record(secs, &[KeyValue::new("kind", kind.as_str())]);
+    }
+
+    pub fn add_zk_gate_waiters(&self, delta: i64) {
+        self.zk_gate_waiters.add(delta, &[]);
+    }
+
+    pub fn add_zk_prover_inflight(&self, kind: ZkKind, delta: i64) {
+        self.zk_prover_inflight
+            .add(delta, &[KeyValue::new("kind", kind.as_str())]);
+    }
+
+    fn last_proven_slot(&self, kind: ZkKind) -> Option<&Arc<AtomicU64>> {
+        match kind {
+            ZkKind::Block => Some(&self.zk_last_proven_block),
+            ZkKind::Epoch => Some(&self.zk_last_proven_epoch),
+            ZkKind::PreAnchor => None,
+        }
+    }
+
+    /// Records the highest L2 height covered by a proof of `kind` (monotonic until a rollback clamps it).
+    pub fn set_zk_last_proven_height(&self, kind: ZkKind, height: u64) {
+        let Some(slot) = self.last_proven_slot(kind) else {
+            return;
+        };
+        let prev = slot.fetch_max(height, Ordering::Relaxed);
+        self.zk_last_proven_height
+            .record(prev.max(height), &[KeyValue::new("kind", kind.as_str())]);
+    }
+
+    /// Lowers the last-proven heights after a reorg so `chain_height - last_proven_height` never goes negative.
+    pub fn clamp_zk_last_proven_height(&self, max_height: u64) {
+        for kind in [ZkKind::Block, ZkKind::Epoch] {
+            let Some(slot) = self.last_proven_slot(kind) else {
+                continue;
+            };
+            let prev = slot.fetch_min(max_height, Ordering::Relaxed);
+            if prev > max_height {
+                self.zk_last_proven_height
+                    .record(max_height, &[KeyValue::new("kind", kind.as_str())]);
+            }
+        }
+    }
+
+    pub fn record_zk_worker_lagged(&self) {
+        self.zk_worker_lagged_total.add(1, &[]);
+    }
+
+    pub fn record_zk_trace_rows(&self, kind: ZkKind, rows: u64) {
+        self.zk_trace_rows
+            .record(rows, &[KeyValue::new("kind", kind.as_str())]);
+    }
+
+    pub fn set_zk_accumulator_live_utxos(&self, live: u64) {
+        self.zk_accumulator_live_utxos.record(live, &[]);
+    }
+
+    pub fn record_zk_accumulator_apply(&self, secs: f64) {
+        self.zk_accumulator_apply_duration_seconds.record(secs, &[]);
+    }
+
+    pub fn set_zk_checkpoint_bytes(&self, bytes: u64) {
+        self.zk_checkpoint_bytes.record(bytes, &[]);
+    }
+
+    pub fn record_l1_anchor(&self, format: AnchorFormat, ok: bool) {
+        self.l1_anchors_total.add(
+            1,
+            &[
+                KeyValue::new("format", format.as_str()),
+                KeyValue::new("result", if ok { "ok" } else { "error" }),
+            ],
+        );
+    }
+
+    pub fn record_actor_command(&self, command: &'static str, secs: f64) {
+        self.actor_command_duration_seconds
+            .record(secs, &[KeyValue::new("command", command)]);
     }
 }
 
@@ -627,6 +944,12 @@ impl WireTraceContext {
 
     /// Reconstructs a remote OpenTelemetry `Context` to attach as parent of an incoming P2P span.
     pub fn to_remote_context(self) -> Option<Context> {
+        self.to_span_context()
+            .map(|sc| Context::new().with_remote_span_context(sc))
+    }
+
+    /// Rebuilds the remote `SpanContext`, usable as a parent or as a span *link*.
+    pub fn to_span_context(self) -> Option<SpanContext> {
         let sc = SpanContext::new(
             TraceId::from_bytes(self.trace_id),
             SpanId::from_bytes(self.span_id),
@@ -637,7 +960,7 @@ impl WireTraceContext {
         if !sc.is_valid() {
             return None;
         }
-        Some(Context::new().with_remote_span_context(sc))
+        Some(sc)
     }
 }
 

@@ -197,6 +197,8 @@ pub fn fold_io_block_end(
 pub fn compute_stateless_epoch_io_commitment(
     packages: &[BlockPackage],
 ) -> Result<[u32; 8], ZkProverError> {
+    let _span =
+        tracing::info_span!("zk.stateless.io_commitment", blocks = packages.len()).entered();
     if packages.is_empty() || packages.len() > MAX_ZK_EPOCH_BLOCKS {
         return Err(ZkProverError::InvalidWitness(format!(
             "epoch package count {} must be in 1..={MAX_ZK_EPOCH_BLOCKS}",
@@ -553,6 +555,11 @@ impl Poseidon2UtxoTree {
 
     /// Applies one committed [`BlockPackage`] without retaining per-step Merkle witnesses (fast replay).
     pub fn apply_block_fast(&mut self, pkg: &BlockPackage) -> Result<ZkAccumulatorState, ZkProverError> {
+        let _span = tracing::debug_span!(
+            "zk.accumulator.apply_block",
+            height = pkg.block.header.height
+        )
+        .entered();
         let _ = self.apply_block_for_witness(pkg, &mut [0u32; 8])?;
         Ok(self.state())
     }
@@ -811,6 +818,13 @@ impl Poseidon2UtxoTree {
             )));
         }
 
+        let _span = tracing::info_span!(
+            "zk.accumulator.extract_witness",
+            blocks = packages.len(),
+            start_height = packages[0].block.header.height,
+            end_height = packages[packages.len() - 1].block.header.height
+        )
+        .entered();
         let prev_zk_state = self.state();
         let mut io_acc = [0u32; 8];
         let mut blocks = Vec::with_capacity(packages.len());
@@ -886,6 +900,7 @@ impl Poseidon2UtxoTree {
 
     /// Serializes and zstd-compresses the sparse tree for `ZK_TREE_CHECKPOINTS_TABLE`.
     pub fn to_compressed_bytes(&self) -> Result<Vec<u8>, ZkProverError> {
+        let _span = tracing::debug_span!("zk.accumulator.checkpoint_encode").entered();
         let mut nodes: Vec<_> = self.nodes.iter().map(|(&k, &v)| (k, v)).collect();
         nodes.sort_by_key(|&(k, _)| k);
         let mut live_positions: Vec<_> = self
@@ -908,6 +923,11 @@ impl Poseidon2UtxoTree {
 
     /// Reconstructs a `Poseidon2UtxoTree` from a zstd-compressed checkpoint (with anti-zip-bomb limit).
     pub fn from_compressed_bytes(bytes: &[u8]) -> Result<Self, ZkProverError> {
+        let _span = tracing::debug_span!(
+            "zk.accumulator.checkpoint_decode",
+            compressed_bytes = bytes.len()
+        )
+        .entered();
         if bytes.is_empty() {
             return Ok(Self::new());
         }

@@ -3,7 +3,9 @@ use crate::adapters::l1_settlement::StaticL1Settlement;
 use crate::adapters::mempool::{
     CompactBlockReconstruction, Mempool, MempoolConfig, MempoolError, MempoolSummary,
 };
-use crate::adapters::observability::{QtreexoMetrics, WireTraceContext};
+use crate::adapters::observability::{
+    AnchorFormat, QtreexoMetrics, WireTraceContext, ZkKind, ZkReason, ZkResult,
+};
 use crate::adapters::plonky3_prover::{Plonky3BlockProver, extract_verified_block_witness};
 use crate::adapters::poseidon2_accumulator::{
     Poseidon2UtxoTree, compute_stateless_epoch_io_commitment,
@@ -41,6 +43,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 #[derive(Debug, Error)]
 pub enum NodeError {
@@ -150,7 +154,13 @@ pub enum NodeEvent {
     NewTransaction(Transaction, Option<WireTraceContext>),
     NewBlockPackage(BlockPackage, Option<WireTraceContext>),
     /// Emitted for every committed block (local BFT, CompactBlock, or Sync) so BFT drivers advance reliably.
-    BlockCommitted { height: u64, tip_hash: Hash256 },
+    ///
+    /// `trace_ctx` carries the committing span so asynchronous ZK workers can link back to it.
+    BlockCommitted {
+        height: u64,
+        tip_hash: Hash256,
+        trace_ctx: Option<WireTraceContext>,
+    },
 }
 
 /// Outcome of applying a compact block received over P2P.
@@ -296,6 +306,92 @@ enum NodeCommand {
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+}
+
+impl NodeCommand {
+    /// Closed-set label (bounded Prometheus cardinality) for actor command timing.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::GetStatus { .. } => "get_status",
+            Self::GetBlockPackage { .. } => "get_block_package",
+            Self::GetBlockByHash { .. } => "get_block_by_hash",
+            Self::GetBlocksFrom { .. } => "get_blocks_from",
+            Self::GetBalance { .. } => "get_balance",
+            Self::GetMempoolInfo { .. } => "get_mempool_info",
+            Self::SubmitTransaction { .. } => "submit_transaction",
+            Self::BuildAndSubmitPayment { .. } => "build_and_submit_payment",
+            Self::BuildAndSubmitPegOut { .. } => "build_and_submit_pegout",
+            Self::ListPegOuts { .. } => "list_pegouts",
+            Self::GetPegOutProof { .. } => "get_pegout_proof",
+            Self::BuildAnchorCommitment { .. } => "build_anchor_commitment",
+            Self::PublishL1Anchor { .. } => "publish_l1_anchor",
+            Self::ListL1Anchors { .. } => "list_l1_anchors",
+            Self::ApplyBlockPackage { .. } => "apply_block_package",
+            Self::ApplyCompactBlock { .. } => "apply_compact_block",
+            Self::CompletePendingCompactBlock { .. } => "complete_pending_compact_block",
+            Self::ProduceBlock { .. } => "produce_block",
+            Self::BuildCandidatePackage { .. } => "build_candidate_package",
+            Self::ValidateCandidatePackage { .. } => "validate_candidate_package",
+            Self::CommitBftBlock { .. } => "commit_bft_block",
+            Self::RollbackTip { .. } => "rollback_tip",
+            Self::GetZkProof { .. } => "get_zk_proof",
+            Self::SaveZkProof { .. } => "save_zk_proof",
+            Self::GetZkStateRoot { .. } => "get_zk_state_root",
+            Self::BuildZkEpochWitness { .. } => "build_zk_epoch_witness",
+            Self::GetZkEpochProof { .. } => "get_zk_epoch_proof",
+            Self::SaveZkEpochProof { .. } => "save_zk_epoch_proof",
+            Self::Shutdown { .. } => "shutdown",
+        }
+    }
+
+    /// Commands that can occupy the actor thread for long (ZK witness/verification work).
+    fn is_zk_heavy(&self) -> bool {
+        matches!(
+            self,
+            Self::BuildAnchorCommitment { .. }
+                | Self::PublishL1Anchor { .. }
+                | Self::GetZkStateRoot { .. }
+                | Self::BuildZkEpochWitness { .. }
+                | Self::SaveZkEpochProof { .. }
+        )
+    }
+}
+
+/// RAII guard keeping `qtreexo_zk_gate_waiters` exact even if the awaiting future is cancelled.
+struct GateWaiterGuard {
+    metrics: Arc<QtreexoMetrics>,
+}
+
+impl GateWaiterGuard {
+    fn new(metrics: Arc<QtreexoMetrics>) -> Self {
+        metrics.add_zk_gate_waiters(1);
+        Self { metrics }
+    }
+}
+
+impl Drop for GateWaiterGuard {
+    fn drop(&mut self) {
+        self.metrics.add_zk_gate_waiters(-1);
+    }
+}
+
+/// RAII guard keeping `qtreexo_zk_prover_inflight` exact on every exit path.
+struct ProverInflightGuard {
+    metrics: Arc<QtreexoMetrics>,
+    kind: ZkKind,
+}
+
+impl ProverInflightGuard {
+    fn new(metrics: Arc<QtreexoMetrics>, kind: ZkKind) -> Self {
+        metrics.add_zk_prover_inflight(kind, 1);
+        Self { metrics, kind }
+    }
+}
+
+impl Drop for ProverInflightGuard {
+    fn drop(&mut self) {
+        self.metrics.add_zk_prover_inflight(self.kind, -1);
+    }
 }
 
 struct TracedCommand {
@@ -607,8 +703,95 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
+    /// Acquires the single-flight proving gate while tracking queue depth and wait time.
+    async fn acquire_zk_gate(
+        &self,
+        kind: ZkKind,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, NodeError> {
+        let waiter = GateWaiterGuard::new(self.metrics.clone());
+        let started = Instant::now();
+        let permit = self
+            .zk_prove_gate
+            .acquire()
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+        drop(waiter);
+        self.metrics
+            .record_zk_gate_wait(kind, started.elapsed().as_secs_f64());
+        Ok(permit)
+    }
+
+    fn note_zk_cache_hit(&self, kind: ZkKind, covered_height: u64) {
+        self.metrics.record_zk_proof(kind, ZkResult::CacheHit, None);
+        self.metrics.set_zk_last_proven_height(kind, covered_height);
+    }
+
+    fn note_zk_proof_error(&self, kind: ZkKind, err: &NodeError) {
+        let reason = match err {
+            NodeError::ZkProver(z) => Some(ZkReason::from_error(z)),
+            _ => None,
+        };
+        self.metrics.record_zk_proof(kind, ZkResult::Error, reason);
+        tracing::debug!(error = %err, kind = kind.as_str(), "zk proof request failed");
+    }
+
+    /// Runs a CPU-bound verification on the blocking pool, preserving the current span and
+    /// recording `valid` / `invalid` / `error` outcomes (including failures).
+    async fn run_zk_verification<F>(&self, kind: ZkKind, job: F) -> Result<(), NodeError>
+    where
+        F: FnOnce() -> Result<(), ZkProverError> + Send + 'static,
+    {
+        let blocking_span = tracing::Span::current();
+        let started = Instant::now();
+        let joined = tokio::task::spawn_blocking(move || blocking_span.in_scope(job)).await;
+        let res = match joined {
+            Ok(r) => r,
+            Err(e) => Err(ZkProverError::Proving(format!(
+                "verifier worker failed: {e}"
+            ))),
+        };
+        let secs = started.elapsed().as_secs_f64();
+        match res {
+            Ok(()) => {
+                self.metrics
+                    .record_zk_verification(kind, ZkResult::Valid, None, secs);
+                self.metrics.record_zk_verify(secs);
+                Ok(())
+            }
+            Err(e) => {
+                let (result, reason) = ZkReason::verification_outcome(&e);
+                self.metrics
+                    .record_zk_verification(kind, result, Some(reason), secs);
+                tracing::debug!(error = %e, kind = kind.as_str(), "zk verification rejected");
+                Err(e.into())
+            }
+        }
+    }
+
     /// Generates (or loads cached) Plonky3 STARK validity proof for `height` on a blocking worker pool.
     pub async fn prove_block_at_height(&self, height: u64) -> Result<ZkBlockProof, NodeError> {
+        let span = tracing::info_span!(
+            "zk.block.prove",
+            height,
+            cache_hit = tracing::field::Empty,
+            trace_rows = tracing::field::Empty,
+            proof_bytes = tracing::field::Empty
+        );
+        let res = self
+            .prove_block_inner(height, &span)
+            .instrument(span.clone())
+            .await;
+        if let Err(ref e) = res {
+            self.note_zk_proof_error(ZkKind::Block, e);
+        }
+        res
+    }
+
+    async fn prove_block_inner(
+        &self,
+        height: u64,
+        span: &tracing::Span,
+    ) -> Result<ZkBlockProof, NodeError> {
         if height == 0 {
             return Err(ZkProverError::InvalidWitness(
                 "cannot prove genesis block (height 0)".into(),
@@ -629,37 +812,49 @@ impl NodeHandle {
         if let Some(existing) = self.get_zk_proof(height).await?
             && existing.public_inputs.block_hash == expected_hash
         {
+            span.record("cache_hit", true);
+            self.note_zk_cache_hit(ZkKind::Block, height);
             return Ok(existing);
         }
         let prover = self.zk_prover.clone().ok_or(ZkProverError::NotConfigured(
             "pass --zk-prover to enable Plonky3 STARK proving",
         ))?;
 
-        let _permit = self
-            .zk_prove_gate
-            .acquire()
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        let _permit = self.acquire_zk_gate(ZkKind::Block).await?;
 
         // Re-check persisted cache inside the single-flight gate to coalesce concurrent callers.
         if let Some(existing) = self.get_zk_proof(height).await?
             && existing.public_inputs.block_hash == expected_hash
         {
+            span.record("cache_hit", true);
+            self.note_zk_cache_hit(ZkKind::Block, height);
             return Ok(existing);
         }
+        span.record("cache_hit", false);
 
+        let _inflight = ProverInflightGuard::new(self.metrics.clone(), ZkKind::Block);
+        let blocking_span = tracing::Span::current();
         let start = Instant::now();
         let proof = tokio::task::spawn_blocking(move || {
-            let witness = extract_verified_block_witness(&pkg)?;
-            prover.prove_block(&witness)
+            blocking_span.in_scope(|| {
+                let witness = extract_verified_block_witness(&pkg)?;
+                prover.prove_block(&witness)
+            })
         })
         .await
         .map_err(|e| ZkProverError::Proving(format!("prover worker failed: {e}")))??;
 
         let elapsed = start.elapsed().as_secs_f64();
+        span.record("trace_rows", u64::from(proof.trace_rows));
+        span.record("proof_bytes", proof.proof_bytes.len() as u64);
         self.metrics
             .record_zk_prove(elapsed, proof.proof_bytes.len() as u64);
+        self.metrics
+            .record_zk_proof(ZkKind::Block, ZkResult::Generated, None);
+        self.metrics
+            .record_zk_trace_rows(ZkKind::Block, u64::from(proof.trace_rows));
         self.save_zk_proof(height, proof.clone()).await?;
+        self.metrics.set_zk_last_proven_height(ZkKind::Block, height);
         Ok(proof)
     }
 
@@ -669,12 +864,10 @@ impl NodeHandle {
             .zk_prover
             .clone()
             .unwrap_or_else(|| Arc::new(Plonky3BlockProver::new()));
-        let start = Instant::now();
-        tokio::task::spawn_blocking(move || prover.verify_block(&proof))
+        let span = tracing::info_span!("zk.block.verify", height = proof.public_inputs.height);
+        self.run_zk_verification(ZkKind::Block, move || prover.verify_block(&proof))
+            .instrument(span)
             .await
-            .map_err(|e| ZkProverError::Verification(format!("verifier worker failed: {e}")))??;
-        self.metrics.record_zk_verify(start.elapsed().as_secs_f64());
-        Ok(())
     }
 
     pub fn zk_epoch_blocks(&self) -> u64 {
@@ -719,6 +912,30 @@ impl NodeHandle {
         start_height: u64,
         end_height: u64,
     ) -> Result<ZkEpochProof, NodeError> {
+        let span = tracing::info_span!(
+            "zk.epoch.prove",
+            start_height,
+            end_height,
+            cache_hit = tracing::field::Empty,
+            trace_rows = tracing::field::Empty,
+            proof_bytes = tracing::field::Empty
+        );
+        let res = self
+            .prove_epoch_inner(start_height, end_height, &span)
+            .instrument(span.clone())
+            .await;
+        if let Err(ref e) = res {
+            self.note_zk_proof_error(ZkKind::Epoch, e);
+        }
+        res
+    }
+
+    async fn prove_epoch_inner(
+        &self,
+        start_height: u64,
+        end_height: u64,
+        span: &tracing::Span,
+    ) -> Result<ZkEpochProof, NodeError> {
         if start_height == 0 || end_height < start_height {
             return Err(ZkProverError::InvalidWitness(format!(
                 "invalid epoch range {start_height}..={end_height}"
@@ -741,6 +958,8 @@ impl NodeHandle {
         if let Some(existing) = self.get_zk_epoch_proof(start_height, end_height).await?
             && existing.public_inputs.last_block_hash == expected_last_hash
         {
+            span.record("cache_hit", true);
+            self.note_zk_cache_hit(ZkKind::Epoch, end_height);
             return Ok(existing);
         }
 
@@ -748,17 +967,16 @@ impl NodeHandle {
             "pass --zk-prover to enable Plonky3 STARK epoch proving",
         ))?;
 
-        let _permit = self
-            .zk_prove_gate
-            .acquire()
-            .await
-            .map_err(|_| NodeError::ActorClosed)?;
+        let _permit = self.acquire_zk_gate(ZkKind::Epoch).await?;
 
         if let Some(existing) = self.get_zk_epoch_proof(start_height, end_height).await?
             && existing.public_inputs.last_block_hash == expected_last_hash
         {
+            span.record("cache_hit", true);
+            self.note_zk_cache_hit(ZkKind::Epoch, end_height);
             return Ok(existing);
         }
+        span.record("cache_hit", false);
 
         let (reply, rx) = oneshot::channel();
         self.send_cmd(NodeCommand::BuildZkEpochWitness {
@@ -769,15 +987,27 @@ impl NodeHandle {
         .await?;
         let witness = rx.await.map_err(|_| NodeError::ActorClosed)??;
 
+        let _inflight = ProverInflightGuard::new(self.metrics.clone(), ZkKind::Epoch);
+        let blocking_span = tracing::Span::current();
         let start = Instant::now();
-        let proof = tokio::task::spawn_blocking(move || prover.prove_epoch(&witness))
-            .await
-            .map_err(|e| ZkProverError::Proving(format!("epoch prover worker failed: {e}")))??;
+        let proof = tokio::task::spawn_blocking(move || {
+            blocking_span.in_scope(|| prover.prove_epoch(&witness))
+        })
+        .await
+        .map_err(|e| ZkProverError::Proving(format!("epoch prover worker failed: {e}")))??;
 
         let elapsed = start.elapsed().as_secs_f64();
+        span.record("trace_rows", u64::from(proof.trace_rows));
+        span.record("proof_bytes", proof.proof_bytes.len() as u64);
         self.metrics
             .record_zk_epoch_prove(elapsed, proof.proof_bytes.len() as u64);
+        self.metrics
+            .record_zk_proof(ZkKind::Epoch, ZkResult::Generated, None);
+        self.metrics
+            .record_zk_trace_rows(ZkKind::Epoch, u64::from(proof.trace_rows));
         self.save_zk_epoch_proof(proof.clone()).await?;
+        self.metrics
+            .set_zk_last_proven_height(ZkKind::Epoch, end_height);
         Ok(proof)
     }
 
@@ -787,14 +1017,14 @@ impl NodeHandle {
             .zk_prover
             .clone()
             .unwrap_or_else(|| Arc::new(Plonky3BlockProver::new()));
-        let start = Instant::now();
-        tokio::task::spawn_blocking(move || prover.verify_epoch(&proof))
+        let span = tracing::info_span!(
+            "zk.epoch.verify",
+            start_height = proof.public_inputs.start_height,
+            end_height = proof.public_inputs.end_height
+        );
+        self.run_zk_verification(ZkKind::Epoch, move || prover.verify_epoch(&proof))
+            .instrument(span)
             .await
-            .map_err(|e| {
-                ZkProverError::Verification(format!("epoch verifier worker failed: {e}"))
-            })??;
-        self.metrics.record_zk_verify(start.elapsed().as_secs_f64());
-        Ok(())
     }
 
     /// Gracefully shuts down the `NodeActor` thread and waits until `redb` lock is released.
@@ -849,6 +1079,8 @@ impl NodeActor {
         if let Some(ref zk_tree) = self.zk_tree {
             self.metrics
                 .set_zk_accumulator_leaves(zk_tree.next_leaf_index());
+            self.metrics
+                .set_zk_accumulator_live_utxos(zk_tree.live_utxo_count() as u64);
         }
     }
 
@@ -1312,10 +1544,21 @@ impl NodeActor {
             .collect();
         let pegout_merkle_root = compute_pegout_merkle_root(&block_pegouts);
 
-        let zk_anchor = if let Some(epoch_proof) =
-            self.store.find_zk_epoch_proof_ending_at(target_h)?
-        {
+        let pre_anchor_span = tracing::info_span!(
+            "zk.l1.pre_anchor_verify",
+            l2_height = target_h,
+            epoch_start_height = tracing::field::Empty,
+            epoch_end_height = tracing::field::Empty
+        );
+        let _pre_anchor_guard = pre_anchor_span.enter();
+        let pre_anchor_started = Instant::now();
+        let zk_res = (|| -> Result<Option<ZkL1AnchorExtension>, NodeError> {
+            Ok(if let Some(epoch_proof) =
+                self.store.find_zk_epoch_proof_ending_at(target_h)?
+            {
             let pis = &epoch_proof.public_inputs;
+            pre_anchor_span.record("epoch_start_height", pis.start_height);
+            pre_anchor_span.record("epoch_end_height", pis.end_height);
             if pis.start_height == 0 || pis.end_height != target_h || pis.start_height > target_h {
                 return Err(ZkProverError::InvalidWitness(
                     "persisted epoch proof range does not match anchor height".into(),
@@ -1361,8 +1604,51 @@ impl NodeActor {
                 new_next_leaf_index: pis.new_zk_state.next_leaf_index,
                 zk_proof_hash: epoch_proof.commitment_hash()?,
             })
-        } else {
-            None
+            } else {
+                None
+            })
+        })();
+        let pre_anchor_secs = pre_anchor_started.elapsed().as_secs_f64();
+        let zk_anchor = match zk_res {
+            Ok(Some(ext)) => {
+                self.metrics.record_zk_verification(
+                    ZkKind::PreAnchor,
+                    ZkResult::Valid,
+                    None,
+                    pre_anchor_secs,
+                );
+                self.metrics.record_l1_anchor(AnchorFormat::Qtrz, true);
+                tracing::info!(
+                    epoch_start_height = ext.epoch_start_height,
+                    new_next_leaf_index = ext.new_next_leaf_index,
+                    zk_proof_hash = %hex::encode(ext.zk_proof_hash),
+                    "verified epoch proof before L1 anchor; promoting to QTRZ"
+                );
+                Some(ext)
+            }
+            Ok(None) => {
+                self.metrics.record_l1_anchor(AnchorFormat::Qtrx, true);
+                tracing::debug!(l2_height = target_h, "no epoch proof ends here; QTRX anchor");
+                None
+            }
+            Err(e) => {
+                let (result, reason) = match &e {
+                    NodeError::ZkProver(z) => {
+                        let (r, why) = ZkReason::verification_outcome(z);
+                        (r, Some(why))
+                    }
+                    _ => (ZkResult::Error, None),
+                };
+                self.metrics.record_zk_verification(
+                    ZkKind::PreAnchor,
+                    result,
+                    reason,
+                    pre_anchor_secs,
+                );
+                self.metrics.record_l1_anchor(AnchorFormat::Qtrz, false);
+                tracing::warn!(error = %e, l2_height = target_h, "pre-anchor epoch proof check failed");
+                return Err(e);
+            }
         };
 
         Ok(L2AnchorCommitment {
@@ -1578,11 +1864,15 @@ impl NodeActor {
         }
 
         if let Some(ref mut zk_tree) = self.zk_tree {
+            let zk_started = Instant::now();
             let zk_state = zk_tree.apply_block_fast(&package)?;
+            self.metrics
+                .record_zk_accumulator_apply(zk_started.elapsed().as_secs_f64());
             self.store
                 .save_zk_state_root(transition.new_tip.height, &zk_state)?;
             if transition.new_tip.height.is_multiple_of(FOREST_CHECKPOINT_INTERVAL) {
                 let zk_cp = zk_tree.to_compressed_bytes()?;
+                self.metrics.set_zk_checkpoint_bytes(zk_cp.len() as u64);
                 self.store
                     .save_zk_tree_checkpoint(transition.new_tip.height, &zk_cp)?;
             }
@@ -1611,6 +1901,7 @@ impl NodeActor {
         let _ = self.events.send(NodeEvent::BlockCommitted {
             height: self.tip.height,
             tip_hash: self.tip.tip_hash,
+            trace_ctx: WireTraceContext::from_current_span(),
         });
 
         if broadcast {
@@ -1881,6 +2172,7 @@ impl NodeActor {
             self.zk_tree = Some(recover_zk_tree_at_height(&self.store, self.tip.height)?);
         }
 
+        self.metrics.clamp_zk_last_proven_height(self.tip.height);
         tracing::warn!(
             mode = self.mode_label(),
             height = self.tip.height,
@@ -1961,9 +2253,18 @@ fn recover_zk_tree_at_height(
     if target_height == 0 {
         return Ok(Poseidon2UtxoTree::new());
     }
+    let span = tracing::info_span!(
+        "zk.accumulator.recover",
+        target_height,
+        checkpoint_height = tracing::field::Empty,
+        replayed_blocks = tracing::field::Empty
+    );
+    let _guard = span.enter();
     let (cp_height, cp_bytes) = store
         .load_latest_zk_tree_checkpoint_at_or_below(target_height)?
         .unwrap_or((0, Vec::new()));
+    span.record("checkpoint_height", cp_height);
+    span.record("replayed_blocks", target_height.saturating_sub(cp_height));
     let mut tree = Poseidon2UtxoTree::from_compressed_bytes(&cp_bytes)?;
     for h in (cp_height + 1)..=target_height {
         let pkg = store
@@ -2007,59 +2308,27 @@ pub fn spawn_zk_prover_worker(handle: NodeHandle) -> ZkProverWorkerHandle {
                 }
                 ev = events_rx.recv() => {
                     match ev {
-                        Ok(NodeEvent::BlockCommitted { height, .. }) if height > 0 => {
-                            match handle.prove_block_at_height(height).await {
-                                Ok(proof) => tracing::info!(
-                                    height,
-                                    trace_rows = proof.trace_rows,
-                                    proof_bytes = proof.proof_bytes.len(),
-                                    proving_time_ms = proof.proving_time_ms,
-                                    "generated Plonky3 ZK-STARK block proof"
-                                ),
-                                Err(e) => tracing::warn!(
-                                    height,
-                                    error = %e,
-                                    "background Plonky3 ZK-STARK proving skipped"
-                                ),
+                        Ok(NodeEvent::BlockCommitted { height, trace_ctx, .. }) if height > 0 => {
+                            // Proving outlives the commit span: open a fresh trace and *link* to the commit.
+                            let job_span =
+                                tracing::info_span!(parent: None, "zk.worker.on_block_committed", height);
+                            if let Some(sc) = trace_ctx.and_then(WireTraceContext::to_span_context) {
+                                job_span.add_link(sc);
                             }
-                            let ep_len = handle.zk_epoch_blocks();
-                            if ep_len > 0 && height.is_multiple_of(ep_len) {
-                                let start_h = height - ep_len + 1;
-                                match handle.prove_epoch(start_h, height).await {
-                                    Ok(ep_proof) => tracing::info!(
-                                        start_height = start_h,
-                                        end_height = height,
-                                        trace_rows = ep_proof.trace_rows,
-                                        proof_bytes = ep_proof.proof_bytes.len(),
-                                        proving_time_ms = ep_proof.proving_time_ms,
-                                        "generated Plonky3 ZK-STARK multi-block epoch proof"
-                                    ),
-                                    Err(e) => tracing::warn!(
-                                        start_height = start_h,
-                                        end_height = height,
-                                        error = %e,
-                                        "background Plonky3 ZK-STARK epoch proving skipped"
-                                    ),
-                                }
-                            }
+                            zk_worker_prove_committed(&handle, height)
+                                .instrument(job_span)
+                                .await;
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            handle.metrics.record_zk_worker_lagged();
                             tracing::warn!(
                                 skipped,
                                 "zk prover worker lagged behind node events; catching up current tip"
                             );
-                            if let Ok(st) = handle.status().await
-                                && st.height > 0
-                            {
-                                let _ = handle.prove_block_at_height(st.height).await;
-                                let ep_len = handle.zk_epoch_blocks();
-                                if ep_len > 0 && st.height >= ep_len {
-                                    let end_h = (st.height / ep_len) * ep_len;
-                                    let start_h = end_h - ep_len + 1;
-                                    let _ = handle.prove_epoch(start_h, end_h).await;
-                                }
-                            }
+                            let catch_up_span =
+                                tracing::info_span!(parent: None, "zk.worker.catch_up", skipped);
+                            zk_worker_catch_up(&handle).instrument(catch_up_span).await;
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -2068,6 +2337,72 @@ pub fn spawn_zk_prover_worker(handle: NodeHandle) -> ZkProverWorkerHandle {
         }
     });
     ZkProverWorkerHandle { shutdown_tx }
+}
+
+async fn zk_worker_prove_committed(handle: &NodeHandle, height: u64) {
+    match handle.prove_block_at_height(height).await {
+        Ok(proof) => tracing::info!(
+            height,
+            trace_rows = proof.trace_rows,
+            proof_bytes = proof.proof_bytes.len(),
+            proving_time_ms = proof.proving_time_ms,
+            "generated Plonky3 ZK-STARK block proof"
+        ),
+        Err(e) => tracing::warn!(
+            height,
+            error = %e,
+            "background Plonky3 ZK-STARK proving skipped"
+        ),
+    }
+    let ep_len = handle.zk_epoch_blocks();
+    if ep_len > 0 && height.is_multiple_of(ep_len) {
+        let start_h = height - ep_len + 1;
+        match handle.prove_epoch(start_h, height).await {
+            Ok(ep_proof) => tracing::info!(
+                start_height = start_h,
+                end_height = height,
+                trace_rows = ep_proof.trace_rows,
+                proof_bytes = ep_proof.proof_bytes.len(),
+                proving_time_ms = ep_proof.proving_time_ms,
+                "generated Plonky3 ZK-STARK multi-block epoch proof"
+            ),
+            Err(e) => tracing::warn!(
+                start_height = start_h,
+                end_height = height,
+                error = %e,
+                "background Plonky3 ZK-STARK epoch proving skipped"
+            ),
+        }
+    }
+}
+
+async fn zk_worker_catch_up(handle: &NodeHandle) {
+    let st = match handle.status().await {
+        Ok(st) => st,
+        Err(e) => {
+            tracing::warn!(error = %e, "zk worker catch-up could not read node status");
+            return;
+        }
+    };
+    if st.height == 0 {
+        return;
+    }
+    if let Err(e) = handle.prove_block_at_height(st.height).await {
+        tracing::warn!(height = st.height, error = %e, "zk worker catch-up block proof failed");
+    }
+    let ep_len = handle.zk_epoch_blocks();
+    if ep_len > 0 && st.height >= ep_len {
+        let end_h = (st.height / ep_len) * ep_len;
+        let start_h = end_h - ep_len + 1;
+        if let Err(e) = handle.prove_epoch(start_h, end_h).await {
+            tracing::warn!(
+                start_height = start_h,
+                end_height = end_h,
+                error = %e,
+                "zk worker catch-up epoch proof failed"
+            );
+        }
+    }
 }
 
 /// Spawns the dedicated `NodeActor` thread isolating `!Send` Utreexo forest structures.
@@ -2137,7 +2472,19 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     let mut shutdown_reply = None;
                     while let Some(traced) = cmd_rx.blocking_recv() {
                         let _entered = traced.span.enter();
-                        if let Some(reply) = actor.handle_command(traced.cmd) {
+                        let label = traced.cmd.label();
+                        let cmd_span = if traced.cmd.is_zk_heavy() {
+                            tracing::info_span!("actor.command", command = label)
+                        } else {
+                            tracing::debug_span!("actor.command", command = label)
+                        };
+                        let _cmd_entered = cmd_span.enter();
+                        let cmd_started = Instant::now();
+                        let shutdown = actor.handle_command(traced.cmd);
+                        actor
+                            .metrics
+                            .record_actor_command(label, cmd_started.elapsed().as_secs_f64());
+                        if let Some(reply) = shutdown {
                             shutdown_reply = Some(reply);
                             break;
                         }

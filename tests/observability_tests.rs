@@ -1,25 +1,29 @@
 use blockchain::adapters::api_guard::{ApiGuard, ApiGuardConfig};
 use blockchain::adapters::grpc_api::proto::qtreexo_node_client::QtreexoNodeClient;
-use blockchain::adapters::grpc_api::proto::{GetStatusRequest, SubmitTransactionRequest};
+use blockchain::adapters::grpc_api::proto::{
+    GetEpochZkProofRequest, GetStatusRequest, SubmitTransactionRequest, VerifyEpochZkProofRequest,
+};
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
-use blockchain::adapters::node_actor::{NodeConfig, spawn_node_actor};
+use blockchain::adapters::node_actor::{NodeConfig, NodeHandle, spawn_node_actor, spawn_zk_prover_worker};
 use blockchain::adapters::observability::{
     QtreexoMetrics, WireTraceContext, render_prometheus_metrics, spawn_metrics_server,
 };
 use blockchain::adapters::p2p_network::{
     P2pConfig, TOPIC_TX, WireMessage, decode_wire_message, encode_wire_message, spawn_p2p,
 };
+use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::model::{
     CommitteeConfig, DEFAULT_CHAIN_ID, OutPoint, Transaction, TxOut, UtxoEntry,
 };
+use blockchain::ports::zk_prover::ZkEpochProof;
 use opentelemetry::global;
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
-use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
 use prometheus::Registry;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -1161,4 +1165,477 @@ async fn p2p_trace_propagation_disabled_by_default_ignores_remote_context() {
     bridge_handle.shutdown().await;
     let _ = mp_b.shutdown();
     let _ = mp_a.shutdown();
+}
+
+
+// ---------------------------------------------------------------------------
+// Marco 4C: ZK-STARK observability (traces, metrics, closed label sets)
+// ---------------------------------------------------------------------------
+
+fn prom_lines<'a>(prom: &'a str, metric: &str) -> Vec<&'a str> {
+    prom.lines()
+        .filter(|l| {
+            l.starts_with(metric) && l[metric.len()..].starts_with(['{', ' '])
+        })
+        .collect()
+}
+
+fn prom_has(prom: &str, metric: &str, labels: &[&str]) -> bool {
+    prom_lines(prom, metric)
+        .iter()
+        .any(|l| labels.iter().all(|lbl| l.contains(lbl)))
+}
+
+fn prom_value(prom: &str, metric: &str, labels: &[&str]) -> Option<f64> {
+    prom_lines(prom, metric)
+        .into_iter()
+        .find(|l| labels.iter().all(|lbl| l.contains(lbl)))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.trim().parse::<f64>().ok())
+}
+
+async fn wait_for_prom_value(
+    reg: &Registry,
+    metric: &str,
+    labels: &[&str],
+    expected: f64,
+) -> String {
+    for _ in 0..200 {
+        let prom = render_prometheus_metrics(reg).expect("render prometheus");
+        if prom_value(&prom, metric, labels) == Some(expected) {
+            return prom;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let prom = render_prometheus_metrics(reg).expect("render prometheus");
+    panic!("timed out waiting for {metric}{labels:?} == {expected}\n{prom}");
+}
+
+async fn wait_for_epoch_proof(handle: &NodeHandle, start: u64, end: u64) -> ZkEpochProof {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Some(p) = handle
+            .get_zk_epoch_proof(start, end)
+            .await
+            .expect("get epoch proof")
+        {
+            return p;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for background epoch proof {start}..={end}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn spans_in_trace<'a>(spans: &'a [SpanData], trace_id: &str) -> Vec<&'a SpanData> {
+    spans
+        .iter()
+        .filter(|s| s.span_context.trace_id().to_string() == trace_id)
+        .collect()
+}
+
+fn zk_test_config(
+    db: &TempDb,
+    committee: CommitteeConfig,
+    metrics: Arc<QtreexoMetrics>,
+    epoch_blocks: u64,
+) -> NodeConfig {
+    let mut cfg = NodeConfig::bridge(&db.path);
+    cfg.committee = Some(committee);
+    cfg.metrics = metrics;
+    cfg.zk_prover = Some(Arc::new(Plonky3BlockProver::new()));
+    cfg.zk_epoch_blocks = epoch_blocks;
+    cfg
+}
+
+#[tokio::test]
+async fn zk_trace_context_survives_spawn_blocking_on_rest() {
+    let (exporter, tracer_provider) = test_tracer();
+    let db = TempDb::new("zk_trace_rest");
+    let (committee, voters) = build_bft_committee();
+    let (_, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
+    let alice_hash = alice_pk.to_pubkey_hash();
+
+    let (_reg, meter_provider, metrics) = isolated_prometheus_metrics();
+    let handle =
+        spawn_node_actor(zk_test_config(&db, committee, metrics.clone(), 64)).expect("spawn bridge");
+    handle
+        .produce_block(Some(alice_hash), vec![], voters, [0u8; 32], 100)
+        .await
+        .expect("produce block 1");
+
+    let rpc = spawn_rpc_server(
+        "127.0.0.1:0".parse().expect("addr"),
+        RpcState {
+            handle: handle.clone(),
+            kem_keypair: None,
+            api_guard: None,
+            metrics,
+            prometheus_registry: None,
+        },
+    )
+    .await
+    .expect("spawn rpc");
+
+    let trace_id = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+    let tp = format!("00-{trace_id}-5a5a5a5a5a5a5a5a-01");
+    let (status, _, body) = http_request_with_headers(
+        rpc.local_addr,
+        "POST",
+        "/blocks/1/zk-proof",
+        &[("traceparent", &tp)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected POST /blocks/1/zk-proof: {body}");
+
+    tracer_provider.force_flush().expect("flush traces");
+    let spans = exporter.get_finished_spans().expect("finished spans");
+    let in_trace = spans_in_trace(&spans, trace_id);
+
+    for name in [
+        "rest.request",
+        "zk.block.prove",
+        "zk.block.build_trace",
+        "zk.block.stark_prove",
+        "zk.block.compress_zstd",
+        "zk.block.verify",
+        "zk.block.decompress_zstd",
+        "zk.block.stark_verify",
+    ] {
+        assert!(
+            in_trace.iter().any(|s| s.name == name),
+            "expected span {name} under REST trace {trace_id}; got {:?}",
+            in_trace.iter().map(|s| s.name.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    // Parent/child relationship must be preserved across tokio::task::spawn_blocking.
+    let prove = in_trace
+        .iter()
+        .find(|s| s.name == "zk.block.prove")
+        .expect("prove span");
+    let stark = in_trace
+        .iter()
+        .find(|s| s.name == "zk.block.stark_prove")
+        .expect("stark_prove span");
+    assert_eq!(
+        stark.parent_span_id,
+        prove.span_context.span_id(),
+        "stark_prove must be a direct child of zk.block.prove across spawn_blocking"
+    );
+
+    rpc.shutdown();
+    handle.shutdown().await;
+    let _ = meter_provider.shutdown();
+}
+
+#[tokio::test]
+async fn zk_worker_links_to_block_commit_trace_instead_of_parenting() {
+    let (exporter, tracer_provider) = test_tracer();
+    let db = TempDb::new("zk_worker_link");
+    let (committee, voters) = build_bft_committee();
+    let (_, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
+    let alice_hash = alice_pk.to_pubkey_hash();
+
+    let (_reg, meter_provider, metrics) = isolated_prometheus_metrics();
+    let handle =
+        spawn_node_actor(zk_test_config(&db, committee, metrics, 2)).expect("spawn bridge");
+    let worker = spawn_zk_prover_worker(handle.clone());
+
+    let commit_trace_1 = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    let commit_trace_2 = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    for (height, byte) in [(1u64, 0xA1u8), (2u64, 0xB2u8)] {
+        let cx = WireTraceContext {
+            trace_id: [byte; 16],
+            span_id: [byte; 8],
+            trace_flags: 0x01,
+        }
+        .to_remote_context()
+        .expect("valid remote context");
+        let span = tracing::info_span!("test.commit_block", height);
+        let _ = span.set_parent(cx);
+        handle
+            .produce_block(Some(alice_hash), vec![], voters.clone(), [0u8; 32], 100)
+            .instrument(span)
+            .await
+            .expect("produce block");
+    }
+
+    wait_for_epoch_proof(&handle, 1, 2).await;
+
+    // The worker job span ends slightly after the epoch proof is persisted: poll exported spans.
+    let mut job_for_block_2: Option<SpanData> = None;
+    for _ in 0..200 {
+        tracer_provider.force_flush().expect("flush traces");
+        let spans = exporter.get_finished_spans().expect("finished spans");
+        job_for_block_2 = spans
+            .iter()
+            .find(|s| {
+                s.name == "zk.worker.on_block_committed"
+                    && s.links
+                        .iter()
+                        .any(|l| l.span_context.trace_id().to_string() == commit_trace_2)
+            })
+            .cloned();
+        if job_for_block_2.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let job = job_for_block_2.expect("worker job span linked to block 2 commit trace");
+    let job_trace = job.span_context.trace_id().to_string();
+    assert_ne!(
+        job_trace, commit_trace_2,
+        "worker job must start its own trace (link), not become a child of the commit span"
+    );
+    assert_ne!(job_trace, commit_trace_1);
+
+    let spans = exporter.get_finished_spans().expect("finished spans");
+    let in_job = spans_in_trace(&spans, &job_trace);
+    for name in [
+        "zk.block.prove",
+        "zk.epoch.prove",
+        "zk.epoch.build_trace",
+        "zk.epoch.stark_prove",
+        "zk.epoch.compress_zstd",
+        "zk.accumulator.extract_witness",
+    ] {
+        assert!(
+            in_job.iter().any(|s| s.name == name),
+            "expected span {name} in worker trace {job_trace}; got {:?}",
+            in_job.iter().map(|s| s.name.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    worker.shutdown();
+    handle.shutdown().await;
+    let _ = meter_provider.shutdown();
+}
+
+#[tokio::test]
+async fn zk_metrics_reasons_qtrz_counter_rollback_and_closed_label_sets() {
+    let db = TempDb::new("zk_metrics");
+    let (committee, voters) = build_bft_committee();
+    let (_, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
+    let alice_hash = alice_pk.to_pubkey_hash();
+
+    let (reg, meter_provider, metrics) = isolated_prometheus_metrics();
+    let handle = spawn_node_actor(zk_test_config(&db, committee, metrics.clone(), 2))
+        .expect("spawn bridge");
+    let worker = spawn_zk_prover_worker(handle.clone());
+
+    let mut grpc_state = GrpcState::new(handle.clone(), None);
+    grpc_state.metrics = metrics;
+    let grpc = spawn_grpc_server("127.0.0.1:0".parse().expect("addr"), grpc_state)
+        .await
+        .expect("spawn grpc");
+
+    for _ in 0..2 {
+        handle
+            .produce_block(Some(alice_hash), vec![], voters.clone(), [0u8; 32], 100)
+            .await
+            .expect("produce block");
+    }
+    let epoch_proof = wait_for_epoch_proof(&handle, 1, 2).await;
+
+    // Gauges: leaves/live UTXOs/last proven heights before rollback.
+    let prom = wait_for_prom_value(
+        &reg,
+        "qtreexo_zk_last_proven_height",
+        &["kind=\"epoch\""],
+        2.0,
+    )
+    .await;
+    assert_eq!(
+        prom_value(&prom, "qtreexo_zk_accumulator_leaves", &[]),
+        Some(2.0)
+    );
+    assert_eq!(
+        prom_value(&prom, "qtreexo_zk_accumulator_live_utxos", &[]),
+        Some(2.0)
+    );
+
+    // Cache hit on a second request for an already persisted block proof.
+    handle
+        .prove_block_at_height(2)
+        .await
+        .expect("cached block proof");
+
+    // Valid + invalid verification through the public gRPC surface.
+    handle
+        .verify_zk_epoch_proof(epoch_proof.clone())
+        .await
+        .expect("valid epoch proof verifies");
+    let mut client = QtreexoNodeClient::connect(format!("http://{}", grpc.local_addr))
+        .await
+        .expect("connect grpc");
+    let got = client
+        .get_epoch_zk_proof(GetEpochZkProofRequest {
+            start_height: 1,
+            end_height: 2,
+            generate_if_missing: false,
+        })
+        .await
+        .expect("get epoch proof")
+        .into_inner();
+    let mut bad: ZkEpochProof = postcard::from_bytes(&got.proof_bytes).expect("decode proof");
+    let mid = bad.proof_bytes.len() / 2;
+    bad.proof_bytes[mid] ^= 0x01;
+    let verdict = client
+        .verify_epoch_zk_proof(VerifyEpochZkProofRequest {
+            proof_bytes: postcard::to_allocvec(&bad).expect("encode bad proof"),
+        })
+        .await
+        .expect("verify rpc")
+        .into_inner();
+    assert!(!verdict.valid);
+
+    // QTRZ (epoch proof ends here) vs QTRX fallback (no epoch ends at height 1).
+    let qtrz = handle
+        .build_anchor_commitment(Some(2))
+        .await
+        .expect("qtrz commitment");
+    assert!(qtrz.zk_anchor.is_some());
+    let qtrx = handle
+        .build_anchor_commitment(Some(1))
+        .await
+        .expect("qtrx commitment");
+    assert!(qtrx.zk_anchor.is_none());
+
+    let prom = render_prometheus_metrics(&reg).expect("render prometheus");
+    assert!(prom_has(
+        &prom,
+        "qtreexo_zk_proofs_total",
+        &["kind=\"block\"", "result=\"generated\""]
+    ));
+    assert!(prom_has(
+        &prom,
+        "qtreexo_zk_proofs_total",
+        &["kind=\"epoch\"", "result=\"generated\""]
+    ));
+    assert!(prom_has(
+        &prom,
+        "qtreexo_zk_proofs_total",
+        &["kind=\"block\"", "result=\"cache_hit\""]
+    ));
+    assert!(prom_has(
+        &prom,
+        "qtreexo_zk_verifications_total",
+        &["kind=\"epoch\"", "result=\"valid\""]
+    ));
+    assert!(prom_has(
+        &prom,
+        "qtreexo_zk_verifications_total",
+        &["kind=\"epoch\"", "result=\"invalid\"", "reason=\""]
+    ));
+    assert!(prom_has(
+        &prom,
+        "qtreexo_zk_verifications_total",
+        &["kind=\"pre_anchor\"", "result=\"valid\""]
+    ));
+    assert!(prom_has(
+        &prom,
+        "qtreexo_l1_anchors_total",
+        &["format=\"qtrz\"", "result=\"ok\""]
+    ));
+    assert!(prom_has(
+        &prom,
+        "qtreexo_l1_anchors_total",
+        &["format=\"qtrx\"", "result=\"ok\""]
+    ));
+    assert!(prom_has(
+        &prom,
+        "qtreexo_actor_command_duration_seconds_count",
+        &["command=\"build_zk_epoch_witness\""]
+    ));
+    for histogram in [
+        "qtreexo_zk_gate_wait_seconds_count",
+        "qtreexo_zk_verification_duration_seconds_count",
+        "qtreexo_zk_trace_rows_count",
+        "qtreexo_zk_accumulator_apply_duration_seconds_count",
+    ] {
+        assert!(
+            !prom_lines(&prom, histogram).is_empty(),
+            "missing histogram {histogram}\n{prom}"
+        );
+    }
+    // RAII guards must leave queue/in-flight gauges balanced at zero.
+    assert_eq!(prom_value(&prom, "qtreexo_zk_gate_waiters", &[]), Some(0.0));
+    for line in prom_lines(&prom, "qtreexo_zk_prover_inflight") {
+        assert!(line.trim_end().ends_with(" 0"), "unbalanced inflight: {line}");
+    }
+
+    // Cardinality guard: ZK/anchor labels only ever take values from closed sets.
+    let allowed: [(&str, &[&str]); 4] = [
+        ("kind", &["block", "epoch", "pre_anchor"]),
+        ("result", &["generated", "cache_hit", "valid", "invalid", "error", "ok"]),
+        (
+            "reason",
+            &[
+                "invalid_witness",
+                "proving",
+                "verification",
+                "serialization",
+                "compression",
+                "not_configured",
+                "block_not_found",
+            ],
+        ),
+        ("format", &["qtrx", "qtrz"]),
+    ];
+    for line in prom.lines().filter(|l| {
+        l.starts_with("qtreexo_zk_")
+            || l.starts_with("qtreexo_l1_anchors")
+            || l.starts_with("qtreexo_actor_command")
+    }) {
+        let Some((_, rest)) = line.split_once('{') else {
+            continue;
+        };
+        let Some((labels, _)) = rest.split_once('}') else {
+            continue;
+        };
+        for pair in labels.split(',') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let v = v.trim_matches('"');
+            if let Some((_, set)) = allowed.iter().find(|(name, _)| *name == k) {
+                assert!(set.contains(&v), "label {k}=\"{v}\" outside closed set in: {line}");
+            }
+            if k == "command" {
+                assert!(
+                    v.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                    "unexpected command label {v}"
+                );
+            }
+        }
+    }
+
+    // Rollback must refresh accumulator gauges and clamp the last-proven heights.
+    handle.rollback_tip().await.expect("rollback block 2");
+    let prom = render_prometheus_metrics(&reg).expect("render prometheus");
+    assert_eq!(
+        prom_value(&prom, "qtreexo_zk_accumulator_leaves", &[]),
+        Some(1.0)
+    );
+    assert_eq!(
+        prom_value(&prom, "qtreexo_zk_accumulator_live_utxos", &[]),
+        Some(1.0)
+    );
+    assert_eq!(
+        prom_value(&prom, "qtreexo_zk_last_proven_height", &["kind=\"epoch\""]),
+        Some(1.0)
+    );
+    assert_eq!(
+        prom_value(&prom, "qtreexo_zk_last_proven_height", &["kind=\"block\""]),
+        Some(1.0)
+    );
+
+    worker.shutdown();
+    grpc.shutdown();
+    handle.shutdown().await;
+    let _ = meter_provider.shutdown();
 }
