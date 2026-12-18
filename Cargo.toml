@@ -64,3 +64,28 @@ tonic-prost-build = "0.14.11"
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 proptest = "1.12.0"
+
+# Compile pure Plonky3 arithmetic/FFT/FRI kernels with optimizations in dev/test builds
+# while keeping `blockchain` at opt-level=0 with full debug_assertions=true.
+[profile.dev.package.p3-monty-31]
+opt-level = 3
+[profile.dev.package.p3-field]
+opt-level = 3
+[profile.dev.package.p3-poseidon2]
+opt-level = 3
+[profile.dev.package.p3-dft]
+opt-level = 3
+[profile.dev.package.p3-merkle-tree]
+opt-level = 3
+[profile.dev.package.p3-fri]
+opt-level = 3
+[profile.dev.package.p3-matrix]
+opt-level = 3
+[profile.dev.package.p3-uni-stark]
+opt-level = 3
+[profile.dev.package.p3-commit]
+opt-level = 3
+[profile.dev.package.p3-challenger]
+opt-level = 3
+[profile.dev.package.p3-symmetric]
+opt-level = 3

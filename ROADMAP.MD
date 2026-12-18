@@ -42,7 +42,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Servidor HTTP/JSON **`axum`** (`/health`, `/blocks/{height}`, `/address/{pk_hash}/balance`, `/mempool`, `/tx`, `/kem/pubkey`, `/tx/sealed`)
 - [x] Keystore local CLI (`wallet.key`) com **`Argon2id` (64 MiB, 3 iterações, 1 thread) + `ChaCha20-Poly1305`** e parâmetros vinculados no AAD contra ataque de downgrade
 - [x] CLI completa (`keygen --out`, `start --mode bridge|validator`, `mine`, `send --wallet`, `balance`)
-- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 49 testes de integração/propriedade nas 10 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs`, `mast_bip360_tests.rs`, `grpc_tests.rs`, `network_tests.rs`, `observability_tests.rs` e `zk_stark_tests.rs`) e `cargo audit` (0 vulnerabilidades)
+- [x] Validação contínua: `cargo clippy --all-targets -- -D warnings`, 52 testes de integração/propriedade nas 10 suítes (incluindo `bft_network_tests.rs`, `l1_settlement_tests.rs`, `mast_bip360_tests.rs`, `grpc_tests.rs`, `network_tests.rs`, `observability_tests.rs` e `zk_stark_tests.rs`) e `cargo audit` (0 vulnerabilidades)
 
 ## Marco 0 — Hardening do Núcleo, Escalabilidade de Disco & Baseline Git
 - [x] Blindagem do `.gitignore` (`*.redb`, `pql2_db*`, `*.key`) e commit baseline inicial da arquitetura Hexagonal
@@ -94,10 +94,10 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Adaptador nativo `Plonky3BlockProver` + `QtreexoBlockAir` (`BabyBear` + `Poseidon2BabyBear<16>` + `TwoAdicFriPcs` com segurança FRI ~100 bits, `zstd` e limite anti-zip-bomb de 8 MiB) em [plonky3_prover.rs](src/adapters/plonky3_prover.rs), provando decomposição booleana 64-bit, conservação exata `tx_in = tx_out + fee`, teto `coinbase <= block_subsidy + fees` e compromisso Poseidon2 de delta UTXO
 - [x] Persistência ACID `zk_proofs` em [redb_store.rs](src/adapters/redb_store.rs) com limpeza automática no `rollback_tip_atomic`, worker assíncrono opt-in (`--zk-prover` em `spawn_blocking` via `spawn_zk_prover_worker`), rotas REST (`GET/POST /blocks/{height}/zk-proof`), RPCs gRPC (`GetBlockZkProof`, `VerifyBlockZkProof` — total 17 RPCs) e métricas `qtreexo_zk_*` validadas em [zk_stark_tests.rs](tests/zk_stark_tests.rs)
 
-## Marco 4B — Fase 2 ZK-STARK (Acumulador Dual Poseidon2 + Inclusão Merkle + Épocas)
-- [ ] Acumulador dual Poseidon2 + Utreexo para compromisso incremental verificável em circuito
-- [ ] Verificação de inclusão e atualização Merkle de UTXOs dentro do AIR `Plonky3`
-- [ ] Provas recursivas / agregação por época (ex.: janela de 64 blocos) com compromisso embutido na ancoragem Bitcoin L1 (`L2AnchorCommitment`)
+## Marco 4B — Fase 2 ZK-STARK (Acumulador Dual Poseidon2 + Inclusão Merkle + Épocas & Âncora L1 `QTRZ`)
+- [x] Acumulador dual esparso de profundidade 32 `Poseidon2UtxoTree` ($2^{32} \approx 4,29$ bilhões de folhas, estado *stateless* de **40 bytes** `root + next_leaf_index`, *tombstones* separadas por domínio, checkpoints `zstd` e digest *stateless* `compute_stateless_epoch_io_commitment`) em [poseidon2_accumulator.rs](src/adapters/poseidon2_accumulator.rs)
+- [x] AIR unificado de grau 3 `QtreexoEpochStateAir` (`NUM_EPOCH_ZK_COLS = 511` com multiplexação de registrador booleano de 64 bits e gadget `Poseidon2BabyBear<16>` in-circuit 100% safe Rust) em [plonky3_epoch_air.rs](src/adapters/plonky3_epoch_air.rs), provando inclusão, inserção, invalidação anti-*double-spend* Merkle de 32 níveis, `tx_io_commitment` in-circuit, conservação 64-bit e subsídio dinâmico por bloco em épocas contínuas de `1..=64` blocos
+- [x] Tabelas ACID `zk_state_roots`, `zk_tree_checkpoints` e `zk_epoch_proofs` com limpeza atômica em reorgs e fallback retrocompatível `v1 -> v2` em `l1_anchors` ([redb_store.rs](src/adapters/redb_store.rs)), worker `--zk-epoch-blocks` ([node_actor.rs](src/adapters/node_actor.rs)), ancoragem Bitcoin L1 dual `QTRX` (112 B) / `QTRZ` (224 B Tapscript/P2MR + 48 B `OP_RETURN`, verificada criptograficamente pré-âncora), rotas REST (`/zk/accumulator/{height}`, `/zk/epochs/{start}/{end}/proof`) e RPCs gRPC (`GetEpochZkProof`, `VerifyEpochZkProof` — total 19 RPCs)
 
 ## Etapa 5 — Liquidação Bitcoin L1 Real & Provas ZK-STARK
 - [x] Adaptador concreto `BitcoinEsploraSettlement` usando `rust-bitcoin` + `esplora-client` (Signet / Testnet / Regtest / Mainnet) para observar depósitos Peg-In com 6+ confirmações reais
@@ -105,7 +105,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Mecanismo de **Peg-Out** (saque da L2 de volta ao Bitcoin L1 com `PegOutBurnProof` e saída de emergência / *Forced Exit* via script-path `OP_CSV`)
 - [x] Protocolo de consenso distribuído inter-nós para coleta automática de votos do Comitê BFT ($N \ge 4$) via P2P (proposta, pré-voto e commit de blocos em rede real)
 - [x] Integração **ZK-STARK (`Plonky3 0.8.0`) — Marco 4A** cobrindo conservação 64-bit, emissão e compromisso Poseidon2 de delta UTXO (mantendo `ML-DSA-65` fora da aritmetização STARK)
-- [ ] Evolução **ZK-STARK — Marco 4B**: acumulador dual Poseidon2 + inclusão Merkle in-circuit + agregação por épocas
+- [x] Evolução **ZK-STARK — Marco 4B**: acumulador dual `Poseidon2UtxoTree` (profundidade 32) + inclusão/inserção/*tombstone* Merkle in-circuit + `tx_io_commitment` *stateless* + agregação por épocas (`1..=64` blocos) + âncora Bitcoin L1 `QTRZ` (`P2TR`/`P2MR`)
 
 ## Etapa 6 — Benchmarks, Observabilidade & Operação em Produção
 - [ ] Suíte de benchmarks (`criterion`) medindo TPS de validação paralela `ML-DSA-65`, latência de geração de provas Utreexo e taxa de compressão `CompactBlock` + `zstd`

@@ -698,6 +698,7 @@ fn l1_bip360_p2mr_vault_anchor_and_mainnet_safety_guard() {
         l2_block_hash: [0xde; 32],
         utreexo_root_hash: [0xad; 32],
         pegout_merkle_root: [0xbe; 32],
+        zk_anchor: None,
     };
     let anchor_funding = L1FundingUtxo {
         txid: Txid::from_byte_array([0x19; 32]),

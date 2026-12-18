@@ -9,6 +9,8 @@ pub mod mempool;
 pub mod node_actor;
 pub mod observability;
 pub mod p2p_network;
+pub mod plonky3_epoch_air;
 pub mod plonky3_prover;
+pub mod poseidon2_accumulator;
 pub mod redb_store;
 pub mod rest_api;

@@ -4,8 +4,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
-/// Current binary format version for Qtreexo Plonky3 block proofs.
+/// Current binary format version for Qtreexo Plonky3 single-block accounting proofs (Marco 4A).
 pub const ZK_PROOF_VERSION: u8 = 1;
+
+/// Current binary format version for Qtreexo Plonky3 Merkle-accumulator & multi-block epoch proofs (Marco 4B).
+pub const ZK_EPOCH_PROOF_VERSION: u8 = 2;
+
+/// Fixed height of the sequential-index Poseidon2 UTXO Merkle tree ($2^{32} \approx 4.29 \times 10^9$ leaves).
+pub const ZK_UTXO_TREE_DEPTH: usize = 32;
+
+/// Maximum number of contiguous blocks aggregated inside a single `ZkEpochProof`.
+pub const MAX_ZK_EPOCH_BLOCKS: usize = 64;
+
+/// Default automatic epoch proving window (`--zk-epoch-blocks`).
+pub const DEFAULT_ZK_EPOCH_BLOCKS: u64 = 64;
 
 /// Hard decompression cap (8 MiB) on serialized STARK proofs to mitigate zip-bomb DoS.
 pub const MAX_ZK_PROOF_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
@@ -78,10 +90,151 @@ pub struct ZkBlockProof {
     pub proof_bytes: Vec<u8>,
 }
 
-/// Hexagonal port for zero-knowledge STARK block validity proving and verification.
+/// Compact 40-byte stateless verifier state for the dual Poseidon2 UTXO Merkle accumulator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZkAccumulatorState {
+    /// 8 canonical BabyBear elements representing the depth-32 Poseidon2 Merkle root.
+    pub root: [u32; 8],
+    /// Monotonic sequential leaf index (`0 .. 2^32`) for the next spendable UTXO creation.
+    pub next_leaf_index: u64,
+}
+
+impl ZkAccumulatorState {
+    /// Bijective 32-byte little-endian encoding of the 8 canonical BabyBear root elements.
+    pub fn root_to_hash256(&self) -> Hash256 {
+        let mut out = [0u8; 32];
+        for (i, &limb) in self.root.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&limb.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn root_from_hash256(bytes: &Hash256) -> [u32; 8] {
+        let mut root = [0u32; 8];
+        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            root[i] = u32::from_le_bytes(*chunk);
+        }
+        root
+    }
+}
+
+/// Logical UTXO role for an in-circuit Poseidon2 Merkle tree update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ZkMerkleOpKind {
+    CoinbaseCreate,
+    PegInCreate,
+    TxInputSpend,
+    TxOutputCreate,
+}
+
+impl ZkMerkleOpKind {
+    pub const fn tag_u16(self) -> u16 {
+        match self {
+            Self::CoinbaseCreate => 1,
+            Self::PegInCreate => 2,
+            Self::TxInputSpend => 3,
+            Self::TxOutputCreate => 4,
+        }
+    }
+
+    pub const fn is_creation(self) -> bool {
+        !matches!(self, Self::TxInputSpend)
+    }
+}
+
+/// Complete depth-32 Poseidon2 Merkle inclusion & update witness for one UTXO touch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZkMerkleUpdateWitness {
+    pub kind: ZkMerkleOpKind,
+    pub outpoint: OutPoint,
+    pub entry: UtxoEntry,
+    pub pos: u32,
+    pub leaf_hash: [u32; 8],
+    pub siblings: [[u32; 8]; ZK_UTXO_TREE_DEPTH],
+    pub old_root: [u32; 8],
+    pub new_root: [u32; 8],
+}
+
+/// Atomic event proved step-by-step inside the Marco 4B `QtreexoEpochStateAir` trace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ZkEpochStep {
+    MerkleUtxo(Box<ZkMerkleUpdateWitness>),
+    PegOut {
+        value: u64,
+        recipient_pk_hash: Hash256,
+    },
+    TxFee(u64),
+}
+
+/// Per-block witness slice inside a multi-block [`ZkEpochWitness`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZkEpochBlockWitness {
+    pub height: u64,
+    pub l1_anchor_height: u64,
+    pub prev_block_hash: Hash256,
+    pub block_hash: Hash256,
+    pub utreexo_root_hash: Hash256,
+    pub merkle_root: Hash256,
+    pub steps: Vec<ZkEpochStep>,
+    pub coinbase_slack: u64,
+}
+
+/// Public inputs cryptographically bound to a Marco 4B multi-block [`ZkEpochProof`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZkEpochPublicInputs {
+    pub start_height: u64,
+    pub end_height: u64,
+    pub first_prev_block_hash: Hash256,
+    pub last_block_hash: Hash256,
+    pub last_utreexo_root_hash: Hash256,
+    pub last_l1_anchor_height: u64,
+    pub prev_zk_state: ZkAccumulatorState,
+    pub new_zk_state: ZkAccumulatorState,
+    pub total_coinbase: u64,
+    pub total_fees: u64,
+    pub total_pegin: u64,
+    pub total_pegout: u64,
+    pub total_tx_in: u64,
+    pub total_tx_out: u64,
+    /// In-circuit Poseidon2 rolling transcript commitment over all UTXO touches, Peg-Outs, and block headers.
+    pub tx_io_commitment: [u32; 8],
+}
+
+/// Complete multi-block epoch witness (`1 ..= 64` contiguous blocks).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ZkEpochWitness {
+    pub public_inputs: ZkEpochPublicInputs,
+    pub blocks: Vec<ZkEpochBlockWitness>,
+}
+
+/// Self-contained zstd-compressed Plonky3 STARK validity proof for an epoch `[start_height..=end_height]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZkEpochProof {
+    pub version: u8,
+    pub public_inputs: ZkEpochPublicInputs,
+    pub trace_rows: u32,
+    pub proving_time_ms: u64,
+    pub proof_bytes: Vec<u8>,
+}
+
+impl ZkEpochProof {
+    /// Deterministic domain-separated BLAKE3 digest of this serialized epoch proof for Bitcoin L1 `QTRZ` anchoring.
+    pub fn commitment_hash(&self) -> Result<Hash256, ZkProverError> {
+        let encoded = postcard::to_allocvec(self)
+            .map_err(|e| ZkProverError::Serialization(e.to_string()))?;
+        Ok(blake3::derive_key(
+            "qtreexo/zk/epoch-proof-commitment/v1",
+            &encoded,
+        ))
+    }
+}
+
+/// Hexagonal port for zero-knowledge STARK block and epoch validity proving and verification.
 pub trait ZkStateProver: Send + Sync {
     fn prove_block(&self, witness: &ZkBlockWitness) -> Result<ZkBlockProof, ZkProverError>;
     fn verify_block(&self, proof: &ZkBlockProof) -> Result<(), ZkProverError>;
+    fn prove_epoch(&self, witness: &ZkEpochWitness) -> Result<ZkEpochProof, ZkProverError>;
+    fn verify_epoch(&self, proof: &ZkEpochProof) -> Result<(), ZkProverError>;
 }
 
 /// Extracts a deterministic [`ZkBlockWitness`] from a committed [`BlockPackage`] and its

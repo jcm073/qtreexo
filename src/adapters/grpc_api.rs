@@ -6,7 +6,7 @@ use crate::domain::crypto::{Hash256, PqKem, PqKemPublicKey, PqKemSecretKey, PqSe
 use crate::domain::l1::{L1AnchorRecord, PegOutReceipt};
 use crate::domain::model::{BlockPackage, Transaction};
 use crate::ports::settlement::SettlementError;
-use crate::ports::zk_prover::{ZkBlockProof, ZkProverError};
+use crate::ports::zk_prover::{ZkBlockProof, ZkEpochProof, ZkProverError};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -47,15 +47,16 @@ const MAX_STREAM_SUBMIT_TXS: usize = 4096;
 use proto::qtreexo_node_server::{QtreexoNode, QtreexoNodeServer};
 use proto::{
     BlockEvent, GetBalanceRequest, GetBalanceResponse, GetBlockRequest, GetBlockResponse,
-    GetBlockZkProofRequest, GetBlockZkProofResponse, GetKemPublicKeyRequest,
-    GetKemPublicKeyResponse, GetMempoolRequest, GetMempoolResponse, GetPegOutProofRequest,
-    GetPegOutProofResponse, GetStatusRequest, GetStatusResponse, L1AnchorRecordMsg,
-    ListL1AnchorsRequest, ListL1AnchorsResponse, ListPegOutsRequest, ListPegOutsResponse,
-    PegOutReceiptMsg, PublishL1AnchorRequest, SubmitSealedTransactionRequest,
-    SubmitTransactionRequest, SubmitTransactionResponse, SubmitTransactionStreamResponse,
-    SubmitTxItemResult, SubscribeBlocksRequest, SubscribePegOutsRequest,
-    SubscribeTransactionsRequest, TransactionEvent, UtxoItem, VerifyBlockZkProofRequest,
-    VerifyBlockZkProofResponse,
+    GetBlockZkProofRequest, GetBlockZkProofResponse, GetEpochZkProofRequest,
+    GetEpochZkProofResponse, GetKemPublicKeyRequest, GetKemPublicKeyResponse, GetMempoolRequest,
+    GetMempoolResponse, GetPegOutProofRequest, GetPegOutProofResponse, GetStatusRequest,
+    GetStatusResponse, L1AnchorRecordMsg, ListL1AnchorsRequest, ListL1AnchorsResponse,
+    ListPegOutsRequest, ListPegOutsResponse, PegOutReceiptMsg, PublishL1AnchorRequest,
+    SubmitSealedTransactionRequest, SubmitTransactionRequest, SubmitTransactionResponse,
+    SubmitTransactionStreamResponse, SubmitTxItemResult, SubscribeBlocksRequest,
+    SubscribePegOutsRequest, SubscribeTransactionsRequest, TransactionEvent, UtxoItem,
+    VerifyBlockZkProofRequest, VerifyBlockZkProofResponse, VerifyEpochZkProofRequest,
+    VerifyEpochZkProofResponse,
 };
 
 #[derive(Clone)]
@@ -312,6 +313,24 @@ fn pegout_receipt_to_proto(r: &PegOutReceipt) -> PegOutReceiptMsg {
 }
 
 fn l1_anchor_to_proto(rec: &L1AnchorRecord) -> L1AnchorRecordMsg {
+    let (
+        has_zk_anchor,
+        zk_epoch_start_height,
+        prev_zk_utxo_root,
+        new_zk_utxo_root,
+        new_next_leaf_index,
+        zk_proof_hash,
+    ) = match &rec.commitment.zk_anchor {
+        Some(zk) => (
+            true,
+            zk.epoch_start_height,
+            zk.prev_zk_utxo_root.to_vec(),
+            zk.new_zk_utxo_root.to_vec(),
+            zk.new_next_leaf_index,
+            zk.zk_proof_hash.to_vec(),
+        ),
+        None => (false, 0, Vec::new(), Vec::new(), 0, Vec::new()),
+    };
     L1AnchorRecordMsg {
         chain_id: rec.commitment.chain_id,
         l2_height: rec.commitment.l2_height,
@@ -323,6 +342,12 @@ fn l1_anchor_to_proto(rec: &L1AnchorRecord) -> L1AnchorRecordMsg {
         bitcoin_txid_display: rec.bitcoin_txid_display.clone(),
         taproot_script_pubkey_hex: rec.taproot_script_pubkey_hex.clone(),
         broadcast: rec.broadcast,
+        has_zk_anchor,
+        zk_epoch_start_height,
+        prev_zk_utxo_root,
+        new_zk_utxo_root,
+        new_next_leaf_index,
+        zk_proof_hash,
     }
 }
 
@@ -935,8 +960,13 @@ impl QtreexoNode for QtreexoGrpcService {
         let metadata = request.metadata().clone();
         let req = request.into_inner();
         self.run_unary("VerifyBlockZkProof", &metadata, async {
-            let proof: ZkBlockProof = postcard::from_bytes(&req.proof_bytes)
+            let (proof, rem) = postcard::take_from_bytes::<ZkBlockProof>(&req.proof_bytes)
                 .map_err(|e| Status::invalid_argument(format!("invalid ZkBlockProof bytes: {e}")))?;
+            if !rem.is_empty() {
+                return Err(Status::invalid_argument(
+                    "trailing bytes in ZkBlockProof payload",
+                ));
+            }
             let height = proof.public_inputs.height;
             let block_hash = proof.public_inputs.block_hash.to_vec();
             match self.state.handle.verify_zk_proof(proof).await {
@@ -950,6 +980,107 @@ impl QtreexoNode for QtreexoGrpcService {
                     valid: false,
                     height,
                     block_hash,
+                    error: e.to_string(),
+                })),
+            }
+        })
+        .await
+    }
+
+    async fn get_epoch_zk_proof(
+        &self,
+        request: Request<GetEpochZkProofRequest>,
+    ) -> Result<Response<GetEpochZkProofResponse>, Status> {
+        let metadata = request.metadata().clone();
+        let req = request.into_inner();
+        self.run_unary("GetEpochZkProof", &metadata, async {
+            let proof = match self
+                .state
+                .handle
+                .get_zk_epoch_proof(req.start_height, req.end_height)
+                .await
+                .map_err(map_node_error)?
+            {
+                Some(p) => p,
+                None if req.generate_if_missing => self
+                    .state
+                    .handle
+                    .prove_epoch(req.start_height, req.end_height)
+                    .await
+                    .map_err(map_node_error)?,
+                None => {
+                    return Err(Status::not_found(format!(
+                        "zk-stark epoch proof for {}..={} not found",
+                        req.start_height, req.end_height
+                    )));
+                }
+            };
+            let commitment_hash = proof
+                .commitment_hash()
+                .map_err(|e| Status::internal(format!("zk epoch commitment error: {e}")))?;
+            let encoded = postcard::to_allocvec(&proof)
+                .map_err(|e| Status::internal(format!("zk epoch proof encode error: {e}")))?;
+            let pis = &proof.public_inputs;
+            Ok(Response::new(GetEpochZkProofResponse {
+                start_height: pis.start_height,
+                end_height: pis.end_height,
+                version: u32::from(proof.version),
+                trace_rows: proof.trace_rows,
+                proving_time_ms: proof.proving_time_ms,
+                prev_zk_utxo_root: pis.prev_zk_state.root_to_hash256().to_vec(),
+                prev_next_leaf_index: pis.prev_zk_state.next_leaf_index,
+                new_zk_utxo_root: pis.new_zk_state.root_to_hash256().to_vec(),
+                new_next_leaf_index: pis.new_zk_state.next_leaf_index,
+                total_coinbase_sats: pis.total_coinbase,
+                total_fees_sats: pis.total_fees,
+                total_pegin_sats: pis.total_pegin,
+                total_pegout_sats: pis.total_pegout,
+                last_block_hash: pis.last_block_hash.to_vec(),
+                last_utreexo_root_hash: pis.last_utreexo_root_hash.to_vec(),
+                proof_commitment_hash: commitment_hash.to_vec(),
+                proof_bytes: encoded,
+            }))
+        })
+        .await
+    }
+
+    async fn verify_epoch_zk_proof(
+        &self,
+        request: Request<VerifyEpochZkProofRequest>,
+    ) -> Result<Response<VerifyEpochZkProofResponse>, Status> {
+        let metadata = request.metadata().clone();
+        let req = request.into_inner();
+        self.run_unary("VerifyEpochZkProof", &metadata, async {
+            let (proof, rem) = postcard::take_from_bytes::<ZkEpochProof>(&req.proof_bytes)
+                .map_err(|e| Status::invalid_argument(format!("invalid ZkEpochProof bytes: {e}")))?;
+            if !rem.is_empty() {
+                return Err(Status::invalid_argument(
+                    "trailing bytes in ZkEpochProof payload",
+                ));
+            }
+            let start_height = proof.public_inputs.start_height;
+            let end_height = proof.public_inputs.end_height;
+            let new_zk_utxo_root = proof
+                .public_inputs
+                .new_zk_state
+                .root_to_hash256()
+                .to_vec();
+            let new_next_leaf_index = proof.public_inputs.new_zk_state.next_leaf_index;
+            match self.state.handle.verify_zk_epoch_proof(proof).await {
+                Ok(()) => Ok(Response::new(VerifyEpochZkProofResponse {
+                    valid: true,
+                    start_height,
+                    end_height,
+                    new_zk_utxo_root,
+                    new_next_leaf_index,
+                    error: String::new(),
+                })),
+                Err(e) => Ok(Response::new(VerifyEpochZkProofResponse {
+                    valid: false,
+                    start_height,
+                    end_height,
+                    new_zk_utxo_root,
+                    new_next_leaf_index,
                     error: e.to_string(),
                 })),
             }

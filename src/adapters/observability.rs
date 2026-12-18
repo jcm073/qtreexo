@@ -113,6 +113,9 @@ pub struct QtreexoMetrics {
     zk_prove_duration_seconds: Histogram<f64>,
     zk_verify_duration_seconds: Histogram<f64>,
     zk_proof_bytes: Gauge<u64>,
+    zk_epoch_prove_duration_seconds: Histogram<f64>,
+    zk_epoch_proof_bytes: Gauge<u64>,
+    zk_accumulator_leaves: Gauge<u64>,
 }
 
 impl QtreexoMetrics {
@@ -206,6 +209,19 @@ impl QtreexoMetrics {
             zk_proof_bytes: meter
                 .u64_gauge("qtreexo.zk.proof.bytes")
                 .with_description("Compressed Plonky3 ZK-STARK proof size in bytes")
+                .build(),
+            zk_epoch_prove_duration_seconds: meter
+                .f64_histogram("qtreexo.zk.epoch.prove.duration")
+                .with_unit("s")
+                .with_description("Time spent proving multi-block Merkle epoch transitions with Plonky3")
+                .build(),
+            zk_epoch_proof_bytes: meter
+                .u64_gauge("qtreexo.zk.epoch.proof.bytes")
+                .with_description("Compressed Plonky3 ZK-STARK multi-block epoch proof size in bytes")
+                .build(),
+            zk_accumulator_leaves: meter
+                .u64_gauge("qtreexo.zk.accumulator.leaves")
+                .with_description("Monotonic leaf count in the dual Poseidon2 UTXO Merkle accumulator")
                 .build(),
         }
     }
@@ -354,6 +370,15 @@ impl QtreexoMetrics {
 
     pub fn record_zk_verify(&self, secs: f64) {
         self.zk_verify_duration_seconds.record(secs, &[]);
+    }
+
+    pub fn record_zk_epoch_prove(&self, secs: f64, bytes: u64) {
+        self.zk_epoch_prove_duration_seconds.record(secs, &[]);
+        self.zk_epoch_proof_bytes.record(bytes, &[]);
+    }
+
+    pub fn set_zk_accumulator_leaves(&self, leaves: u64) {
+        self.zk_accumulator_leaves.record(leaves, &[]);
     }
 }
 

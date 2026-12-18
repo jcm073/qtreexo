@@ -5,11 +5,15 @@ use crate::adapters::mempool::{
 };
 use crate::adapters::observability::{QtreexoMetrics, WireTraceContext};
 use crate::adapters::plonky3_prover::{Plonky3BlockProver, extract_verified_block_witness};
+use crate::adapters::poseidon2_accumulator::{
+    Poseidon2UtxoTree, compute_stateless_epoch_io_commitment,
+};
 use crate::adapters::redb_store::RedbStore;
 use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
 use crate::domain::l1::{
-    L1AnchorRecord, L2AnchorCommitment, PegOutBurnProof, PegOutReceipt, compute_pegout_merkle_root,
+    L1AnchorRecord, L2AnchorCommitment, PegOutBurnProof, PegOutReceipt, ZkL1AnchorExtension,
+    compute_pegout_merkle_root,
 };
 use crate::domain::model::{
     Block, BlockPackage, ChainTip, CommitteeConfig, CompactBlock, DEFAULT_CHAIN_ID,
@@ -22,7 +26,10 @@ use crate::ports::settlement::{L1Settlement, SettlementError};
 use crate::ports::storage::{
     AtomicBlockCommit, FOREST_CHECKPOINT_INTERVAL, RepositoryError, StateRepository,
 };
-use crate::ports::zk_prover::{ZkBlockProof, ZkProverError, ZkStateProver};
+use crate::ports::zk_prover::{
+    DEFAULT_ZK_EPOCH_BLOCKS, MAX_ZK_EPOCH_BLOCKS, ZkAccumulatorState, ZkBlockProof, ZkEpochProof,
+    ZkEpochWitness, ZkProverError, ZkStateProver,
+};
 use rustreexo::node_hash::BitcoinNodeHash;
 use rustreexo::proof::Proof;
 use rustreexo::stump::Stump;
@@ -82,6 +89,7 @@ pub struct NodeConfig {
     pub mempool_config: MempoolConfig,
     pub l1_settlement: Arc<dyn L1Settlement>,
     pub zk_prover: Option<Arc<dyn ZkStateProver>>,
+    pub zk_epoch_blocks: u64,
     pub metrics: Arc<QtreexoMetrics>,
 }
 
@@ -95,6 +103,7 @@ impl NodeConfig {
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
             zk_prover: None,
+            zk_epoch_blocks: DEFAULT_ZK_EPOCH_BLOCKS,
             metrics: Arc::new(QtreexoMetrics::from_global()),
         }
     }
@@ -108,6 +117,7 @@ impl NodeConfig {
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
             zk_prover: None,
+            zk_epoch_blocks: DEFAULT_ZK_EPOCH_BLOCKS,
             metrics: Arc::new(QtreexoMetrics::from_global()),
         }
     }
@@ -265,6 +275,24 @@ enum NodeCommand {
         proof: ZkBlockProof,
         reply: oneshot::Sender<Result<(), NodeError>>,
     },
+    GetZkStateRoot {
+        height: u64,
+        reply: oneshot::Sender<Result<Option<ZkAccumulatorState>, NodeError>>,
+    },
+    BuildZkEpochWitness {
+        start_height: u64,
+        end_height: u64,
+        reply: oneshot::Sender<Result<ZkEpochWitness, NodeError>>,
+    },
+    GetZkEpochProof {
+        start_height: u64,
+        end_height: u64,
+        reply: oneshot::Sender<Result<Option<ZkEpochProof>, NodeError>>,
+    },
+    SaveZkEpochProof {
+        proof: ZkEpochProof,
+        reply: oneshot::Sender<Result<(), NodeError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -281,6 +309,7 @@ pub struct NodeHandle {
     tx: mpsc::Sender<TracedCommand>,
     events: broadcast::Sender<NodeEvent>,
     zk_prover: Option<Arc<dyn ZkStateProver>>,
+    zk_epoch_blocks: u64,
     zk_prove_gate: Arc<Semaphore>,
     metrics: Arc<QtreexoMetrics>,
 }
@@ -648,6 +677,126 @@ impl NodeHandle {
         Ok(())
     }
 
+    pub fn zk_epoch_blocks(&self) -> u64 {
+        self.zk_epoch_blocks
+    }
+
+    pub async fn get_zk_state_root(
+        &self,
+        height: u64,
+    ) -> Result<Option<ZkAccumulatorState>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::GetZkStateRoot { height, reply })
+            .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn get_zk_epoch_proof(
+        &self,
+        start_height: u64,
+        end_height: u64,
+    ) -> Result<Option<ZkEpochProof>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::GetZkEpochProof {
+            start_height,
+            end_height,
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    pub async fn save_zk_epoch_proof(&self, proof: ZkEpochProof) -> Result<(), NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::SaveZkEpochProof { proof, reply })
+            .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    /// Generates (or loads cached) a Marco 4B Plonky3 STARK proof covering `[start_height..=end_height]`.
+    pub async fn prove_epoch(
+        &self,
+        start_height: u64,
+        end_height: u64,
+    ) -> Result<ZkEpochProof, NodeError> {
+        if start_height == 0 || end_height < start_height {
+            return Err(ZkProverError::InvalidWitness(format!(
+                "invalid epoch range {start_height}..={end_height}"
+            ))
+            .into());
+        }
+        let count = end_height - start_height + 1;
+        if count > MAX_ZK_EPOCH_BLOCKS as u64 {
+            return Err(ZkProverError::InvalidWitness(format!(
+                "epoch range {start_height}..={end_height} ({count} blocks) exceeds max {MAX_ZK_EPOCH_BLOCKS}"
+            ))
+            .into());
+        }
+        let end_pkg = self
+            .get_block_package(end_height)
+            .await?
+            .ok_or(ZkProverError::BlockNotFound(end_height))?;
+        let expected_last_hash = end_pkg.block.hash();
+
+        if let Some(existing) = self.get_zk_epoch_proof(start_height, end_height).await?
+            && existing.public_inputs.last_block_hash == expected_last_hash
+        {
+            return Ok(existing);
+        }
+
+        let prover = self.zk_prover.clone().ok_or(ZkProverError::NotConfigured(
+            "pass --zk-prover to enable Plonky3 STARK epoch proving",
+        ))?;
+
+        let _permit = self
+            .zk_prove_gate
+            .acquire()
+            .await
+            .map_err(|_| NodeError::ActorClosed)?;
+
+        if let Some(existing) = self.get_zk_epoch_proof(start_height, end_height).await?
+            && existing.public_inputs.last_block_hash == expected_last_hash
+        {
+            return Ok(existing);
+        }
+
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::BuildZkEpochWitness {
+            start_height,
+            end_height,
+            reply,
+        })
+        .await?;
+        let witness = rx.await.map_err(|_| NodeError::ActorClosed)??;
+
+        let start = Instant::now();
+        let proof = tokio::task::spawn_blocking(move || prover.prove_epoch(&witness))
+            .await
+            .map_err(|e| ZkProverError::Proving(format!("epoch prover worker failed: {e}")))??;
+
+        let elapsed = start.elapsed().as_secs_f64();
+        self.metrics
+            .record_zk_epoch_prove(elapsed, proof.proof_bytes.len() as u64);
+        self.save_zk_epoch_proof(proof.clone()).await?;
+        Ok(proof)
+    }
+
+    /// Cryptographically verifies a Marco 4B Plonky3 STARK epoch proof in `spawn_blocking`.
+    pub async fn verify_zk_epoch_proof(&self, proof: ZkEpochProof) -> Result<(), NodeError> {
+        let prover = self
+            .zk_prover
+            .clone()
+            .unwrap_or_else(|| Arc::new(Plonky3BlockProver::new()));
+        let start = Instant::now();
+        tokio::task::spawn_blocking(move || prover.verify_epoch(&proof))
+            .await
+            .map_err(|e| {
+                ZkProverError::Verification(format!("epoch verifier worker failed: {e}"))
+            })??;
+        self.metrics.record_zk_verify(start.elapsed().as_secs_f64());
+        Ok(())
+    }
+
     /// Gracefully shuts down the `NodeActor` thread and waits until `redb` lock is released.
     pub async fn shutdown(&self) {
         let (reply, rx) = oneshot::channel();
@@ -671,6 +820,7 @@ struct NodeActor {
     committee: CommitteeConfig,
     mempool: Mempool,
     bridge: Option<BridgeService>,
+    zk_tree: Option<Poseidon2UtxoTree>,
     l1_settlement: Arc<dyn L1Settlement>,
     pending_compact: HashMap<Hash256, CompactBlock>,
     pending_compact_order: VecDeque<Hash256>,
@@ -696,6 +846,10 @@ impl NodeActor {
             self.mempool.len() as u64,
             self.tip.l1_anchor_height,
         );
+        if let Some(ref zk_tree) = self.zk_tree {
+            self.metrics
+                .set_zk_accumulator_leaves(zk_tree.next_leaf_index());
+        }
     }
 
     fn handle_command(&mut self, cmd: NodeCommand) -> Option<oneshot::Sender<()>> {
@@ -906,6 +1060,33 @@ impl NodeActor {
                     self.store.save_zk_proof(height, &proof)?;
                     Ok(())
                 })();
+                let _ = reply.send(res);
+            }
+            NodeCommand::GetZkStateRoot { height, reply } => {
+                let res = self.get_zk_state_root_at(height);
+                let _ = reply.send(res);
+            }
+            NodeCommand::BuildZkEpochWitness {
+                start_height,
+                end_height,
+                reply,
+            } => {
+                let res = self.build_zk_epoch_witness(start_height, end_height);
+                let _ = reply.send(res);
+            }
+            NodeCommand::GetZkEpochProof {
+                start_height,
+                end_height,
+                reply,
+            } => {
+                let res = self
+                    .store
+                    .get_zk_epoch_proof(start_height, end_height)
+                    .map_err(NodeError::from);
+                let _ = reply.send(res);
+            }
+            NodeCommand::SaveZkEpochProof { proof, reply } => {
+                let res = self.validate_and_save_zk_epoch_proof(proof);
                 let _ = reply.send(res);
             }
             NodeCommand::Shutdown { reply } => return Some(reply),
@@ -1131,13 +1312,173 @@ impl NodeActor {
             .collect();
         let pegout_merkle_root = compute_pegout_merkle_root(&block_pegouts);
 
+        let zk_anchor = if let Some(epoch_proof) =
+            self.store.find_zk_epoch_proof_ending_at(target_h)?
+        {
+            let pis = &epoch_proof.public_inputs;
+            if pis.start_height == 0 || pis.end_height != target_h || pis.start_height > target_h {
+                return Err(ZkProverError::InvalidWitness(
+                    "persisted epoch proof range does not match anchor height".into(),
+                )
+                .into());
+            }
+            let packages = self.load_contiguous_packages(pis.start_height, target_h)?;
+            let expected_io = compute_stateless_epoch_io_commitment(&packages)?;
+            if pis.tx_io_commitment != expected_io
+                || pis.last_block_hash != pkg.block.hash()
+                || pis.last_utreexo_root_hash != pkg.block.header.utreexo_root_hash
+                || pis.last_l1_anchor_height != pkg.block.header.l1_anchor_height
+            {
+                return Err(ZkProverError::Verification(
+                    "persisted epoch proof tx_io_commitment or header mismatch before L1 anchor"
+                        .into(),
+                )
+                .into());
+            }
+            if let Some(expected_prev) = self.get_zk_state_root_at(pis.start_height - 1)?
+                && pis.prev_zk_state != expected_prev
+            {
+                return Err(ZkProverError::Verification(
+                    "persisted epoch proof prev_zk_state does not match local Poseidon2 accumulator"
+                        .into(),
+                )
+                .into());
+            }
+            if let Some(expected_state) = self.get_zk_state_root_at(target_h)?
+                && pis.new_zk_state != expected_state
+            {
+                return Err(ZkProverError::Verification(
+                    "persisted epoch proof new_zk_state does not match local Poseidon2 accumulator"
+                        .into(),
+                )
+                .into());
+            }
+            Plonky3BlockProver::new().verify_epoch(&epoch_proof)?;
+            Some(ZkL1AnchorExtension {
+                epoch_start_height: pis.start_height,
+                prev_zk_utxo_root: pis.prev_zk_state.root_to_hash256(),
+                new_zk_utxo_root: pis.new_zk_state.root_to_hash256(),
+                new_next_leaf_index: pis.new_zk_state.next_leaf_index,
+                zk_proof_hash: epoch_proof.commitment_hash()?,
+            })
+        } else {
+            None
+        };
+
         Ok(L2AnchorCommitment {
             chain_id: self.chain_id,
             l2_height: target_h,
             l2_block_hash: pkg.block.hash(),
             utreexo_root_hash: pkg.block.header.utreexo_root_hash,
             pegout_merkle_root,
+            zk_anchor,
         })
+    }
+
+    fn load_contiguous_packages(
+        &self,
+        start_height: u64,
+        end_height: u64,
+    ) -> Result<Vec<BlockPackage>, NodeError> {
+        if start_height == 0 || end_height < start_height {
+            return Err(ZkProverError::InvalidWitness(format!(
+                "invalid block range {start_height}..={end_height}"
+            ))
+            .into());
+        }
+        let count = end_height - start_height + 1;
+        if count > MAX_ZK_EPOCH_BLOCKS as u64 {
+            return Err(ZkProverError::InvalidWitness(format!(
+                "epoch block count {count} exceeds max {MAX_ZK_EPOCH_BLOCKS}"
+            ))
+            .into());
+        }
+        let mut packages = Vec::with_capacity(count as usize);
+        for h in start_height..=end_height {
+            let p = self
+                .store
+                .get_block_package(h)?
+                .ok_or(ZkProverError::BlockNotFound(h))?;
+            packages.push(p);
+        }
+        Ok(packages)
+    }
+
+    fn get_zk_state_root_at(
+        &self,
+        height: u64,
+    ) -> Result<Option<ZkAccumulatorState>, NodeError> {
+        if height == 0 {
+            return Ok(Some(Poseidon2UtxoTree::new().state()));
+        }
+        if height > self.tip.height {
+            return Ok(None);
+        }
+        if let Some(st) = self.store.get_zk_state_root(height)? {
+            return Ok(Some(st));
+        }
+        if height == self.tip.height
+            && let Some(ref tree) = self.zk_tree
+        {
+            return Ok(Some(tree.state()));
+        }
+        // Preserve the 0-UTXO stateless profile on Validator nodes: never reconstruct
+        // the full UTXO tree or mutate redb during a read-only state root query.
+        if self.mode == NodeMode::Validator {
+            return Ok(None);
+        }
+        let tree = recover_zk_tree_at_height(&self.store, height)?;
+        let st = tree.state();
+        self.store.save_zk_state_root(height, &st)?;
+        Ok(Some(st))
+    }
+
+    fn build_zk_epoch_witness(
+        &self,
+        start_height: u64,
+        end_height: u64,
+    ) -> Result<ZkEpochWitness, NodeError> {
+        let packages = self.load_contiguous_packages(start_height, end_height)?;
+        let mut base_tree = recover_zk_tree_at_height(&self.store, start_height - 1)?;
+        let witness = base_tree.extract_epoch_witness(&packages)?;
+        Ok(witness)
+    }
+
+    fn validate_and_save_zk_epoch_proof(&self, proof: ZkEpochProof) -> Result<(), NodeError> {
+        let pis = &proof.public_inputs;
+        let packages = self.load_contiguous_packages(pis.start_height, pis.end_height)?;
+        let first = &packages[0].block;
+        let last = &packages[packages.len() - 1].block;
+        let expected_io = compute_stateless_epoch_io_commitment(&packages)?;
+        if pis.first_prev_block_hash != first.header.prev_block_hash
+            || pis.last_block_hash != last.hash()
+            || pis.last_utreexo_root_hash != last.header.utreexo_root_hash
+            || pis.last_l1_anchor_height != last.header.l1_anchor_height
+            || pis.tx_io_commitment != expected_io
+        {
+            return Err(ZkProverError::InvalidWitness(
+                "zk epoch proof public header or tx_io_commitment mismatch".into(),
+            )
+            .into());
+        }
+        if let Some(expected_prev) = self.get_zk_state_root_at(pis.start_height - 1)?
+            && pis.prev_zk_state != expected_prev
+        {
+            return Err(ZkProverError::InvalidWitness(
+                "zk epoch proof prev_zk_state mismatch against accumulator state".into(),
+            )
+            .into());
+        }
+        if let Some(expected_new) = self.get_zk_state_root_at(pis.end_height)?
+            && pis.new_zk_state != expected_new
+        {
+            return Err(ZkProverError::InvalidWitness(
+                "zk epoch proof new_zk_state mismatch against accumulator state".into(),
+            )
+            .into());
+        }
+        self.store.save_zk_epoch_proof(&proof)?;
+        Ok(())
     }
 
     fn publish_l1_anchor(&self, height: Option<u64>) -> Result<L1AnchorRecord, NodeError> {
@@ -1233,6 +1574,17 @@ impl NodeActor {
                 let cp_bytes = bridge.to_bytes()?;
                 self.store
                     .save_forest_checkpoint(transition.new_tip.height, &cp_bytes)?;
+            }
+        }
+
+        if let Some(ref mut zk_tree) = self.zk_tree {
+            let zk_state = zk_tree.apply_block_fast(&package)?;
+            self.store
+                .save_zk_state_root(transition.new_tip.height, &zk_state)?;
+            if transition.new_tip.height.is_multiple_of(FOREST_CHECKPOINT_INTERVAL) {
+                let zk_cp = zk_tree.to_compressed_bytes()?;
+                self.store
+                    .save_zk_tree_checkpoint(transition.new_tip.height, &zk_cp)?;
             }
         }
 
@@ -1526,6 +1878,7 @@ impl NodeActor {
                 self.tip.height,
                 &self.stump,
             )?);
+            self.zk_tree = Some(recover_zk_tree_at_height(&self.store, self.tip.height)?);
         }
 
         tracing::warn!(
@@ -1544,6 +1897,12 @@ impl NodeActor {
             && let Ok(bytes) = bridge.to_bytes()
         {
             let _ = self.store.save_forest_checkpoint(self.tip.height, &bytes);
+        }
+        if let Some(ref zk_tree) = self.zk_tree
+            && self.tip.height > 0
+            && let Ok(bytes) = zk_tree.to_compressed_bytes()
+        {
+            let _ = self.store.save_zk_tree_checkpoint(self.tip.height, &bytes);
         }
     }
 }
@@ -1593,6 +1952,35 @@ fn recover_bridge_at_height(
     Ok(bridge)
 }
 
+/// Reconstructs `Poseidon2UtxoTree` at `target_height` from the nearest `ZK_TREE_CHECKPOINTS_TABLE`
+/// snapshot `<= target_height` plus fast block replay.
+fn recover_zk_tree_at_height(
+    store: &RedbStore,
+    target_height: u64,
+) -> Result<Poseidon2UtxoTree, NodeError> {
+    if target_height == 0 {
+        return Ok(Poseidon2UtxoTree::new());
+    }
+    let (cp_height, cp_bytes) = store
+        .load_latest_zk_tree_checkpoint_at_or_below(target_height)?
+        .unwrap_or((0, Vec::new()));
+    let mut tree = Poseidon2UtxoTree::from_compressed_bytes(&cp_bytes)?;
+    for h in (cp_height + 1)..=target_height {
+        let pkg = store
+            .get_block_package(h)?
+            .ok_or(ZkProverError::BlockNotFound(h))?;
+        let st = tree.apply_block_fast(&pkg)?;
+        if store.get_zk_state_root(h)?.is_none() {
+            store.save_zk_state_root(h, &st)?;
+        }
+        if h.is_multiple_of(FOREST_CHECKPOINT_INTERVAL) {
+            let zk_cp = tree.to_compressed_bytes()?;
+            store.save_zk_tree_checkpoint(h, &zk_cp)?;
+        }
+    }
+    Ok(tree)
+}
+
 /// Background worker handle that asynchronously proves committed blocks with Plonky3.
 pub struct ZkProverWorkerHandle {
     shutdown_tx: watch::Sender<bool>,
@@ -1634,6 +2022,26 @@ pub fn spawn_zk_prover_worker(handle: NodeHandle) -> ZkProverWorkerHandle {
                                     "background Plonky3 ZK-STARK proving skipped"
                                 ),
                             }
+                            let ep_len = handle.zk_epoch_blocks();
+                            if ep_len > 0 && height.is_multiple_of(ep_len) {
+                                let start_h = height - ep_len + 1;
+                                match handle.prove_epoch(start_h, height).await {
+                                    Ok(ep_proof) => tracing::info!(
+                                        start_height = start_h,
+                                        end_height = height,
+                                        trace_rows = ep_proof.trace_rows,
+                                        proof_bytes = ep_proof.proof_bytes.len(),
+                                        proving_time_ms = ep_proof.proving_time_ms,
+                                        "generated Plonky3 ZK-STARK multi-block epoch proof"
+                                    ),
+                                    Err(e) => tracing::warn!(
+                                        start_height = start_h,
+                                        end_height = height,
+                                        error = %e,
+                                        "background Plonky3 ZK-STARK epoch proving skipped"
+                                    ),
+                                }
+                            }
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -1645,6 +2053,12 @@ pub fn spawn_zk_prover_worker(handle: NodeHandle) -> ZkProverWorkerHandle {
                                 && st.height > 0
                             {
                                 let _ = handle.prove_block_at_height(st.height).await;
+                                let ep_len = handle.zk_epoch_blocks();
+                                if ep_len > 0 && st.height >= ep_len {
+                                    let end_h = (st.height / ep_len) * ep_len;
+                                    let start_h = end_h - ep_len + 1;
+                                    let _ = handle.prove_epoch(start_h, end_h).await;
+                                }
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -1663,6 +2077,7 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), NodeError>>();
 
     let handle_zk_prover = config.zk_prover.clone();
+    let handle_zk_epoch_blocks = config.zk_epoch_blocks;
     let handle_metrics = config.metrics.clone();
     let events_clone = events_tx.clone();
     std::thread::Builder::new()
@@ -1684,6 +2099,10 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     NodeMode::Bridge => Some(recover_bridge_at_height(&store, tip.height, &stump)?),
                     NodeMode::Validator => None,
                 };
+                let zk_tree = match config.mode {
+                    NodeMode::Bridge => Some(recover_zk_tree_at_height(&store, tip.height)?),
+                    NodeMode::Validator => None,
+                };
 
                 let mut block_hash_index = HashMap::new();
                 for h in 1..=tip.height {
@@ -1701,6 +2120,7 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     committee,
                     mempool: Mempool::new(config.mempool_config),
                     bridge,
+                    zk_tree,
                     l1_settlement: config.l1_settlement,
                     pending_compact: HashMap::new(),
                     pending_compact_order: VecDeque::new(),
@@ -1739,6 +2159,7 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
             tx: cmd_tx,
             events: events_tx,
             zk_prover: handle_zk_prover,
+            zk_epoch_blocks: handle_zk_epoch_blocks,
             zk_prove_gate: Arc::new(Semaphore::new(1)),
             metrics: handle_metrics,
         }),

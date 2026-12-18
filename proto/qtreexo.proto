@@ -22,9 +22,11 @@ service QtreexoNode {
   rpc ListL1Anchors(ListL1AnchorsRequest) returns (ListL1AnchorsResponse);
   rpc PublishL1Anchor(PublishL1AnchorRequest) returns (L1AnchorRecordMsg);
 
-  // Plonky3 ZK-STARK block validity proofs
+  // Plonky3 ZK-STARK block & multi-block Merkle epoch validity proofs
   rpc GetBlockZkProof(GetBlockZkProofRequest) returns (GetBlockZkProofResponse);
   rpc VerifyBlockZkProof(VerifyBlockZkProofRequest) returns (VerifyBlockZkProofResponse);
+  rpc GetEpochZkProof(GetEpochZkProofRequest) returns (GetEpochZkProofResponse);
+  rpc VerifyEpochZkProof(VerifyEpochZkProofRequest) returns (VerifyEpochZkProofResponse);
 
   // Reactive zero-polling server streams
   rpc SubscribeBlocks(SubscribeBlocksRequest) returns (stream BlockEvent);
@@ -170,6 +172,12 @@ message L1AnchorRecordMsg {
   string bitcoin_txid_display = 8;
   string taproot_script_pubkey_hex = 9;
   bool broadcast = 10;
+  bool has_zk_anchor = 11;
+  uint64 zk_epoch_start_height = 12;
+  bytes prev_zk_utxo_root = 13;
+  bytes new_zk_utxo_root = 14;
+  uint64 new_next_leaf_index = 15;
+  bytes zk_proof_hash = 16;
 }
 
 message ListL1AnchorsResponse {
@@ -239,4 +247,43 @@ message VerifyBlockZkProofResponse {
   uint64 height = 2;
   bytes block_hash = 3;
   string error = 4;
+}
+
+message GetEpochZkProofRequest {
+  uint64 start_height = 1;
+  uint64 end_height = 2;
+  bool generate_if_missing = 3;
+}
+
+message GetEpochZkProofResponse {
+  uint64 start_height = 1;
+  uint64 end_height = 2;
+  uint32 version = 3;
+  uint32 trace_rows = 4;
+  uint64 proving_time_ms = 5;
+  bytes prev_zk_utxo_root = 6;
+  uint64 prev_next_leaf_index = 7;
+  bytes new_zk_utxo_root = 8;
+  uint64 new_next_leaf_index = 9;
+  uint64 total_coinbase_sats = 10;
+  uint64 total_fees_sats = 11;
+  uint64 total_pegin_sats = 12;
+  uint64 total_pegout_sats = 13;
+  bytes last_block_hash = 14;
+  bytes last_utreexo_root_hash = 15;
+  bytes proof_commitment_hash = 16;
+  bytes proof_bytes = 17;
+}
+
+message VerifyEpochZkProofRequest {
+  bytes proof_bytes = 1;
+}
+
+message VerifyEpochZkProofResponse {
+  bool valid = 1;
+  uint64 start_height = 2;
+  uint64 end_height = 3;
+  bytes new_zk_utxo_root = 4;
+  uint64 new_next_leaf_index = 5;
+  string error = 6;
 }

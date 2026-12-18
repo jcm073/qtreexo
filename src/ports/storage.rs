@@ -3,7 +3,7 @@ use crate::domain::l1::{L1AnchorRecord, PegOutReceipt};
 use crate::domain::model::{
     BlockPackage, ChainTip, CommitteeConfig, OutPoint, UndoData, UtxoEntry,
 };
-use crate::ports::zk_prover::ZkBlockProof;
+use crate::ports::zk_prover::{ZkAccumulatorState, ZkBlockProof, ZkEpochProof};
 use rustreexo::stump::Stump;
 use thiserror::Error;
 
@@ -109,4 +109,40 @@ pub trait StateRepository {
 
     /// Loads a persisted Plonky3 ZK-STARK block proof for `height`.
     fn get_zk_proof(&self, height: u64) -> Result<Option<ZkBlockProof>, RepositoryError>;
+
+    /// Persists the 40-byte dual Poseidon2 accumulator state (`root` + `next_leaf_index`) at `height`.
+    fn save_zk_state_root(
+        &self,
+        height: u64,
+        state: &ZkAccumulatorState,
+    ) -> Result<(), RepositoryError>;
+
+    /// Loads the persisted 40-byte dual Poseidon2 accumulator state at `height`.
+    fn get_zk_state_root(&self, height: u64)
+        -> Result<Option<ZkAccumulatorState>, RepositoryError>;
+
+    /// Persists a zstd-compressed `Poseidon2UtxoTree` checkpoint at `height` (with sliding-window pruning).
+    fn save_zk_tree_checkpoint(&self, height: u64, bytes: &[u8]) -> Result<(), RepositoryError>;
+
+    /// Finds the highest persisted `Poseidon2UtxoTree` checkpoint with `cp_height <= target_height`.
+    fn load_latest_zk_tree_checkpoint_at_or_below(
+        &self,
+        target_height: u64,
+    ) -> Result<Option<(u64, Vec<u8>)>, RepositoryError>;
+
+    /// Persists a multi-block Plonky3 ZK-STARK epoch proof keyed by `(start_height, end_height)`.
+    fn save_zk_epoch_proof(&self, proof: &ZkEpochProof) -> Result<(), RepositoryError>;
+
+    /// Loads a persisted Plonky3 ZK-STARK epoch proof for `(start_height, end_height)`.
+    fn get_zk_epoch_proof(
+        &self,
+        start_height: u64,
+        end_height: u64,
+    ) -> Result<Option<ZkEpochProof>, RepositoryError>;
+
+    /// Finds the latest persisted `ZkEpochProof` whose `end_height == target_height`.
+    fn find_zk_epoch_proof_ending_at(
+        &self,
+        target_height: u64,
+    ) -> Result<Option<ZkEpochProof>, RepositoryError>;
 }

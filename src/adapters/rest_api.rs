@@ -8,7 +8,10 @@ use crate::domain::crypto::{PqKem, PqKemPublicKey, PqKemSecretKey, PqSealedEnvel
 use crate::domain::l1::{L1AnchorRecord, PegOutBurnProof, PegOutReceipt};
 use crate::domain::model::{Block, Transaction};
 use crate::ports::settlement::SettlementError;
-use crate::ports::zk_prover::{ZkBlockProof, ZkBlockPublicInputs, ZkProverError};
+use crate::ports::zk_prover::{
+    ZkAccumulatorState, ZkBlockProof, ZkBlockPublicInputs, ZkEpochProof, ZkEpochPublicInputs,
+    ZkProverError,
+};
 use axum::{
     Json, Router,
     body::Body,
@@ -114,6 +117,57 @@ impl ZkProofResponse {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ZkAccumulatorResponse {
+    pub height: u64,
+    pub root: [u32; 8],
+    pub root_hex: String,
+    pub next_leaf_index: u64,
+}
+
+impl ZkAccumulatorResponse {
+    fn from_state(height: u64, state: ZkAccumulatorState) -> Self {
+        Self {
+            height,
+            root: state.root,
+            root_hex: hex::encode(state.root_to_hash256()),
+            next_leaf_index: state.next_leaf_index,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ZkEpochProofResponse {
+    pub start_height: u64,
+    pub end_height: u64,
+    pub version: u8,
+    pub verified: bool,
+    pub trace_rows: u32,
+    pub proving_time_ms: u64,
+    pub proof_size_bytes: usize,
+    pub proof_commitment_hex: String,
+    pub public_inputs: ZkEpochPublicInputs,
+    pub proof_hex: String,
+}
+
+impl ZkEpochProofResponse {
+    fn from_proof(proof: ZkEpochProof, verified: bool) -> Result<Self, ZkProverError> {
+        let commitment_hex = hex::encode(proof.commitment_hash()?);
+        Ok(Self {
+            start_height: proof.public_inputs.start_height,
+            end_height: proof.public_inputs.end_height,
+            version: proof.version,
+            verified,
+            trace_rows: proof.trace_rows,
+            proving_time_ms: proof.proving_time_ms,
+            proof_size_bytes: proof.proof_bytes.len(),
+            proof_commitment_hex: commitment_hex,
+            public_inputs: proof.public_inputs,
+            proof_hex: hex::encode(&proof.proof_bytes),
+        })
+    }
+}
+
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -174,6 +228,10 @@ fn normalize_rest_route(path: &str) -> &'static str {
         "/l1/anchor" => "/l1/anchor",
         _ if path.starts_with("/blocks/") && path.ends_with("/zk-proof") => {
             "/blocks/{height}/zk-proof"
+        }
+        _ if path.starts_with("/zk/accumulator/") => "/zk/accumulator/{height}",
+        _ if path.starts_with("/zk/epochs/") && path.ends_with("/proof") => {
+            "/zk/epochs/{start_height}/{end_height}/proof"
         }
         _ if path.starts_with("/blocks/") => "/blocks/{height}",
         _ if path.starts_with("/address/") && path.ends_with("/balance") => {
@@ -261,6 +319,11 @@ pub fn build_router(state: RpcState) -> Router {
         .route(
             "/blocks/{height}/zk-proof",
             get(get_block_zk_proof).post(post_block_zk_proof),
+        )
+        .route("/zk/accumulator/{height}", get(get_zk_accumulator))
+        .route(
+            "/zk/epochs/{start_height}/{end_height}/proof",
+            get(get_epoch_zk_proof).post(post_epoch_zk_proof),
         )
         .route("/address/{pk_hash}/balance", get(get_balance))
         .route("/mempool", get(get_mempool))
@@ -494,6 +557,48 @@ async fn post_block_zk_proof(
     let proof = state.handle.prove_block_at_height(height).await?;
     state.handle.verify_zk_proof(proof.clone()).await?;
     Ok(Json(ZkProofResponse::from_proof(proof, true)))
+}
+
+async fn get_zk_accumulator(
+    State(state): State<RpcState>,
+    Path(height): Path<u64>,
+) -> Result<Json<ZkAccumulatorResponse>, ApiError> {
+    let Some(acc) = state.handle.get_zk_state_root(height).await? else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("poseidon2 accumulator state for block {height} not found"),
+        ));
+    };
+    Ok(Json(ZkAccumulatorResponse::from_state(height, acc)))
+}
+
+async fn get_epoch_zk_proof(
+    State(state): State<RpcState>,
+    Path((start_height, end_height)): Path<(u64, u64)>,
+) -> Result<Json<ZkEpochProofResponse>, ApiError> {
+    let Some(proof) = state
+        .handle
+        .get_zk_epoch_proof(start_height, end_height)
+        .await?
+    else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("zk-stark epoch proof for {start_height}..={end_height} not found"),
+        ));
+    };
+    state.handle.verify_zk_epoch_proof(proof.clone()).await?;
+    let resp = ZkEpochProofResponse::from_proof(proof, true).map_err(NodeError::from)?;
+    Ok(Json(resp))
+}
+
+async fn post_epoch_zk_proof(
+    State(state): State<RpcState>,
+    Path((start_height, end_height)): Path<(u64, u64)>,
+) -> Result<Json<ZkEpochProofResponse>, ApiError> {
+    let proof = state.handle.prove_epoch(start_height, end_height).await?;
+    state.handle.verify_zk_epoch_proof(proof.clone()).await?;
+    let resp = ZkEpochProofResponse::from_proof(proof, true).map_err(NodeError::from)?;
+    Ok(Json(resp))
 }
 
 pub struct RpcServerHandle {

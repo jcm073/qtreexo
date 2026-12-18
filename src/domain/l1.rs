@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 /// Canonical magic tag identifying Qtreexo Layer 1 Taproot anchor & Peg-Out commitments.
 pub const ANCHOR_MAGIC: [u8; 4] = *b"QTRX";
 
+/// Canonical magic tag identifying Qtreexo Layer 1 dual Utreexo + Plonky3 ZK-STARK epoch anchors.
+pub const ANCHOR_ZK_MAGIC: [u8; 4] = *b"QTRZ";
+
 /// Pure L2 burn receipt emitted whenever a transaction destroys L2 coins to settle back to Bitcoin L1.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PegOutReceipt {
@@ -207,7 +210,17 @@ impl PegOutBurnProof {
     }
 }
 
-/// Deterministic checkpoint commitment anchored onto Bitcoin L1 via Taproot BIP-341.
+/// Optional Plonky3 ZK-STARK epoch transition commitment embedded in `QTRZ` (224-byte) L1 anchors.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZkL1AnchorExtension {
+    pub epoch_start_height: u64,
+    pub prev_zk_utxo_root: Hash256,
+    pub new_zk_utxo_root: Hash256,
+    pub new_next_leaf_index: u64,
+    pub zk_proof_hash: Hash256,
+}
+
+/// Deterministic checkpoint commitment anchored onto Bitcoin L1 via Taproot BIP-341 / BIP-360 P2MR.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct L2AnchorCommitment {
     pub chain_id: u32,
@@ -215,33 +228,62 @@ pub struct L2AnchorCommitment {
     pub l2_block_hash: Hash256,
     pub utreexo_root_hash: Hash256,
     pub pegout_merkle_root: Hash256,
+    #[serde(default)]
+    pub zk_anchor: Option<ZkL1AnchorExtension>,
 }
 
 impl L2AnchorCommitment {
-    /// 112-byte Tapscript commitment payload:
-    /// `MAGIC(4) || chain_id_be(4) || l2_height_be(8) || l2_block_hash(32) || utreexo_root_hash(32) || pegout_merkle_root(32)`.
-    pub fn tapscript_payload(&self) -> [u8; 112] {
-        let mut out = [0u8; 112];
-        out[0..4].copy_from_slice(&ANCHOR_MAGIC);
-        out[4..8].copy_from_slice(&self.chain_id.to_be_bytes());
-        out[8..16].copy_from_slice(&self.l2_height.to_be_bytes());
-        out[16..48].copy_from_slice(&self.l2_block_hash);
-        out[48..80].copy_from_slice(&self.utreexo_root_hash);
-        out[80..112].copy_from_slice(&self.pegout_merkle_root);
-        out
+    /// Tapscript / P2MR commitment payload:
+    /// - `zk_anchor == None` (`QTRX`, 112 bytes):
+    ///   `MAGIC(4) || chain_id_be(4) || l2_height_be(8) || l2_block_hash(32) || utreexo_root_hash(32) || pegout_merkle_root(32)`
+    /// - `zk_anchor == Some` (`QTRZ`, 224 bytes <= 520-byte BIP-342 push limit):
+    ///   `QTRZ(4) || ...base(108)... || epoch_start_be(8) || prev_zk_root(32) || new_zk_root(32) || new_next_leaf_index_be(8) || zk_proof_hash(32)`
+    pub fn tapscript_payload(&self) -> Vec<u8> {
+        match &self.zk_anchor {
+            None => {
+                let mut out = Vec::with_capacity(112);
+                out.extend_from_slice(&ANCHOR_MAGIC);
+                out.extend_from_slice(&self.chain_id.to_be_bytes());
+                out.extend_from_slice(&self.l2_height.to_be_bytes());
+                out.extend_from_slice(&self.l2_block_hash);
+                out.extend_from_slice(&self.utreexo_root_hash);
+                out.extend_from_slice(&self.pegout_merkle_root);
+                out
+            }
+            Some(zk) => {
+                let mut out = Vec::with_capacity(224);
+                out.extend_from_slice(&ANCHOR_ZK_MAGIC);
+                out.extend_from_slice(&self.chain_id.to_be_bytes());
+                out.extend_from_slice(&self.l2_height.to_be_bytes());
+                out.extend_from_slice(&self.l2_block_hash);
+                out.extend_from_slice(&self.utreexo_root_hash);
+                out.extend_from_slice(&self.pegout_merkle_root);
+                out.extend_from_slice(&zk.epoch_start_height.to_be_bytes());
+                out.extend_from_slice(&zk.prev_zk_utxo_root);
+                out.extend_from_slice(&zk.new_zk_utxo_root);
+                out.extend_from_slice(&zk.new_next_leaf_index.to_be_bytes());
+                out.extend_from_slice(&zk.zk_proof_hash);
+                out
+            }
+        }
     }
 
-    /// Domain-separated BLAKE3 digest summarizing the full 112-byte anchor commitment.
+    /// Domain-separated BLAKE3 digest summarizing the full 112-byte (`QTRX`) or 224-byte (`QTRZ`) anchor commitment.
     pub fn commitment_hash(&self) -> Hash256 {
         hash::l1_anchor_commitment(&self.tapscript_payload())
     }
 
-    /// Compact 48-byte `OP_RETURN` payload suitable for standardness-safe L1 relay:
+    /// Compact 48-byte `OP_RETURN` payload suitable for standardness-safe L1 relay (`<= 80` bytes):
     /// `MAGIC(4) || chain_id_be(4) || l2_height_be(8) || commitment_hash(32)`.
     pub fn op_return_payload(&self) -> [u8; 48] {
         let digest = self.commitment_hash();
+        let magic = if self.zk_anchor.is_some() {
+            ANCHOR_ZK_MAGIC
+        } else {
+            ANCHOR_MAGIC
+        };
         let mut out = [0u8; 48];
-        out[0..4].copy_from_slice(&ANCHOR_MAGIC);
+        out[0..4].copy_from_slice(&magic);
         out[4..8].copy_from_slice(&self.chain_id.to_be_bytes());
         out[8..16].copy_from_slice(&self.l2_height.to_be_bytes());
         out[16..48].copy_from_slice(&digest);

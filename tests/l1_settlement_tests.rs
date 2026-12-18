@@ -398,6 +398,7 @@ fn taproot_anchor_cooperative_pegout_and_forced_exit_bip340_crypto() {
         l2_block_hash: [0xaa; 32],
         utreexo_root_hash: [0xbb; 32],
         pegout_merkle_root: [0xcc; 32],
+        zk_anchor: None,
     };
     let anchor_funding = L1FundingUtxo {
         txid: Txid::from_byte_array([0x12; 32]),

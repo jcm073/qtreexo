@@ -18,6 +18,7 @@ use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::model::{CommitteeConfig, DEFAULT_CHAIN_ID};
+use blockchain::ports::zk_prover::{DEFAULT_ZK_EPOCH_BLOCKS, MAX_ZK_EPOCH_BLOCKS};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -148,6 +149,9 @@ struct StartArgs {
     /// Enable background Plonky3 ZK-STARK proving for committed blocks (default: false)
     #[arg(long, default_value_t = false)]
     zk_prover: bool,
+    /// Number of blocks aggregated per automatic Plonky3 ZK-STARK epoch proof when `--zk-prover` is active (1..=64, 0 = disabled)
+    #[arg(long, default_value_t = DEFAULT_ZK_EPOCH_BLOCKS)]
+    zk_epoch_blocks: u64,
 }
 
 #[derive(Subcommand)]
@@ -443,7 +447,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 api_rate_limit_burst,
                 p2p_trace_propagation,
                 zk_prover,
+                zk_epoch_blocks,
             } = *args;
+            if zk_epoch_blocks > MAX_ZK_EPOCH_BLOCKS as u64 {
+                return Err(format!(
+                    "--zk-epoch-blocks ({zk_epoch_blocks}) cannot exceed {MAX_ZK_EPOCH_BLOCKS}"
+                )
+                .into());
+            }
             let resolved_log_format = LogFormat::from_str(&log_format)?;
             let resolved_otlp_endpoint = otlp_endpoint.or_else(|| {
                 std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -505,6 +516,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if zk_prover {
                 cfg.zk_prover = Some(Arc::new(Plonky3BlockProver::new()));
             }
+            cfg.zk_epoch_blocks = zk_epoch_blocks;
             cfg.metrics = telemetry.metrics.clone();
             let committee_cfg = build_committee_from_pks(&pks)?;
             cfg.committee = committee_cfg.clone();

@@ -1,29 +1,48 @@
-use blockchain::adapters::bitcoin_taproot::TaprootKeypair;
+use bitcoin::Txid;
+use bitcoin::hashes::Hash as _;
+use blockchain::adapters::bitcoin_taproot::{
+    L1FundingUtxo, TaprootKeypair, build_and_sign_p2mr_anchor_tx,
+    build_and_sign_taproot_anchor_tx, verify_p2mr_anchor_tx, verify_taproot_anchor_tx,
+    verify_taproot_key_spend,
+};
 use blockchain::adapters::grpc_api::proto::qtreexo_node_client::QtreexoNodeClient;
-use blockchain::adapters::grpc_api::proto::{GetBlockZkProofRequest, VerifyBlockZkProofRequest};
+use blockchain::adapters::grpc_api::proto::{
+    GetBlockZkProofRequest, GetEpochZkProofRequest, ListL1AnchorsRequest,
+    VerifyBlockZkProofRequest, VerifyEpochZkProofRequest,
+};
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::l1_settlement::StaticL1Settlement;
 use blockchain::adapters::node_actor::{NodeConfig, spawn_node_actor, spawn_zk_prover_worker};
 use blockchain::adapters::observability::{QtreexoMetrics, render_prometheus_metrics};
 use blockchain::adapters::plonky3_prover::{
-    Plonky3BlockProver, QtreexoBlockAir, build_witness_trace_and_public_values,
-    extract_verified_block_witness,
+    NUM_EPOCH_ZK_COLS, P2_OUT, Plonky3BlockProver, QtreexoBlockAir, QtreexoEpochStateAir,
+    build_epoch_trace_and_public_values, build_witness_trace_and_public_values,
+    extract_verified_block_witness, populate_poseidon2_16_cols,
 };
-use blockchain::adapters::rest_api::{RpcState, ZkProofResponse, spawn_rpc_server};
+use blockchain::adapters::poseidon2_accumulator::{
+    Poseidon2UtxoTree, compute_stateless_epoch_io_commitment, encode_utxo_leaf_chunks,
+    hash_utxo_leaf_poseidon2,
+};
+use blockchain::adapters::rest_api::{
+    RpcState, ZkAccumulatorResponse, ZkEpochProofResponse, ZkProofResponse, spawn_rpc_server,
+};
 use blockchain::domain::crypto::MlDsaSecretSeed;
+use blockchain::domain::l1::ANCHOR_ZK_MAGIC;
 use blockchain::domain::model::{
     BitcoinL1Origin, CommitteeConfig, DEFAULT_CHAIN_ID, OutPoint, Transaction, TxOut, UtxoEntry,
     block_subsidy,
 };
 use blockchain::ports::zk_prover::{
-    ZkBlockEvent, ZkBlockProof, ZkBlockPublicInputs, ZkBlockWitness, ZkProverError, ZkStateProver,
+    ZkBlockEvent, ZkBlockProof, ZkBlockPublicInputs, ZkBlockWitness, ZkEpochProof, ZkEpochStep,
+    ZkMerkleOpKind, ZkProverError, ZkStateProver,
 };
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use p3_air::check_all_constraints;
-use p3_baby_bear::BabyBear;
+use p3_baby_bear::{BabyBear, Poseidon2BabyBear, default_babybear_poseidon2_16};
 use p3_field::{PrimeCharacteristicRing, PrimeField32};
 use p3_matrix::Matrix;
+use p3_symmetric::{CryptographicHasher, PaddingFreeSponge, Permutation};
 use prometheus::Registry;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -566,6 +585,532 @@ async fn node_actor_async_zk_proving_rest_grpc_and_rollback() {
     assert_eq!(handle.get_zk_proof(2).await.expect("get after rollback"), None);
     let (after_status, _) = http_request(rpc.local_addr, "GET", "/blocks/2/zk-proof").await;
     assert_eq!(after_status, 404);
+
+    zk_worker.shutdown();
+    grpc.shutdown();
+    rpc.shutdown();
+    handle.shutdown().await;
+    let _ = meter_provider.shutdown();
+}
+
+#[test]
+fn poseidon2_gadget_parity_and_accumulator_checkpoint_roundtrip() {
+    // 1. Exact bit-for-bit parity between in-circuit safe-Rust Poseidon2 gadget and p3-baby-bear permutation.
+    let perm = default_babybear_poseidon2_16();
+    let sample_in: [BabyBear; 16] =
+        core::array::from_fn(|i| BabyBear::from_u32((i as u32 + 1) * 123_457));
+    let mut expected = sample_in;
+    perm.permute_mut(&mut expected);
+
+    let mut row = [BabyBear::ZERO; NUM_EPOCH_ZK_COLS];
+    let out = populate_poseidon2_16_cols(&mut row, &sample_in);
+    assert_eq!(out, expected);
+    assert_eq!(&row[P2_OUT..P2_OUT + 16], &expected);
+
+    // 2. Exact parity between hash_utxo_leaf_poseidon2 and PaddingFreeSponge<Perm, 16, 8, 8>.
+    let op = OutPoint {
+        txid: [0x5A; 32],
+        vout: 7,
+    };
+    let entry = UtxoEntry {
+        value: 123_456_789,
+        recipient_pk_hash: [0xC3; 32],
+        height: 42,
+    };
+    let leaf_digest = hash_utxo_leaf_poseidon2(&op, &entry);
+    let chunks = encode_utxo_leaf_chunks(&op, &entry);
+    let flat: Vec<BabyBear> = chunks
+        .iter()
+        .flat_map(|c| c.iter().map(|&v| BabyBear::from_u32(v)))
+        .collect();
+    let sponge = PaddingFreeSponge::<Poseidon2BabyBear<16>, 16, 8, 8>::new(perm);
+    let sponge_digest = sponge
+        .hash_slice(&flat)
+        .map(|v| v.as_canonical_u32());
+    assert_eq!(leaf_digest, sponge_digest);
+
+    // 3. Depth-32 Poseidon2UtxoTree insertion, tombstoning, anti-double-spend & zstd checkpoint roundtrip.
+    let mut tree = Poseidon2UtxoTree::new();
+    let root0 = tree.root();
+    let w1 = tree
+        .insert_utxo(ZkMerkleOpKind::CoinbaseCreate, op.clone(), entry.clone())
+        .expect("insert coinbase");
+    assert_eq!(w1.pos, 0);
+    assert_eq!(w1.old_root, root0);
+    assert_ne!(w1.new_root, root0);
+    assert_eq!(tree.next_leaf_index(), 1);
+    assert_eq!(tree.live_utxo_count(), 1);
+
+    // Duplicate outpoint insertion must fail.
+    assert!(
+        tree.insert_utxo(ZkMerkleOpKind::TxOutputCreate, op.clone(), entry.clone())
+            .is_err()
+    );
+
+    let op2 = OutPoint {
+        txid: [0x7B; 32],
+        vout: 1,
+    };
+    let entry2 = UtxoEntry {
+        value: 999_000,
+        recipient_pk_hash: [0x11; 32],
+        height: 43,
+    };
+    tree.insert_utxo(ZkMerkleOpKind::PegInCreate, op2.clone(), entry2.clone())
+        .expect("insert pegin");
+
+    // Checkpoint serialization roundtrip before spending.
+    let cp_bytes = tree.to_compressed_bytes().expect("compress checkpoint");
+    let mut raw_cp = zstd::bulk::decompress(&cp_bytes, 1024 * 1024).expect("decompress cp");
+    raw_cp.push(0xAA);
+    let trailing_cp = zstd::bulk::compress(&raw_cp, 3).expect("recompress trailing cp");
+    assert!(
+        Poseidon2UtxoTree::from_compressed_bytes(&trailing_cp).is_err(),
+        "checkpoint loader must reject trailing postcard bytes"
+    );
+    let mut restored =
+        Poseidon2UtxoTree::from_compressed_bytes(&cp_bytes).expect("restore checkpoint");
+    assert_eq!(restored.state(), tree.state());
+    assert_eq!(restored.live_utxo_count(), 2);
+
+    // Spending replaces leaf 0 with SPENT_TOMBSTONE; double-spending fails cleanly.
+    let spend_w = restored
+        .spend_utxo(&op, &entry)
+        .expect("spend live utxo on restored tree");
+    assert_eq!(spend_w.pos, 0);
+    assert_eq!(restored.live_utxo_count(), 1);
+    assert!(restored.spend_utxo(&op, &entry).is_err());
+    // Wrong value on spend of op2 must also fail.
+    let mut wrong_entry2 = entry2;
+    wrong_entry2.value += 1;
+    assert!(restored.spend_utxo(&op2, &wrong_entry2).is_err());
+}
+
+#[tokio::test]
+async fn plonky3_epoch_merkle_air_soundness_rejects_fake_utxo_value_and_double_spend() {
+    let db = TempDb::new("epoch_soundness");
+    let (committee, voters) = build_bft_committee();
+    let (alice_seed, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
+    let alice_hash = alice_pk.to_pubkey_hash();
+    let (_, bob_pk) = MlDsaSecretSeed::generate().expect("bob");
+    let bob_hash = bob_pk.to_pubkey_hash();
+
+    let l1 = Arc::new(StaticL1Settlement::new(100));
+    let mut cfg = NodeConfig::bridge(&db.path);
+    cfg.committee = Some(committee);
+    cfg.l1_settlement = l1.clone();
+    let handle = spawn_node_actor(cfg).expect("spawn bridge");
+
+    // Block 1: Coinbase to Alice.
+    let pkg1 = handle
+        .produce_block(Some(alice_hash), vec![], voters.clone(), [0u8; 32], 100)
+        .await
+        .expect("produce block 1");
+    let cb1_txid = pkg1.block.transactions[0].txid().expect("cb1 txid");
+    let cb1_val = pkg1.block.transactions[0].body.outputs[0].value;
+    let cb1_entry = UtxoEntry {
+        value: cb1_val,
+        recipient_pk_hash: alice_hash,
+        height: 1,
+    };
+
+    // Block 2: Peg-In + standard transfer + Peg-Out + fee.
+    l1.set_height(110);
+    let pegin_tx = Transaction::pegin(
+        DEFAULT_CHAIN_ID,
+        vec![TxOut::pegin(
+            40_000,
+            bob_hash,
+            BitcoinL1Origin {
+                l1_txid: [0xCD; 32],
+                l1_vout: 0,
+                l1_block_height: 100,
+            },
+        )],
+    );
+    let dest_kp = TaprootKeypair::generate().expect("taproot dest");
+    let dest_spk = dest_kp.p2tr_script_pubkey().expect("p2tr spk").into_bytes();
+    let fee = 2_000u64;
+    let pegout_val = 15_000u64;
+    let mut spend_tx = Transaction::unsigned(
+        DEFAULT_CHAIN_ID,
+        vec![OutPoint {
+            txid: cb1_txid,
+            vout: 0,
+        }],
+        vec![
+            TxOut::standard(cb1_val - pegout_val - fee, bob_hash),
+            TxOut::pegout(pegout_val, dest_spk, false),
+        ],
+    );
+    spend_tx
+        .sign_all_inputs(&[(&alice_seed, &cb1_entry)])
+        .expect("sign spend tx");
+    handle.submit_tx(spend_tx).await.expect("submit spend tx");
+
+    let pkg2 = handle
+        .produce_block(Some(alice_hash), vec![pegin_tx], voters, [0x22; 32], 100)
+        .await
+        .expect("produce block 2");
+
+    let packages = vec![pkg1, pkg2];
+    let stateless_io =
+        compute_stateless_epoch_io_commitment(&packages).expect("stateless io commitment");
+
+    // Stateless Watchtower checks: tampered transactions (merkle_root mismatch) or extra
+    // unconsumed spent_utxos in BlockPackage must be rejected immediately.
+    let mut bad_merkle_pkgs = packages.clone();
+    bad_merkle_pkgs[1].block.transactions[0].body.outputs[0].value += 1;
+    assert!(compute_stateless_epoch_io_commitment(&bad_merkle_pkgs).is_err());
+
+    let mut extra_spent_pkgs = packages.clone();
+    extra_spent_pkgs[0].spent_utxos.push(blockchain::domain::model::SpentUtxo {
+        outpoint: OutPoint {
+            txid: [0xEE; 32],
+            vout: 7,
+        },
+        entry: cb1_entry.clone(),
+    });
+    assert!(compute_stateless_epoch_io_commitment(&extra_spent_pkgs).is_err());
+
+    let mut tree = Poseidon2UtxoTree::new();
+    let witness = tree
+        .extract_epoch_witness(&packages)
+        .expect("extract 2-block epoch witness");
+    assert_eq!(witness.public_inputs.tx_io_commitment, stateless_io);
+    assert_eq!(witness.public_inputs.new_zk_state.next_leaf_index, 4); // cb1, cb2, pegin, bob_out (pegout excluded!)
+
+    let prover = Plonky3BlockProver::new();
+    let epoch_proof = prover.prove_epoch(&witness).expect("prove 2-block epoch");
+    prover
+        .verify_epoch(&epoch_proof)
+        .expect("verify valid 2-block epoch proof");
+
+    let (valid_trace, valid_pvs) =
+        build_epoch_trace_and_public_values(&witness).expect("build epoch trace");
+    let report = check_all_constraints(&QtreexoEpochStateAir, &valid_trace, &valid_pvs, None);
+    assert!(
+        report.failures.is_empty(),
+        "unexpected epoch AIR failures: {:?}",
+        report.failures
+    );
+
+    // (a) Forging spent UTXO value relative to its Merkle leaf hash must fail cleanly.
+    let mut forged_val_witness = witness.clone();
+    for step in &mut forged_val_witness.blocks[1].steps {
+        if let ZkEpochStep::MerkleUtxo(mw) = step
+            && mw.kind == ZkMerkleOpKind::TxInputSpend
+        {
+            mw.entry.value += 5_000;
+        }
+    }
+    assert!(matches!(
+        prover.prove_epoch(&forged_val_witness),
+        Err(ZkProverError::InvalidWitness(_))
+    ));
+
+    // (b) Tampering with a Merkle sibling in the witness must fail old_root verification.
+    let mut forged_sib_witness = witness.clone();
+    for step in &mut forged_sib_witness.blocks[1].steps {
+        if let ZkEpochStep::MerkleUtxo(mw) = step
+            && mw.kind == ZkMerkleOpKind::TxInputSpend
+        {
+            mw.siblings[0][0] = (mw.siblings[0][0] + 1) % BabyBear::ORDER_U32;
+        }
+    }
+    assert!(matches!(
+        prover.prove_epoch(&forged_sib_witness),
+        Err(ZkProverError::InvalidWitness(_))
+    ));
+
+    // (b2) A standard transaction witness stripped of all outputs (TxInputSpend -> TxFee) must fail.
+    let mut zero_out_witness = witness;
+    zero_out_witness.blocks[1].steps.retain(|s| {
+        !matches!(
+            s,
+            ZkEpochStep::PegOut { .. }
+                | ZkEpochStep::MerkleUtxo(_)
+                    if matches!(s, ZkEpochStep::PegOut { .. })
+                        || matches!(s, ZkEpochStep::MerkleUtxo(mw) if mw.kind == ZkMerkleOpKind::TxOutputCreate)
+        )
+    });
+    assert!(matches!(
+        prover.prove_epoch(&zero_out_witness),
+        Err(ZkProverError::InvalidWitness(_))
+    ));
+
+    // (c) Direct polynomial soundness: mutating a Poseidon2 permutation output cell violates AIR constraints.
+    let mut bad_p2_trace = valid_trace;
+    bad_p2_trace.values[P2_OUT] += BabyBear::ONE;
+    let p2_report = check_all_constraints(&QtreexoEpochStateAir, &bad_p2_trace, &valid_pvs, None);
+    assert!(
+        !p2_report.failures.is_empty(),
+        "epoch AIR failed to detect corrupted Poseidon2 permutation output"
+    );
+
+    // (d) Tampering with new_zk_state.root or tx_io_commitment in ZkEpochProof must fail verify_epoch.
+    let mut bad_root_proof = epoch_proof.clone();
+    bad_root_proof.public_inputs.new_zk_state.root[0] =
+        (bad_root_proof.public_inputs.new_zk_state.root[0] + 1) % BabyBear::ORDER_U32;
+    assert!(prover.verify_epoch(&bad_root_proof).is_err());
+
+    let mut bad_io_proof = epoch_proof;
+    bad_io_proof.public_inputs.tx_io_commitment[0] =
+        (bad_io_proof.public_inputs.tx_io_commitment[0] + 1) % BabyBear::ORDER_U32;
+    assert!(prover.verify_epoch(&bad_io_proof).is_err());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn epoch_proving_worker_rest_grpc_l1_qtrz_anchor_and_rollback() {
+    let db = TempDb::new("epoch_worker_qtrz");
+    let (committee, voters) = build_bft_committee();
+    let (alice_seed, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
+    let alice_hash = alice_pk.to_pubkey_hash();
+    let (_, bob_pk) = MlDsaSecretSeed::generate().expect("bob");
+    let bob_hash = bob_pk.to_pubkey_hash();
+
+    let (reg, meter_provider, metrics) = isolated_prometheus_metrics();
+
+    let mut cfg = NodeConfig::bridge(&db.path);
+    cfg.committee = Some(committee);
+    cfg.zk_prover = Some(Arc::new(Plonky3BlockProver::new()));
+    cfg.zk_epoch_blocks = 3;
+    cfg.metrics = metrics.clone();
+    let handle = spawn_node_actor(cfg).expect("spawn bridge");
+    let zk_worker = spawn_zk_prover_worker(handle.clone());
+
+    let mut rpc_state = RpcState::new(handle.clone(), None);
+    rpc_state.metrics = metrics.clone();
+    rpc_state.prometheus_registry = Some(reg.clone());
+    let rpc = spawn_rpc_server("127.0.0.1:0".parse().expect("rpc addr"), rpc_state)
+        .await
+        .expect("spawn rpc");
+
+    let mut grpc_state = GrpcState::new(handle.clone(), None);
+    grpc_state.metrics = metrics;
+    let grpc = spawn_grpc_server("127.0.0.1:0".parse().expect("grpc addr"), grpc_state)
+        .await
+        .expect("spawn grpc");
+
+    // Block 1: Coinbase to Alice.
+    let pkg1 = handle
+        .produce_block(Some(alice_hash), vec![], voters.clone(), [0u8; 32], 100)
+        .await
+        .expect("produce block 1");
+
+    // Block 2: Payment Alice -> Bob.
+    handle
+        .build_and_submit_payment(alice_seed.clone(), bob_hash, 30_000, 1_000)
+        .await
+        .expect("submit payment 1");
+    let pkg2 = handle
+        .produce_block(Some(alice_hash), vec![], voters.clone(), [0u8; 32], 100)
+        .await
+        .expect("produce block 2");
+
+    // Block 3 (closes 3-block epoch 1..=3): Peg-Out burn from Alice.
+    let dest_kp = TaprootKeypair::generate().expect("dest kp");
+    let dest_spk = dest_kp.p2tr_script_pubkey().expect("p2tr spk").into_bytes();
+    handle
+        .build_and_submit_pegout(alice_seed, dest_spk, 12_000, 500, false)
+        .await
+        .expect("submit pegout");
+    let pkg3 = handle
+        .produce_block(Some(alice_hash), vec![], voters, [0u8; 32], 100)
+        .await
+        .expect("produce block 3");
+
+    // Poll until background ZkProverWorker finishes proving Epoch 1..=3.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let ep_proof = loop {
+        if let Some(p) = handle
+            .get_zk_epoch_proof(1, 3)
+            .await
+            .expect("get epoch proof")
+        {
+            break p;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for background Marco 4B epoch proof"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(ep_proof.public_inputs.start_height, 1);
+    assert_eq!(ep_proof.public_inputs.end_height, 3);
+    assert_eq!(ep_proof.public_inputs.total_fees, 1_500);
+    assert_eq!(ep_proof.public_inputs.total_pegout, 12_000);
+
+    // Stateless Watchtower tx_io_commitment verification over [pkg1, pkg2, pkg3] (0 UTXOs needed!).
+    let expected_io = compute_stateless_epoch_io_commitment(&[pkg1, pkg2, pkg3])
+        .expect("stateless watchtower io");
+    assert_eq!(ep_proof.public_inputs.tx_io_commitment, expected_io);
+
+    // REST GET /zk/accumulator/3 and GET /zk/epochs/1/3/proof
+    let (acc_status, acc_body) = http_request(rpc.local_addr, "GET", "/zk/accumulator/3").await;
+    assert_eq!(acc_status, 200, "unexpected accumulator body: {acc_body}");
+    let acc_resp: ZkAccumulatorResponse =
+        serde_json::from_str(&acc_body).expect("parse ZkAccumulatorResponse");
+    assert_eq!(acc_resp.height, 3);
+    assert_eq!(
+        acc_resp.next_leaf_index,
+        ep_proof.public_inputs.new_zk_state.next_leaf_index
+    );
+
+    let (ep_status, ep_body) =
+        http_request(rpc.local_addr, "GET", "/zk/epochs/1/3/proof").await;
+    assert_eq!(ep_status, 200, "unexpected epoch proof body: {ep_body}");
+    let ep_rest: ZkEpochProofResponse =
+        serde_json::from_str(&ep_body).expect("parse ZkEpochProofResponse");
+    assert!(ep_rest.verified);
+    assert_eq!(ep_rest.start_height, 1);
+    assert_eq!(ep_rest.end_height, 3);
+
+    // gRPC GetEpochZkProof & VerifyEpochZkProof
+    let mut grpc_client = QtreexoNodeClient::connect(format!("http://{}", grpc.local_addr))
+        .await
+        .expect("connect grpc");
+    let ep_grpc = grpc_client
+        .get_epoch_zk_proof(GetEpochZkProofRequest {
+            start_height: 1,
+            end_height: 3,
+            generate_if_missing: false,
+        })
+        .await
+        .expect("grpc get_epoch_zk_proof")
+        .into_inner();
+    assert_eq!(ep_grpc.start_height, 1);
+    assert_eq!(ep_grpc.end_height, 3);
+    assert_eq!(ep_grpc.total_fees_sats, 1_500);
+    assert_eq!(ep_grpc.total_pegout_sats, 12_000);
+
+    let verify_ep_ok = grpc_client
+        .verify_epoch_zk_proof(VerifyEpochZkProofRequest {
+            proof_bytes: ep_grpc.proof_bytes.clone(),
+        })
+        .await
+        .expect("grpc verify_epoch_zk_proof")
+        .into_inner();
+    assert!(verify_ep_ok.valid);
+
+    let mut bad_ep: ZkEpochProof =
+        postcard::from_bytes(&ep_grpc.proof_bytes).expect("decode ZkEpochProof");
+    let mid = bad_ep.proof_bytes.len() / 2;
+    bad_ep.proof_bytes[mid] ^= 0x01;
+    let bad_ep_bytes = postcard::to_allocvec(&bad_ep).expect("encode bad ZkEpochProof");
+    let verify_ep_bad = grpc_client
+        .verify_epoch_zk_proof(VerifyEpochZkProofRequest {
+            proof_bytes: bad_ep_bytes,
+        })
+        .await
+        .expect("grpc verify bad epoch")
+        .into_inner();
+    assert!(!verify_ep_bad.valid);
+    assert!(!verify_ep_bad.error.is_empty());
+
+    let mut trailing_ep_bytes = ep_grpc.proof_bytes.clone();
+    trailing_ep_bytes.push(0x00);
+    let trailing_err = grpc_client
+        .verify_epoch_zk_proof(VerifyEpochZkProofRequest {
+            proof_bytes: trailing_ep_bytes,
+        })
+        .await
+        .expect_err("gRPC VerifyEpochZkProof must reject trailing bytes");
+    assert_eq!(trailing_err.code(), tonic::Code::InvalidArgument);
+
+    // Bitcoin L1 QTRZ Dual Anchor Commitment (224B Tapscript/P2MR + 48B OP_RETURN)
+    let commitment = handle
+        .build_anchor_commitment(Some(3))
+        .await
+        .expect("build QTRZ L1 anchor commitment");
+    let zk_ext = commitment
+        .zk_anchor
+        .as_ref()
+        .expect("zk_anchor extension populated");
+    assert_eq!(zk_ext.epoch_start_height, 1);
+    assert_eq!(
+        zk_ext.new_next_leaf_index,
+        ep_proof.public_inputs.new_zk_state.next_leaf_index
+    );
+    assert_eq!(
+        zk_ext.zk_proof_hash,
+        ep_proof.commitment_hash().expect("proof hash")
+    );
+
+    let tap_payload = commitment.tapscript_payload();
+    assert_eq!(tap_payload.len(), 224);
+    assert_eq!(&tap_payload[0..4], &ANCHOR_ZK_MAGIC);
+    let op_ret = commitment.op_return_payload();
+    assert_eq!(&op_ret[0..4], &ANCHOR_ZK_MAGIC);
+
+    // Sign and verify real BIP-341 Taproot P2TR & BIP-360 P2MR Bitcoin L1 anchor transactions with QTRZ!
+    let fed_kp = TaprootKeypair::generate().expect("fed kp");
+    let funding = L1FundingUtxo {
+        txid: Txid::from_byte_array([0x44; 32]),
+        vout: 0,
+        value_sats: 25_000,
+        script_pubkey: fed_kp.p2tr_script_pubkey().expect("fed spk"),
+    };
+    let (p2tr_tx, _) = build_and_sign_taproot_anchor_tx(
+        &fed_kp,
+        None,
+        &funding,
+        &commitment,
+        1_000,
+        funding.script_pubkey.clone(),
+    )
+    .expect("build QTRZ P2TR tx");
+    verify_taproot_anchor_tx(
+        &p2tr_tx,
+        fed_kp.x_only_public_key().expect("xonly"),
+        &commitment,
+    )
+    .expect("verify QTRZ P2TR outputs");
+    verify_taproot_key_spend(&p2tr_tx, 0, &[funding.to_prevout()])
+        .expect("verify QTRZ P2TR Schnorr signature");
+
+    let (p2mr_tx, _) = build_and_sign_p2mr_anchor_tx(
+        &fed_kp,
+        &funding,
+        &commitment,
+        1_000,
+        funding.script_pubkey.clone(),
+    )
+    .expect("build QTRZ P2MR tx");
+    verify_p2mr_anchor_tx(&p2mr_tx, &commitment).expect("verify QTRZ BIP-360 P2MR outputs");
+
+    let _ = grpc_client
+        .list_l1_anchors(ListL1AnchorsRequest {})
+        .await
+        .expect("list_l1_anchors");
+
+    // Prometheus metrics for Marco 4B
+    let prom_text = render_prometheus_metrics(&reg).expect("render prometheus");
+    assert!(prom_text.contains("qtreexo_zk_epoch_prove_duration_seconds"));
+    assert!(prom_text.contains("qtreexo_zk_epoch_proof_bytes"));
+    assert!(prom_text.contains("qtreexo_zk_accumulator_leaves"));
+
+    // Atomic rollback at height 3 must purge ZK_EPOCH_PROOFS_TABLE[(1..=3)] & ZK_STATE_ROOTS_TABLE[3]!
+    handle.rollback_tip().await.expect("rollback block 3");
+    assert_eq!(
+        handle
+            .get_zk_epoch_proof(1, 3)
+            .await
+            .expect("epoch proof after rollback"),
+        None
+    );
+    assert_eq!(
+        handle
+            .get_zk_state_root(3)
+            .await
+            .expect("state root 3 after rollback"),
+        None
+    );
+    let (ep_after_status, _) =
+        http_request(rpc.local_addr, "GET", "/zk/epochs/1/3/proof").await;
+    assert_eq!(ep_after_status, 404);
 
     zk_worker.shutdown();
     grpc.shutdown();
