@@ -13,7 +13,9 @@ use blockchain::adapters::node_actor::{
 use blockchain::adapters::observability::{
     LogFormat, TelemetryConfig, init_telemetry, spawn_metrics_server,
 };
-use blockchain::adapters::p2p_network::{P2pConfig, multiaddr_transport_label, spawn_p2p};
+use blockchain::adapters::p2p_network::{
+    DEFAULT_BOOTSTRAP_REDIAL_SECS, P2pConfig, multiaddr_transport_label, spawn_p2p,
+};
 use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
@@ -86,7 +88,7 @@ struct StartArgs {
     /// Encrypted keystore (`wallet.key`) for BFT validator signing
     #[arg(long)]
     validator_wallet: Option<PathBuf>,
-    /// Password to unlock `--validator-wallet`
+    /// Password to unlock `--validator-wallet` (also reads QTREEXO_VALIDATOR_PASSWORD)
     #[arg(long)]
     validator_password: Option<String>,
     /// Plaintext 32-byte ML-DSA-65 seed (hex, dev/testing only) for BFT validator signing
@@ -156,6 +158,16 @@ struct StartArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Probe a node HTTP endpoint and exit 0 on a 2xx response (container healthchecks in
+    /// shell-less images such as distroless, where `curl` is not available)
+    Healthcheck {
+        /// Plain-HTTP URL to probe
+        #[arg(long, default_value = "http://127.0.0.1:8080/health")]
+        url: String,
+        /// Connect/read timeout in seconds
+        #[arg(long, default_value_t = 3)]
+        timeout_secs: u64,
+    },
     /// Generate a post-quantum ML-DSA-65 keypair (optionally encrypted to wallet.key with Argon2id)
     Keygen {
         /// Also generate an ML-KEM-768 key encapsulation pair
@@ -300,6 +312,61 @@ enum Commands {
     },
 }
 
+/// Minimal blocking HTTP/1.1 GET returning the response status code. Only plain `http://`
+/// is supported: it targets the node's own loopback REST listener from inside its container.
+fn probe_http_status(url: &str, timeout: Duration) -> Result<u16, Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("healthcheck URL must start with http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err("healthcheck URL is missing a host".into());
+    }
+    let target = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let addr = target
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| format!("could not resolve {authority}"))?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    // Single write so the request is not split across one syscall per format piece.
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: qtreexo-healthcheck\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+
+    // Only the status line is needed (`HTTP/1.1 200 OK`).
+    let mut buf = [0u8; 64];
+    let mut len = 0;
+    while len < buf.len() && !buf[..len].contains(&b'\n') {
+        let n = stream.read(&mut buf[len..])?;
+        if n == 0 {
+            break;
+        }
+        len += n;
+    }
+    let line = String::from_utf8_lossy(&buf[..len]);
+    let code = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .filter(|_| line.starts_with("HTTP/"))
+        .ok_or("malformed HTTP response")?;
+    Ok(code)
+}
+
 fn parse_hash32(hex_str: &str, label: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let bytes = hex::decode(hex_str)?;
     bytes
@@ -366,11 +433,38 @@ fn build_esplora_settlement(
     Ok(settlement)
 }
 
+/// Resolves on Ctrl+C (SIGINT) or, on Unix, SIGTERM — the signal sent by `docker stop`
+/// and `systemctl stop` — so supervised nodes also take the graceful shutdown path.
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res?,
+            _ = sigterm.recv() => tracing::info!("SIGTERM received"),
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Healthcheck { url, timeout_secs } => {
+            let status = probe_http_status(&url, Duration::from_secs(timeout_secs.max(1)))
+                .map_err(|e| format!("healthcheck {url}: {e}"))?;
+            if !(200..300).contains(&status) {
+                return Err(format!("healthcheck {url}: HTTP {status}").into());
+            }
+            println!("healthy: {url} HTTP {status}");
+        }
         Commands::Keygen { kem, out, password } => {
             let (dsa_seed, dsa_pk) = MlDsaSecretSeed::generate()?;
             let kem_pair = if kem {
@@ -636,6 +730,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         identity_path: p2p_key,
                         trace_propagation: p2p_trace_propagation,
                         metrics: telemetry.metrics.clone(),
+                        bootstrap_redial_secs: DEFAULT_BOOTSTRAP_REDIAL_SECS,
                     },
                     handle.clone(),
                 )?;
@@ -663,6 +758,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 let committee = committee_cfg
                     .ok_or("--committee-pk is required when --validator-index is set")?;
+                let validator_password = validator_password.or_else(|| {
+                    std::env::var("QTREEXO_VALIDATOR_PASSWORD")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                });
                 let seed = load_ml_dsa_seed(validator_wallet, validator_password, validator_sk)?
                     .ok_or("provide --validator-wallet + --validator-password or --validator-sk")?;
                 let mut bft_cfg = BftDriverConfig::new(committee, Some((val_idx, seed)));
@@ -739,8 +839,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || metrics_handle.is_some()
                 || zk_worker.is_some()
             {
-                tracing::info!("Node running. Press Ctrl+C to shut down gracefully.");
-                tokio::signal::ctrl_c().await?;
+                tracing::info!(
+                    "Node running. Press Ctrl+C (or send SIGTERM) to shut down gracefully."
+                );
+                wait_for_shutdown_signal().await?;
                 if let Some(worker) = zk_worker {
                     worker.shutdown();
                 }
