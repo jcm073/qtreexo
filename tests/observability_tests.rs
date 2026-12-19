@@ -260,14 +260,22 @@ async fn otel_w3c_traceparent_propagation_rest_and_grpc_to_node_actor() {
         .await
         .expect("submit_transaction");
 
-    tracer_provider.force_flush().expect("flush traces");
-    let spans = exporter.get_finished_spans().expect("finished spans");
+    // The client gets the response before the actor thread drops its clone of the
+    // `grpc.request` span (see `wait_for_exported_spans`), so wait for the exporter.
+    let spans = wait_for_exported_spans(
+        exporter,
+        tracer_provider,
+        &[
+            (rest_trace_id, "rest.request", None),
+            (grpc_trace_id, "grpc.request", None),
+            (tx_trace_id, "grpc.request", None),
+            (tx_trace_id, "node.submit_transaction", None),
+        ],
+        Duration::from_secs(10),
+    )
+    .await;
 
-    let has_span = |tid: &str, name: &str| {
-        spans
-            .iter()
-            .any(|s| s.span_context.trace_id().to_string() == tid && s.name == name)
-    };
+    let has_span = |tid: &str, name: &str| span_exported(&spans, tid, name, None);
     assert!(
         has_span(rest_trace_id, "rest.request"),
         "expected rest.request span carrying W3C traceparent"
@@ -860,23 +868,27 @@ async fn p2p_tcp_traceparent_propagation_and_sync_rtt_metrics() {
         "Validator must recover unseen tx via unicast GetBlockTxs and commit Block 3"
     );
 
-    tracer_provider.force_flush().expect("flush traces");
-    let spans = exporter.get_finished_spans().expect("finished spans");
+    // `height == 3` becomes visible at commit, before every span of that flow has closed
+    // (see `wait_for_exported_spans`), so wait for the exporter instead of one snapshot.
+    let expected: [(&str, &str, Option<&str>); 6] = [
+        (tx_trace_id, "grpc.request", None),
+        (tx_trace_id, "p2p.gossip.recv", None),
+        (tx_trace_id, "node.submit_transaction", Some("validator")),
+        (block3_trace_id, "p2p.gossip.recv", None),
+        (block3_trace_id, "p2p.sync.handle_request", None),
+        (block3_trace_id, "node.apply_package", Some("validator")),
+    ];
+    let spans = wait_for_exported_spans(
+        exporter,
+        tracer_provider,
+        &expected,
+        Duration::from_secs(10),
+    )
+    .await;
 
-    let has_span = |tid: &str, name: &str| {
-        spans
-            .iter()
-            .any(|s| s.span_context.trace_id().to_string() == tid && s.name == name)
-    };
-    let has_span_mode = |tid: &str, name: &str, mode: &str| {
-        spans.iter().any(|s| {
-            s.span_context.trace_id().to_string() == tid
-                && s.name == name
-                && s.attributes
-                    .iter()
-                    .any(|kv| kv.key.as_str() == "mode" && kv.value.as_str() == mode)
-        })
-    };
+    let has_span = |tid: &str, name: &str| span_exported(&spans, tid, name, None);
+    let has_span_mode =
+        |tid: &str, name: &str, mode: &str| span_exported(&spans, tid, name, Some(mode));
 
     assert!(
         has_span(tx_trace_id, "grpc.request"),
@@ -1234,6 +1246,47 @@ async fn wait_for_epoch_proof(handle: &NodeHandle, start: u64, end: u64) -> ZkEp
     }
 }
 
+/// Whether a finished span `name` exists in trace `trace_id` (optionally with `mode` attribute).
+fn span_exported(spans: &[SpanData], trace_id: &str, name: &str, mode: Option<&str>) -> bool {
+    spans.iter().any(|s| {
+        s.span_context.trace_id().to_string() == trace_id
+            && s.name == name
+            && mode.is_none_or(|m| {
+                s.attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "mode" && kv.value.as_str() == m)
+            })
+    })
+}
+
+/// Polls the in-memory exporter until every `(trace_id, span name, mode)` in `expected` has
+/// been exported, or `timeout` elapses, and returns the latest snapshot.
+///
+/// A span is exported only when its last handle drops. Callers of `NodeHandle` hand a clone
+/// of their current span to the actor thread (`TracedCommand`), which releases it only after
+/// replying, so a `grpc.request` / `p2p.gossip.recv` span can close a few ms *after* the
+/// client already observed the response or the committed height. Under parallel test load
+/// that gap is visible, so telemetry assertions must not rely on a single snapshot.
+async fn wait_for_exported_spans(
+    exporter: &InMemorySpanExporter,
+    provider: &SdkTracerProvider,
+    expected: &[(&str, &str, Option<&str>)],
+    timeout: Duration,
+) -> Vec<SpanData> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        provider.force_flush().expect("flush traces");
+        let spans = exporter.get_finished_spans().expect("finished spans");
+        let all_present = expected
+            .iter()
+            .all(|(tid, name, mode)| span_exported(&spans, tid, name, *mode));
+        if all_present || tokio::time::Instant::now() >= deadline {
+            return spans;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn spans_in_trace<'a>(spans: &'a [SpanData], trace_id: &str) -> Vec<&'a SpanData> {
     spans
         .iter()
@@ -1296,11 +1349,7 @@ async fn zk_trace_context_survives_spawn_blocking_on_rest() {
     .await;
     assert_eq!(status, 200, "unexpected POST /blocks/1/zk-proof: {body}");
 
-    tracer_provider.force_flush().expect("flush traces");
-    let spans = exporter.get_finished_spans().expect("finished spans");
-    let in_trace = spans_in_trace(&spans, trace_id);
-
-    for name in [
+    let expected_names = [
         "rest.request",
         "zk.block.prove",
         "zk.block.build_trace",
@@ -1309,7 +1358,22 @@ async fn zk_trace_context_survives_spawn_blocking_on_rest() {
         "zk.block.verify",
         "zk.block.decompress_zstd",
         "zk.block.stark_verify",
-    ] {
+    ];
+    // `rest.request` can close just after the HTTP response (see `wait_for_exported_spans`).
+    let expected: Vec<(&str, &str, Option<&str>)> = expected_names
+        .iter()
+        .map(|n| (trace_id, *n, None))
+        .collect();
+    let spans = wait_for_exported_spans(
+        exporter,
+        tracer_provider,
+        &expected,
+        Duration::from_secs(10),
+    )
+    .await;
+    let in_trace = spans_in_trace(&spans, trace_id);
+
+    for name in expected_names {
         assert!(
             in_trace.iter().any(|s| s.name == name),
             "expected span {name} under REST trace {trace_id}; got {:?}",
