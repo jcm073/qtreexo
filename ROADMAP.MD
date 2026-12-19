@@ -115,7 +115,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Evolução **ZK-STARK — Marco 4B**: acumulador dual `Poseidon2UtxoTree` (profundidade 32) + inclusão/inserção/*tombstone* Merkle in-circuit + `tx_io_commitment` *stateless* + agregação por épocas (`1..=64` blocos) + âncora Bitcoin L1 `QTRZ` (`P2TR`/`P2MR`)
 
 ## Etapa 6 — Benchmarks, Observabilidade & Operação em Produção
-- [ ] Suíte de benchmarks (`criterion`) medindo TPS de validação paralela `ML-DSA-65`, latência de geração de provas Utreexo e taxa de compressão `CompactBlock` + `zstd`
+- [x] Suíte de benchmarks (`criterion`) medindo TPS de validação paralela `ML-DSA-65`, latência de geração de provas Utreexo, taxa de compressão `CompactBlock` + `zstd` e latência ZK-STARK (`Plonky3` / `Poseidon2UtxoTree`)
 - [x] Métricas Prometheus / `tracing` estruturado + OpenTelemetry APM (`OTLP/gRPC Zstd`) + rate limiting e autenticação Bearer opcional nas APIs REST/gRPC
 - [ ] Pipeline CI/CD (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo audit`)
 - [ ] Empacotamento Docker/Systemd e testnet multi-nó (1 Bridge + 4 Validadores BFT em VMs leves)
