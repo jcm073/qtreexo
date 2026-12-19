@@ -9,7 +9,9 @@
 #   ./smoke.sh [--crash]
 #
 # Env: NODES (space-separated base URLs), TARGET_HEIGHT (default 5),
-#      TIMEOUT_SECS (default 120), QTREEXO_API_TOKEN (read from .env if unset).
+#      TIMEOUT_SECS (default 120), QTREEXO_API_TOKEN (read from .env if unset),
+#      CRASH_STOP_CMD / CRASH_START_CMD (how to stop/start the last node; default:
+#      docker compose stop/start validator-3).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,12 +24,28 @@ fi
 NODES="${NODES:-http://127.0.0.1:8080 http://127.0.0.1:8081 http://127.0.0.1:8082 http://127.0.0.1:8083 http://127.0.0.1:8084}"
 TARGET_HEIGHT="${TARGET_HEIGHT:-5}"
 TIMEOUT_SECS="${TIMEOUT_SECS:-120}"
+CRASH_STOP_CMD="${CRASH_STOP_CMD:-docker compose -f '$HERE/docker-compose.yml' stop validator-3}"
+CRASH_START_CMD="${CRASH_START_CMD:-docker compose -f '$HERE/docker-compose.yml' start validator-3}"
 
 auth=()
 [[ -n "${QTREEXO_API_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $QTREEXO_API_TOKEN")
 
-height_of() { curl -fsS --max-time 3 "$1/health" 2>/dev/null | sed -n 's/.*"height":\([0-9]*\).*/\1/p'; }
-hash_at() { curl -fsS --max-time 5 "${auth[@]}" "$1/blocks/$2" | sed -n 's/^{"hash":"\([0-9a-f]*\)".*/\1/p'; }
+# A node that is down/restarting is an expected state here, not a script error: under
+# `set -e -o pipefail` a failing curl (refused, or reset by docker's port proxy while the
+# container is still binding) would otherwise abort the whole run.
+height_of() {
+  curl -fsS --max-time 3 "$1/health" 2>/dev/null | sed -n 's/.*"height":\([0-9]*\).*/\1/p' || true
+}
+hash_at() {
+  local out=""
+  for _ in 1 2 3 4 5; do
+    out="$(curl -fsS --max-time 5 "${auth[@]}" "$1/blocks/$2" 2>/dev/null \
+      | sed -n 's/^{"hash":"\([0-9a-f]*\)".*/\1/p' || true)"
+    [[ -n "$out" ]] && break
+    sleep 1
+  done
+  echo "$out"
+}
 
 # wait_all_at_least <height> <nodes...>
 wait_all_at_least() {
@@ -80,13 +98,13 @@ assert_same_hash "$TARGET_HEIGHT" "${ALL[@]}"
 if $CRASH; then
   LIVE=("${ALL[@]:0:${#ALL[@]}-1}")
   echo "[2/2] crash fault: stopping validator-3 (quorum 3/4 must keep going)"
-  docker compose -f "$HERE/docker-compose.yml" stop validator-3 >/dev/null
+  bash -c "$CRASH_STOP_CMD" >/dev/null
   target=$(( $(max_height "${LIVE[@]}") + 3 ))
   wait_all_at_least "$target" "${LIVE[@]}"
   assert_same_hash "$target" "${LIVE[@]}"
 
   echo "      restarting validator-3 (must catch up via sync)"
-  docker compose -f "$HERE/docker-compose.yml" start validator-3 >/dev/null
+  bash -c "$CRASH_START_CMD" >/dev/null
   wait_all_at_least "$target" "${ALL[@]}"
   assert_same_hash "$target" "${ALL[@]}"
 else
