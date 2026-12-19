@@ -209,6 +209,35 @@ cargo run -- peg-out-proof --db-path ./pql2_bridge.redb --txid <L2_TXID_HEX> --v
 cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network regtest --l1-output-mode p2mr --dry-run
 ```
 
+### 6. Testnet multi-nó com Docker (1 Bridge + 4 Validadores BFT)
+
+Imagem multi-stage mínima (`Dockerfile`: binário `qtreexo` sobre `gcr.io/distroless/cc-debian12:nonroot` fixada por digest — só glibc + certificados, sem shell/gerenciador de pacotes, uid 65532; healthcheck nativo via `qtreexo healthcheck`) e testnet local em [deploy/testnet](deploy/testnet): 1 Bridge (estado completo, sem voto) + 4 Validadores *stateless* formando o comitê BFT (quórum 3/4, tolera 1 falha).
+
+```bash
+docker build -t qtreexo:local .
+cd deploy/testnet
+./gen-keys.sh                 # 4 keystores ML-DSA-65 cifrados + .env (comitê, senhas, token API)
+docker compose up -d --wait   # REST: bridge 127.0.0.1:8080 · validadores 8081-8084 | gRPC 50051 | /metrics 9090
+./smoke.sh --crash            # consenso nos 5 nós + derruba validator-3 (3/4 seguem) + catch-up ao reiniciar
+docker compose down           # dados persistem em ./data; `rm -rf data keys .env` para resetar o comitê
+```
+
+Os nós se conectam via `--bootstrap-peer` e **rediscam a cada 15 s** os pares ainda inalcançáveis, então a ordem de inicialização e reinícios não importam (sem depender de mDNS). A senha do keystore vem de `QTREEXO_VALIDATOR_PASSWORD` (não aparece em `ps`), e `SIGTERM` (`docker stop`/`systemctl stop`) executa o shutdown gracioso. O mesmo cenário roda no CI a cada push (job `testnet`).
+
+### 7. Deploy em VMs com systemd
+
+Unit template endurecida em [deploy/systemd/qtreexo@.service](deploy/systemd/qtreexo@.service) (`ProtectSystem=strict`, sem capabilities, filtro de syscalls, `systemd-analyze security` ≈ 1.4) com exemplos [`bridge.env.example`](deploy/systemd/bridge.env.example) e [`validator.env.example`](deploy/systemd/validator.env.example):
+
+```bash
+install -Dm755 target/release/blockchain /usr/local/bin/qtreexo
+useradd --system --user-group --home-dir /var/lib/qtreexo --shell /usr/sbin/nologin qtreexo
+install -Dm640 -o root -g qtreexo deploy/systemd/validator.env.example /etc/qtreexo/validator.env  # editar
+install -Dm644 deploy/systemd/qtreexo@.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now qtreexo@validator   # estado em /var/lib/qtreexo/validator
+```
+
+Portas e regras de firewall: veja [TOPOLOGY.md §5](TOPOLOGY.md).
+
 ---
 
 ## API HTTP/JSON (`axum`)

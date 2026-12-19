@@ -100,3 +100,40 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  testnet:
+    name: docker testnet e2e (1 bridge + 4 BFT validators)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # This repository uses SHA-256 object format; actions/checkout only
+      # initialises SHA-1 repos ("couldn't find remote ref <64-hex>").
+      - name: Checkout (SHA-256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 --no-tags origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}" || { echo "HEAD $(git rev-parse HEAD) != ${GITHUB_SHA}"; exit 1; }
+      - name: Build image
+        run: docker build -t qtreexo:local .
+      - name: Generate committee keys
+        run: ./deploy/testnet/gen-keys.sh
+      - name: Start testnet
+        working-directory: deploy/testnet
+        run: docker compose up -d --no-build --wait --wait-timeout 120
+      - name: Smoke test (consensus + crash fault + catch-up)
+        working-directory: deploy/testnet
+        env:
+          TIMEOUT_SECS: "180"
+        run: ./smoke.sh --crash
+      - name: Node logs
+        if: failure()
+        working-directory: deploy/testnet
+        run: docker compose logs --no-color --tail 200
+      - name: Tear down
+        if: always()
+        working-directory: deploy/testnet
+        run: docker compose down -v

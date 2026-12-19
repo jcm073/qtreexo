@@ -118,4 +118,4 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Suíte de benchmarks (`criterion`) medindo TPS de validação paralela `ML-DSA-65`, latência de geração de provas Utreexo, taxa de compressão `CompactBlock` + `zstd` e latência ZK-STARK (`Plonky3` / `Poseidon2UtxoTree`)
 - [x] Métricas Prometheus / `tracing` estruturado + OpenTelemetry APM (`OTLP/gRPC Zstd`) + rate limiting e autenticação Bearer opcional nas APIs REST/gRPC
 - [x] Pipeline CI/CD GitHub Actions (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo bench --no-run`, `cargo audit` diário)
-- [ ] Empacotamento Docker/Systemd e testnet multi-nó (1 Bridge + 4 Validadores BFT em VMs leves)
+- [x] Empacotamento Docker (multi-stage, não-root) / Systemd (unit template endurecida) e testnet multi-nó (1 Bridge + 4 Validadores BFT via `docker compose`, `smoke.sh --crash` no CI) + rediscagem periódica de `--bootstrap-peer` e shutdown gracioso em `SIGTERM`
