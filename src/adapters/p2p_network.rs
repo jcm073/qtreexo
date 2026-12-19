@@ -374,6 +374,22 @@ pub struct P2pConfig {
     /// Opt-in W3C trace context propagation over P2P TCP/QUIC wires (`default = false` anti-trace-flooding).
     pub trace_propagation: bool,
     pub metrics: Arc<QtreexoMetrics>,
+    /// Re-dial `bootstrap_peers` without an active outbound connection every N seconds while
+    /// this node has fewer connected peers than bootstrap entries (`0` = dial once at startup).
+    /// Lets nodes started before their peers, or peers that restart, rejoin without mDNS.
+    pub bootstrap_redial_secs: u64,
+}
+
+/// Default interval between bootstrap re-dial attempts.
+pub const DEFAULT_BOOTSTRAP_REDIAL_SECS: u64 = 15;
+
+/// Strips a trailing `/p2p/<peer-id>` so a dialed address and its bootstrap entry compare equal.
+fn without_p2p_suffix(addr: &Multiaddr) -> Multiaddr {
+    let mut a = addr.clone();
+    if matches!(a.iter().last(), Some(Protocol::P2p(_))) {
+        a.pop();
+    }
+    a
 }
 
 impl Default for P2pConfig {
@@ -386,6 +402,7 @@ impl Default for P2pConfig {
             identity_path: None,
             trace_propagation: false,
             metrics: Arc::new(QtreexoMetrics::from_global()),
+            bootstrap_redial_secs: DEFAULT_BOOTSTRAP_REDIAL_SECS,
         }
     }
 }
@@ -670,9 +687,21 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
             .map_err(|e| NetworkError::Libp2p(format!("{e:?}")))?;
     }
 
+    let bootstrap_peers: Vec<Multiaddr> = config
+        .bootstrap_peers
+        .iter()
+        .map(without_p2p_suffix)
+        .collect();
     for peer_addr in config.bootstrap_peers {
         let _ = swarm.dial(peer_addr);
     }
+    let mut bootstrap_redial = (config.bootstrap_redial_secs > 0 && !bootstrap_peers.is_empty())
+        .then(|| {
+            let period = Duration::from_secs(config.bootstrap_redial_secs);
+            let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            iv
+        });
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<P2pControl>(128);
     let (listen_addrs_tx, listen_addrs_rx) = watch::channel::<Vec<Multiaddr>>(Vec::new());
@@ -689,6 +718,9 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         let mut known_addrs: Vec<Multiaddr> = Vec::new();
         let mut connected_peers: HashSet<PeerId> = HashSet::new();
         let mut active_connections: HashMap<ConnectionId, &'static str> = HashMap::new();
+        // Outbound connections by dialed address (sans `/p2p`), to know which bootstrap
+        // entries are currently reachable.
+        let mut outbound_addrs: HashMap<ConnectionId, Multiaddr> = HashMap::new();
         let mut pending_sync: HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)> =
             HashMap::new();
         metrics.set_p2p_transport_connections(0, 0);
@@ -698,6 +730,23 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break;
+                    }
+                }
+                _ = async {
+                    match bootstrap_redial.as_mut() {
+                        Some(iv) => {
+                            iv.tick().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if connected_peers.len() < bootstrap_peers.len() {
+                        for addr in &bootstrap_peers {
+                            if !outbound_addrs.values().any(|a| a == addr) {
+                                tracing::debug!(%addr, "Re-dialing bootstrap peer");
+                                let _ = swarm.dial(addr.clone());
+                            }
+                        }
                     }
                 }
                 Some(ctrl) = ctrl_rx.recv() => {
@@ -853,6 +902,12 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                         } => {
                             let transport = multiaddr_transport_label(endpoint.get_remote_address());
                             active_connections.insert(connection_id, transport);
+                            if endpoint.is_dialer() {
+                                outbound_addrs.insert(
+                                    connection_id,
+                                    without_p2p_suffix(endpoint.get_remote_address()),
+                                );
+                            }
                             record_transport_gauges(&active_connections, &metrics);
                             connected_peers.insert(remote_peer);
                             swarm.behaviour_mut().gossipsub.add_explicit_peer(&remote_peer);
@@ -874,6 +929,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                         } => {
                             let transport =
                                 active_connections.remove(&connection_id).unwrap_or("unknown");
+                            outbound_addrs.remove(&connection_id);
                             record_transport_gauges(&active_connections, &metrics);
                             if num_established == 0 {
                                 connected_peers.remove(&remote_peer);

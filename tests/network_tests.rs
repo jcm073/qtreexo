@@ -618,3 +618,64 @@ async fn dual_stack_tcp_and_quic_interop_and_fallback() {
     bridge.shutdown().await;
     let _ = mp_bridge.shutdown();
 }
+
+/// A node whose bootstrap peer is not up yet must keep re-dialing and join once the peer
+/// starts listening (startup-order independence / peer restarts without mDNS).
+#[tokio::test]
+async fn bootstrap_peer_is_redialed_until_it_comes_online() {
+    let db_a = TempDb::new("redial_a");
+    let db_b = TempDb::new("redial_b");
+
+    // Reserve a free port for A, then release it so A can bind it later.
+    let port_a = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr_a: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/{port_a}").parse().unwrap();
+
+    // B starts first: its initial bootstrap dial to A fails (nothing listening).
+    let node_b = spawn_node_actor(NodeConfig::validator(&db_b.path)).unwrap();
+    let mut p2p_b = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            bootstrap_peers: vec![addr_a.clone()],
+            bootstrap_redial_secs: 1,
+            ..P2pConfig::default()
+        },
+        node_b.clone(),
+    )
+    .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), p2p_b.wait_for_listen_addr())
+        .await
+        .expect("timeout addr B");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // A comes online afterwards on the reserved port, with no bootstrap peers of its own.
+    let node_a = spawn_node_actor(NodeConfig::bridge(&db_a.path)).unwrap();
+    let mut p2p_a = spawn_p2p(
+        P2pConfig {
+            listen_addr: addr_a,
+            ..P2pConfig::default()
+        },
+        node_a.clone(),
+    )
+    .unwrap();
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), p2p_b.wait_for_peers(1))
+            .await
+            .unwrap_or(false),
+        "B must re-dial its bootstrap peer once A is listening"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), p2p_a.wait_for_peers(1))
+            .await
+            .unwrap_or(false)
+    );
+
+    p2p_a.shutdown();
+    p2p_b.shutdown();
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
