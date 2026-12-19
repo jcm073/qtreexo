@@ -52,9 +52,7 @@ async fn http_request(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
             json.len()
         ),
-        None => format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        ),
+        None => format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
     };
     stream.write_all(req.as_bytes()).await.expect("write req");
     let mut resp = String::new();
@@ -191,7 +189,13 @@ async fn axum_rpc_endpoints_and_sealed_tx_submission() {
     let handle = spawn_node_actor(cfg).unwrap();
 
     let pkg1 = handle
-        .produce_block(Some(alice_h), vec![], vec![(0, seq.clone())], [0u8; 32], 100)
+        .produce_block(
+            Some(alice_h),
+            vec![],
+            vec![(0, seq.clone())],
+            [0u8; 32],
+            100,
+        )
         .await
         .unwrap();
     let alice_op = OutPoint {

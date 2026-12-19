@@ -583,8 +583,7 @@ impl NodeHandle {
 
     pub async fn list_l1_anchors(&self) -> Result<Vec<L1AnchorRecord>, NodeError> {
         let (reply, rx) = oneshot::channel();
-        self.send_cmd(NodeCommand::ListL1Anchors { reply })
-            .await?;
+        self.send_cmd(NodeCommand::ListL1Anchors { reply }).await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
@@ -854,7 +853,8 @@ impl NodeHandle {
         self.metrics
             .record_zk_trace_rows(ZkKind::Block, u64::from(proof.trace_rows));
         self.save_zk_proof(height, proof.clone()).await?;
-        self.metrics.set_zk_last_proven_height(ZkKind::Block, height);
+        self.metrics
+            .set_zk_last_proven_height(ZkKind::Block, height);
         Ok(proof)
     }
 
@@ -1114,7 +1114,11 @@ impl NodeActor {
                 let _ = reply.send(res);
             }
             NodeCommand::GetBlockPackage { height, reply } => {
-                let _ = reply.send(self.store.get_block_package(height).map_err(NodeError::from));
+                let _ = reply.send(
+                    self.store
+                        .get_block_package(height)
+                        .map_err(NodeError::from),
+                );
             }
             NodeCommand::GetBlockByHash { block_hash, reply } => {
                 let res = match self.block_hash_index.get(&block_hash).copied() {
@@ -1172,13 +1176,8 @@ impl NodeActor {
                 forced_exit,
                 reply,
             } => {
-                let res = self.build_and_submit_pegout(
-                    &seed,
-                    l1_script_pubkey,
-                    amount,
-                    fee,
-                    forced_exit,
-                );
+                let res =
+                    self.build_and_submit_pegout(&seed, l1_script_pubkey, amount, fee, forced_exit);
                 let _ = reply.send(res);
             }
             NodeCommand::ListPegOuts { from_height, reply } => {
@@ -1517,9 +1516,7 @@ impl NodeActor {
             return Ok(None);
         };
         Ok(Some(PegOutBurnProof::build_from_block(
-            &pkg.block,
-            tx_index,
-            l2_vout,
+            &pkg.block, tx_index, l2_vout,
         )?))
     }
 
@@ -1553,60 +1550,63 @@ impl NodeActor {
         let _pre_anchor_guard = pre_anchor_span.enter();
         let pre_anchor_started = Instant::now();
         let zk_res = (|| -> Result<Option<ZkL1AnchorExtension>, NodeError> {
-            Ok(if let Some(epoch_proof) =
-                self.store.find_zk_epoch_proof_ending_at(target_h)?
-            {
-            let pis = &epoch_proof.public_inputs;
-            pre_anchor_span.record("epoch_start_height", pis.start_height);
-            pre_anchor_span.record("epoch_end_height", pis.end_height);
-            if pis.start_height == 0 || pis.end_height != target_h || pis.start_height > target_h {
-                return Err(ZkProverError::InvalidWitness(
-                    "persisted epoch proof range does not match anchor height".into(),
-                )
-                .into());
-            }
-            let packages = self.load_contiguous_packages(pis.start_height, target_h)?;
-            let expected_io = compute_stateless_epoch_io_commitment(&packages)?;
-            if pis.tx_io_commitment != expected_io
-                || pis.last_block_hash != pkg.block.hash()
-                || pis.last_utreexo_root_hash != pkg.block.header.utreexo_root_hash
-                || pis.last_l1_anchor_height != pkg.block.header.l1_anchor_height
-            {
-                return Err(ZkProverError::Verification(
+            Ok(
+                if let Some(epoch_proof) = self.store.find_zk_epoch_proof_ending_at(target_h)? {
+                    let pis = &epoch_proof.public_inputs;
+                    pre_anchor_span.record("epoch_start_height", pis.start_height);
+                    pre_anchor_span.record("epoch_end_height", pis.end_height);
+                    if pis.start_height == 0
+                        || pis.end_height != target_h
+                        || pis.start_height > target_h
+                    {
+                        return Err(ZkProverError::InvalidWitness(
+                            "persisted epoch proof range does not match anchor height".into(),
+                        )
+                        .into());
+                    }
+                    let packages = self.load_contiguous_packages(pis.start_height, target_h)?;
+                    let expected_io = compute_stateless_epoch_io_commitment(&packages)?;
+                    if pis.tx_io_commitment != expected_io
+                        || pis.last_block_hash != pkg.block.hash()
+                        || pis.last_utreexo_root_hash != pkg.block.header.utreexo_root_hash
+                        || pis.last_l1_anchor_height != pkg.block.header.l1_anchor_height
+                    {
+                        return Err(ZkProverError::Verification(
                     "persisted epoch proof tx_io_commitment or header mismatch before L1 anchor"
                         .into(),
                 )
                 .into());
-            }
-            if let Some(expected_prev) = self.get_zk_state_root_at(pis.start_height - 1)?
-                && pis.prev_zk_state != expected_prev
-            {
-                return Err(ZkProverError::Verification(
+                    }
+                    if let Some(expected_prev) = self.get_zk_state_root_at(pis.start_height - 1)?
+                        && pis.prev_zk_state != expected_prev
+                    {
+                        return Err(ZkProverError::Verification(
                     "persisted epoch proof prev_zk_state does not match local Poseidon2 accumulator"
                         .into(),
                 )
                 .into());
-            }
-            if let Some(expected_state) = self.get_zk_state_root_at(target_h)?
-                && pis.new_zk_state != expected_state
-            {
-                return Err(ZkProverError::Verification(
+                    }
+                    if let Some(expected_state) = self.get_zk_state_root_at(target_h)?
+                        && pis.new_zk_state != expected_state
+                    {
+                        return Err(ZkProverError::Verification(
                     "persisted epoch proof new_zk_state does not match local Poseidon2 accumulator"
                         .into(),
                 )
                 .into());
-            }
-            Plonky3BlockProver::new().verify_epoch(&epoch_proof)?;
-            Some(ZkL1AnchorExtension {
-                epoch_start_height: pis.start_height,
-                prev_zk_utxo_root: pis.prev_zk_state.root_to_hash256(),
-                new_zk_utxo_root: pis.new_zk_state.root_to_hash256(),
-                new_next_leaf_index: pis.new_zk_state.next_leaf_index,
-                zk_proof_hash: epoch_proof.commitment_hash()?,
-            })
-            } else {
-                None
-            })
+                    }
+                    Plonky3BlockProver::new().verify_epoch(&epoch_proof)?;
+                    Some(ZkL1AnchorExtension {
+                        epoch_start_height: pis.start_height,
+                        prev_zk_utxo_root: pis.prev_zk_state.root_to_hash256(),
+                        new_zk_utxo_root: pis.new_zk_state.root_to_hash256(),
+                        new_next_leaf_index: pis.new_zk_state.next_leaf_index,
+                        zk_proof_hash: epoch_proof.commitment_hash()?,
+                    })
+                } else {
+                    None
+                },
+            )
         })();
         let pre_anchor_secs = pre_anchor_started.elapsed().as_secs_f64();
         let zk_anchor = match zk_res {
@@ -1628,7 +1628,10 @@ impl NodeActor {
             }
             Ok(None) => {
                 self.metrics.record_l1_anchor(AnchorFormat::Qtrx, true);
-                tracing::debug!(l2_height = target_h, "no epoch proof ends here; QTRX anchor");
+                tracing::debug!(
+                    l2_height = target_h,
+                    "no epoch proof ends here; QTRX anchor"
+                );
                 None
             }
             Err(e) => {
@@ -1690,10 +1693,7 @@ impl NodeActor {
         Ok(packages)
     }
 
-    fn get_zk_state_root_at(
-        &self,
-        height: u64,
-    ) -> Result<Option<ZkAccumulatorState>, NodeError> {
+    fn get_zk_state_root_at(&self, height: u64) -> Result<Option<ZkAccumulatorState>, NodeError> {
         if height == 0 {
             return Ok(Some(Poseidon2UtxoTree::new().state()));
         }
@@ -1856,7 +1856,11 @@ impl NodeActor {
                 &transition.utreexo_spends,
             )?;
             // Periodic checkpointing avoids O(N) full-forest serialization on every block!
-            if transition.new_tip.height.is_multiple_of(FOREST_CHECKPOINT_INTERVAL) {
+            if transition
+                .new_tip
+                .height
+                .is_multiple_of(FOREST_CHECKPOINT_INTERVAL)
+            {
                 let cp_bytes = bridge.to_bytes()?;
                 self.store
                     .save_forest_checkpoint(transition.new_tip.height, &cp_bytes)?;
@@ -1870,7 +1874,11 @@ impl NodeActor {
                 .record_zk_accumulator_apply(zk_started.elapsed().as_secs_f64());
             self.store
                 .save_zk_state_root(transition.new_tip.height, &zk_state)?;
-            if transition.new_tip.height.is_multiple_of(FOREST_CHECKPOINT_INTERVAL) {
+            if transition
+                .new_tip
+                .height
+                .is_multiple_of(FOREST_CHECKPOINT_INTERVAL)
+            {
                 let zk_cp = zk_tree.to_compressed_bytes()?;
                 self.metrics.set_zk_checkpoint_bytes(zk_cp.len() as u64);
                 self.store
@@ -1891,11 +1899,12 @@ impl NodeActor {
                 Some(|op: &OutPoint| store_ref.get_utxo(op).ok().flatten()),
             );
         } else {
-            self.mempool.revalidate_after_block::<fn(&OutPoint) -> Option<UtxoEntry>>(
-                &package.block,
-                self.chain_id,
-                None,
-            );
+            self.mempool
+                .revalidate_after_block::<fn(&OutPoint) -> Option<UtxoEntry>>(
+                    &package.block,
+                    self.chain_id,
+                    None,
+                );
         }
 
         let _ = self.events.send(NodeEvent::BlockCommitted {
@@ -2025,11 +2034,7 @@ impl NodeActor {
                     let pegin_outputs: Vec<TxOut> = chunk
                         .iter()
                         .map(|obs| {
-                            TxOut::pegin(
-                                obs.amount_sats,
-                                obs.recipient_pk_hash,
-                                obs.origin.clone(),
-                            )
+                            TxOut::pegin(obs.amount_sats, obs.recipient_pk_hash, obs.origin.clone())
                         })
                         .collect();
                     auto_pegins.push(Transaction::pegin(self.chain_id, pegin_outputs));
@@ -2037,9 +2042,8 @@ impl NodeActor {
             }
 
             let (selected_txs, total_fees) = self.mempool.select_transactions(max_txs);
-            let mut txs = Vec::with_capacity(
-                selected_txs.len() + extra_txs.len() + auto_pegins.len() + 1,
-            );
+            let mut txs =
+                Vec::with_capacity(selected_txs.len() + extra_txs.len() + auto_pegins.len() + 1);
             if let Some(recipient) = reward_to {
                 let coinbase_val = block_subsidy(next_height)
                     .checked_add(total_fees)
@@ -2206,11 +2210,7 @@ fn recover_bridge_at_height(
     target_height: u64,
     expected_stump: &Stump,
 ) -> Result<BridgeService, NodeError> {
-    let live_ops: Vec<OutPoint> = store
-        .all_utxos()?
-        .into_iter()
-        .map(|(op, _)| op)
-        .collect();
+    let live_ops: Vec<OutPoint> = store.all_utxos()?.into_iter().map(|(op, _)| op).collect();
     if expected_stump.leaves > 0 && live_ops.is_empty() && target_height > 0 {
         return Err(NodeError::ProofService(ProofServiceError::Proving(
             "cannot open stateless validator DB in bridge mode (UTXO index is empty)".into(),
@@ -2228,11 +2228,8 @@ fn recover_bridge_at_height(
                 "missing block package at height {h} while recovering bridge forest"
             )))
         })?;
-        let (adds, spends) = StumpValidator::compute_block_leaf_delta(
-            h,
-            &pkg.block.transactions,
-            &pkg.spent_utxos,
-        )?;
+        let (adds, spends) =
+            StumpValidator::compute_block_leaf_delta(h, &pkg.block.transactions, &pkg.spent_utxos)?;
         bridge.replay_leaf_delta(&adds, &spends)?;
     }
 
@@ -2427,7 +2424,9 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                         store.save_committee(&c)?;
                         c
                     }
-                    None => store.load_committee()?.unwrap_or_else(CommitteeConfig::open_test),
+                    None => store
+                        .load_committee()?
+                        .unwrap_or_else(CommitteeConfig::open_test),
                 };
 
                 let bridge = match config.mode {

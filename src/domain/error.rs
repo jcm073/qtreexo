@@ -50,7 +50,9 @@ pub enum DomainError {
     },
     #[error("block contains {actual} total inputs, exceeding CPU verification budget {max}")]
     TooManyInputsInBlock { actual: usize, max: usize },
-    #[error("block requires {actual} ML-DSA-65 signature verifications, exceeding CPU budget {max}")]
+    #[error(
+        "block requires {actual} ML-DSA-65 signature verifications, exceeding CPU budget {max}"
+    )]
     TooManySignaturesInBlock { actual: usize, max: usize },
     #[error("transaction {tx_index} must contain at least one input")]
     EmptyInputs { tx_index: usize },

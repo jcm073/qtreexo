@@ -4,7 +4,9 @@ use blockchain::adapters::grpc_api::proto::{
     GetEpochZkProofRequest, GetStatusRequest, SubmitTransactionRequest, VerifyEpochZkProofRequest,
 };
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
-use blockchain::adapters::node_actor::{NodeConfig, NodeHandle, spawn_node_actor, spawn_zk_prover_worker};
+use blockchain::adapters::node_actor::{
+    NodeConfig, NodeHandle, spawn_node_actor, spawn_zk_prover_worker,
+};
 use blockchain::adapters::observability::{
     QtreexoMetrics, WireTraceContext, render_prometheus_metrics, spawn_metrics_server,
 };
@@ -210,9 +212,14 @@ async fn otel_w3c_traceparent_propagation_rest_and_grpc_to_node_actor() {
     // 1. REST W3C traceparent propagation
     let rest_trace_id = "11111111111111111111111111111111";
     let rest_tp = format!("00-{rest_trace_id}-1111111111111111-01");
-    let (status, _, _) =
-        http_request_with_headers(rpc.local_addr, "GET", "/health", &[("traceparent", &rest_tp)], None)
-            .await;
+    let (status, _, _) = http_request_with_headers(
+        rpc.local_addr,
+        "GET",
+        "/health",
+        &[("traceparent", &rest_tp)],
+        None,
+    )
+    .await;
     assert_eq!(status, 200);
 
     // 2. gRPC W3C traceparent propagation (GetStatus)
@@ -299,10 +306,9 @@ async fn prometheus_metrics_dedicated_and_rpc_reflect_live_state() {
     cfg.metrics = metrics.clone();
     let handle = spawn_node_actor(cfg).expect("spawn bridge");
 
-    let metrics_srv =
-        spawn_metrics_server("127.0.0.1:0".parse().expect("addr"), registry.clone())
-            .await
-            .expect("spawn metrics server");
+    let metrics_srv = spawn_metrics_server("127.0.0.1:0".parse().expect("addr"), registry.clone())
+        .await
+        .expect("spawn metrics server");
 
     let rpc = spawn_rpc_server(
         "127.0.0.1:0".parse().expect("addr"),
@@ -338,7 +344,10 @@ async fn prometheus_metrics_dedicated_and_rpc_reflect_live_state() {
     );
     tx.sign_all_inputs(&[(&alice_seed, &cb1_entry)])
         .expect("sign tx");
-    let tx_json = format!(r#"{{"tx_hex":"{}"}}"#, hex::encode(tx.serialize().expect("ser")));
+    let tx_json = format!(
+        r#"{{"tx_hex":"{}"}}"#,
+        hex::encode(tx.serialize().expect("ser"))
+    );
     let (post_code, _, _) =
         http_request_with_headers(rpc.local_addr, "POST", "/tx", &[], Some(&tx_json)).await;
     assert_eq!(post_code, 200);
@@ -390,10 +399,9 @@ async fn api_guard_bearer_auth_on_rest_and_grpc() {
     })
     .expect("guard active");
 
-    let metrics_srv =
-        spawn_metrics_server("127.0.0.1:0".parse().expect("addr"), registry.clone())
-            .await
-            .expect("spawn metrics server");
+    let metrics_srv = spawn_metrics_server("127.0.0.1:0".parse().expect("addr"), registry.clone())
+        .await
+        .expect("spawn metrics server");
 
     let rpc = spawn_rpc_server(
         "127.0.0.1:0".parse().expect("addr"),
@@ -515,11 +523,12 @@ async fn api_guard_bearer_auth_on_rest_and_grpc() {
     assert_eq!(refl_err.code(), Code::Unauthenticated);
 
     let bearer_meta: MetadataValue<_> = format!("Bearer {secret}").parse().expect("bearer meta");
-    let mut authed_node = QtreexoNodeClient::with_interceptor(channel, move |mut req: Request<()>| {
-        req.metadata_mut()
-            .insert("authorization", bearer_meta.clone());
-        Ok(req)
-    });
+    let mut authed_node =
+        QtreexoNodeClient::with_interceptor(channel, move |mut req: Request<()>| {
+            req.metadata_mut()
+                .insert("authorization", bearer_meta.clone());
+            Ok(req)
+        });
     let ok_status = authed_node
         .get_status(GetStatusRequest {})
         .await
@@ -1136,8 +1145,7 @@ async fn p2p_trace_propagation_disabled_by_default_ignores_remote_context() {
     );
     assert!(
         !spans.iter().any(|s| {
-            s.span_context.trace_id().to_string() == ignored_trace_id
-                && s.name == "p2p.gossip.recv"
+            s.span_context.trace_id().to_string() == ignored_trace_id && s.name == "p2p.gossip.recv"
         }),
         "Validator with trace_propagation=false MUST ignore Bridge remote trace_id {ignored_trace_id} in p2p.gossip.recv"
     );
@@ -1167,16 +1175,13 @@ async fn p2p_trace_propagation_disabled_by_default_ignores_remote_context() {
     let _ = mp_a.shutdown();
 }
 
-
 // ---------------------------------------------------------------------------
 // Marco 4C: ZK-STARK observability (traces, metrics, closed label sets)
 // ---------------------------------------------------------------------------
 
 fn prom_lines<'a>(prom: &'a str, metric: &str) -> Vec<&'a str> {
     prom.lines()
-        .filter(|l| {
-            l.starts_with(metric) && l[metric.len()..].starts_with(['{', ' '])
-        })
+        .filter(|l| l.starts_with(metric) && l[metric.len()..].starts_with(['{', ' ']))
         .collect()
 }
 
@@ -1259,8 +1264,8 @@ async fn zk_trace_context_survives_spawn_blocking_on_rest() {
     let alice_hash = alice_pk.to_pubkey_hash();
 
     let (_reg, meter_provider, metrics) = isolated_prometheus_metrics();
-    let handle =
-        spawn_node_actor(zk_test_config(&db, committee, metrics.clone(), 64)).expect("spawn bridge");
+    let handle = spawn_node_actor(zk_test_config(&db, committee, metrics.clone(), 64))
+        .expect("spawn bridge");
     handle
         .produce_block(Some(alice_hash), vec![], voters, [0u8; 32], 100)
         .await
@@ -1308,7 +1313,10 @@ async fn zk_trace_context_survives_spawn_blocking_on_rest() {
         assert!(
             in_trace.iter().any(|s| s.name == name),
             "expected span {name} under REST trace {trace_id}; got {:?}",
-            in_trace.iter().map(|s| s.name.to_string()).collect::<Vec<_>>()
+            in_trace
+                .iter()
+                .map(|s| s.name.to_string())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1406,7 +1414,10 @@ async fn zk_worker_links_to_block_commit_trace_instead_of_parenting() {
         assert!(
             in_job.iter().any(|s| s.name == name),
             "expected span {name} in worker trace {job_trace}; got {:?}",
-            in_job.iter().map(|s| s.name.to_string()).collect::<Vec<_>>()
+            in_job
+                .iter()
+                .map(|s| s.name.to_string())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1423,8 +1434,8 @@ async fn zk_metrics_reasons_qtrz_counter_rollback_and_closed_label_sets() {
     let alice_hash = alice_pk.to_pubkey_hash();
 
     let (reg, meter_provider, metrics) = isolated_prometheus_metrics();
-    let handle = spawn_node_actor(zk_test_config(&db, committee, metrics.clone(), 2))
-        .expect("spawn bridge");
+    let handle =
+        spawn_node_actor(zk_test_config(&db, committee, metrics.clone(), 2)).expect("spawn bridge");
     let worker = spawn_zk_prover_worker(handle.clone());
 
     let mut grpc_state = GrpcState::new(handle.clone(), None);
@@ -1565,13 +1576,19 @@ async fn zk_metrics_reasons_qtrz_counter_rollback_and_closed_label_sets() {
     // RAII guards must leave queue/in-flight gauges balanced at zero.
     assert_eq!(prom_value(&prom, "qtreexo_zk_gate_waiters", &[]), Some(0.0));
     for line in prom_lines(&prom, "qtreexo_zk_prover_inflight") {
-        assert!(line.trim_end().ends_with(" 0"), "unbalanced inflight: {line}");
+        assert!(
+            line.trim_end().ends_with(" 0"),
+            "unbalanced inflight: {line}"
+        );
     }
 
     // Cardinality guard: ZK/anchor labels only ever take values from closed sets.
     let allowed: [(&str, &[&str]); 4] = [
         ("kind", &["block", "epoch", "pre_anchor"]),
-        ("result", &["generated", "cache_hit", "valid", "invalid", "error", "ok"]),
+        (
+            "result",
+            &["generated", "cache_hit", "valid", "invalid", "error", "ok"],
+        ),
         (
             "reason",
             &[
@@ -1603,7 +1620,10 @@ async fn zk_metrics_reasons_qtrz_counter_rollback_and_closed_label_sets() {
             };
             let v = v.trim_matches('"');
             if let Some((_, set)) = allowed.iter().find(|(name, _)| *name == k) {
-                assert!(set.contains(&v), "label {k}=\"{v}\" outside closed set in: {line}");
+                assert!(
+                    set.contains(&v),
+                    "label {k}=\"{v}\" outside closed set in: {line}"
+                );
             }
             if k == "command" {
                 assert!(

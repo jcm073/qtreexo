@@ -159,7 +159,9 @@ impl RedbStore {
             write_txn.open_table(PEGOUTS_TABLE).map_err(map_redb)?;
             write_txn.open_table(L1_ANCHORS_TABLE).map_err(map_redb)?;
             write_txn.open_table(ZK_PROOFS_TABLE).map_err(map_redb)?;
-            write_txn.open_table(ZK_STATE_ROOTS_TABLE).map_err(map_redb)?;
+            write_txn
+                .open_table(ZK_STATE_ROOTS_TABLE)
+                .map_err(map_redb)?;
             write_txn
                 .open_table(ZK_TREE_CHECKPOINTS_TABLE)
                 .map_err(map_redb)?;
@@ -278,9 +280,7 @@ impl StateRepository for RedbStore {
                 let mut cp_table = write_txn
                     .open_table(FOREST_CHECKPOINTS_TABLE)
                     .map_err(map_redb)?;
-                cp_table
-                    .insert(commit.height, cp_bytes)
-                    .map_err(map_redb)?;
+                cp_table.insert(commit.height, cp_bytes).map_err(map_redb)?;
                 // Prune checkpoints older than the reorg window + one checkpoint interval
                 // so rollback within MAX_UNDO_HISTORY always has an anchor checkpoint <= target.
                 let retain_floor = commit
@@ -380,8 +380,7 @@ impl StateRepository for RedbStore {
             }
 
             {
-                let mut anchors_table =
-                    write_txn.open_table(L1_ANCHORS_TABLE).map_err(map_redb)?;
+                let mut anchors_table = write_txn.open_table(L1_ANCHORS_TABLE).map_err(map_redb)?;
                 anchors_table.remove(current_tip.height).map_err(map_redb)?;
             }
 
@@ -785,7 +784,8 @@ impl StateRepository for RedbStore {
                 .map_err(map_redb)?;
             table.insert(height, bytes).map_err(map_redb)?;
 
-            let retain_floor = height.saturating_sub(MAX_UNDO_HISTORY + 2 * (MAX_ZK_EPOCH_BLOCKS as u64));
+            let retain_floor =
+                height.saturating_sub(MAX_UNDO_HISTORY + 2 * (MAX_ZK_EPOCH_BLOCKS as u64));
             if retain_floor > 0 {
                 let old_keys: Vec<u64> = table
                     .range(0..retain_floor)

@@ -379,7 +379,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
-            println!("ML-DSA-65 Public Key (hex): {}", hex::encode(dsa_pk.as_bytes()));
+            println!(
+                "ML-DSA-65 Public Key (hex): {}",
+                hex::encode(dsa_pk.as_bytes())
+            );
             println!(
                 "Recipient PK Hash (hex): {}",
                 hex::encode(dsa_pk.to_pubkey_hash())
@@ -390,11 +393,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if let Some(path) = out {
                 let pwd = password.ok_or("--password is required when using --out")?;
-                let ks = EncryptedKeystore::seal(
-                    &dsa_seed,
-                    kem_pair.as_ref().map(|(dk, _)| dk),
-                    &pwd,
-                )?;
+                let ks =
+                    EncryptedKeystore::seal(&dsa_seed, kem_pair.as_ref().map(|(dk, _)| dk), &pwd)?;
                 ks.save_to_file(&path)?;
                 println!(
                     "Encrypted keystore saved to {} (Argon2id 64MiB + ChaCha20-Poly1305).",
@@ -479,8 +479,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 NodeMode::Bridge => "bridge",
                 NodeMode::Validator => "validator",
             };
-            let mut telemetry_cfg =
-                TelemetryConfig::default_with_mode(mode_str, DEFAULT_CHAIN_ID);
+            let mut telemetry_cfg = TelemetryConfig::default_with_mode(mode_str, DEFAULT_CHAIN_ID);
             telemetry_cfg.service_name = resolved_service_name;
             telemetry_cfg.log_format = resolved_log_format;
             telemetry_cfg.otlp_endpoint = resolved_otlp_endpoint.clone();
@@ -534,7 +533,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     l1_anchor_sk.clone(),
                 )?;
                 let settlement_init = settlement.clone();
-                match tokio::task::spawn_blocking(move || settlement_init.refresh_tip_height()).await?
+                match tokio::task::spawn_blocking(move || settlement_init.refresh_tip_height())
+                    .await?
                 {
                     Ok(tip) => tracing::info!(tip_height = tip, "Connected to Bitcoin L1 Esplora"),
                     Err(e) => tracing::warn!(error = %e, "Initial Esplora tip refresh failed"),
@@ -658,9 +658,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut bft_handle = None;
             if let Some(val_idx) = validator_index {
-                let p2p = p2p_handle
-                    .as_ref()
-                    .ok_or("--p2p-listen or --p2p-quic-listen is required when --validator-index is set")?;
+                let p2p = p2p_handle.as_ref().ok_or(
+                    "--p2p-listen or --p2p-quic-listen is required when --validator-index is set",
+                )?;
                 let committee = committee_cfg
                     .ok_or("--committee-pk is required when --validator-index is set")?;
                 let seed = load_ml_dsa_seed(validator_wallet, validator_password, validator_sk)?
@@ -774,7 +774,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let handle = spawn_node_actor(NodeConfig::bridge(db_path))?;
             let info = handle.get_balance(pk_hash).await?;
             println!("Address: {}", info.address);
-            println!("Balance: {} sats ({} UTXOs)", info.balance, info.utxos.len());
+            println!(
+                "Balance: {} sats ({} UTXOs)",
+                info.balance,
+                info.utxos.len()
+            );
             for (op, entry) in &info.utxos {
                 println!(
                     "  - {}:{} => {} sats (height {})",
@@ -842,7 +846,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut voter_pks = Vec::new();
             if let Some(wallet_path) = voter_wallet {
                 let pwd = voter_password.ok_or("--voter-password required for --voter-wallet")?;
-                let seed = EncryptedKeystore::load_from_file(wallet_path)?.open(&pwd)?.0;
+                let seed = EncryptedKeystore::load_from_file(wallet_path)?
+                    .open(&pwd)?
+                    .0;
                 voter_pks.push(seed.public_key());
                 voters.push((0u16, seed));
             }
@@ -900,13 +906,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let handle = spawn_node_actor(cfg)?;
             let tx = handle
-                .build_and_submit_pegout(
-                    sender_seed,
-                    l1_script_pubkey,
-                    amount,
-                    fee,
-                    forced_exit,
-                )
+                .build_and_submit_pegout(sender_seed, l1_script_pubkey, amount, fee, forced_exit)
                 .await?;
             println!(
                 "Signed & submitted Peg-Out burn tx (forced_exit={}): {}",

@@ -60,7 +60,12 @@ fn build_bft_committee() -> (CommitteeConfig, Vec<(u16, MlDsaSecretSeed)>) {
         .collect();
     let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
     let committee = CommitteeConfig::bft(pks).expect("bft committee");
-    let voters = seeds.into_iter().take(3).enumerate().map(|(i, s)| (i as u16, s)).collect();
+    let voters = seeds
+        .into_iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, s)| (i as u16, s))
+        .collect();
     (committee, voters)
 }
 
@@ -335,8 +340,7 @@ async fn grpc_pqc_sealed_and_mast_binary_submission() {
     assert_eq!(wrong_aad_err.code(), Code::InvalidArgument);
 
     // Tampered ciphertext must fail authentication.
-    let mut tampered_env =
-        PqKem::seal_envelope(&ek, &kem_info.aad, &lock_tx_bytes).expect("seal");
+    let mut tampered_env = PqKem::seal_envelope(&ek, &kem_info.aad, &lock_tx_bytes).expect("seal");
     tampered_env.ciphertext[0] ^= 0xff;
     let tamper_err = client
         .submit_sealed_transaction(SubmitSealedTransactionRequest {

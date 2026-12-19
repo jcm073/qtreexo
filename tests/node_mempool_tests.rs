@@ -103,7 +103,11 @@ async fn stateless_validator_zero_utxo_table_and_bft_quorum() {
     assert_eq!(b_status.height, 2);
     assert_eq!(b_status.utxo_count, 3);
     assert_eq!(
-        bridge.get_balance(pks[5].to_pubkey_hash()).await.unwrap().balance,
+        bridge
+            .get_balance(pks[5].to_pubkey_hash())
+            .await
+            .unwrap()
+            .balance,
         40_000
     );
 
@@ -185,12 +189,18 @@ fn validator_relay_mempool_evicts_oldest_fifo_when_full() {
     let tx2 = Transaction::coinbase(DEFAULT_CHAIN_ID, 2, vec![TxOut::standard(20, [2u8; 32])]);
     let tx3 = Transaction::coinbase(DEFAULT_CHAIN_ID, 3, vec![TxOut::standard(30, [3u8; 32])]);
 
-    let id1 = pool.insert_for_compact_relay(tx1, DEFAULT_CHAIN_ID).unwrap();
-    let id2 = pool.insert_for_compact_relay(tx2, DEFAULT_CHAIN_ID).unwrap();
+    let id1 = pool
+        .insert_for_compact_relay(tx1, DEFAULT_CHAIN_ID)
+        .unwrap();
+    let id2 = pool
+        .insert_for_compact_relay(tx2, DEFAULT_CHAIN_ID)
+        .unwrap();
     assert_eq!(pool.len(), 2);
 
     // Inserting tx3 must evict tx1 (oldest FIFO) while keeping tx2 and tx3 warm!
-    let id3 = pool.insert_for_compact_relay(tx3, DEFAULT_CHAIN_ID).unwrap();
+    let id3 = pool
+        .insert_for_compact_relay(tx3, DEFAULT_CHAIN_ID)
+        .unwrap();
     assert_eq!(pool.len(), 2);
     assert!(pool.get(&id1).is_none());
     assert!(pool.get(&id2).is_some());
@@ -300,7 +310,12 @@ fn bridge_anti_dos_o1_filter_and_batch_proof_cache() {
     };
     let leaf_hash = blockchain::domain::model::hash_utxo(&real_op, &real_entry);
     bridge
-        .apply_delta(&[(real_op.clone(), real_entry.clone())], &[], &[leaf_hash], &[])
+        .apply_delta(
+            &[(real_op.clone(), real_entry.clone())],
+            &[],
+            &[leaf_hash],
+            &[],
+        )
         .unwrap();
     assert!(bridge.contains_utxo_fast(&real_op));
     assert_eq!(bridge.cache_len(), 0);
@@ -336,11 +351,20 @@ async fn validator_rejects_unauthorized_block_without_quorum() {
     let validator = spawn_node_actor(v_cfg).unwrap();
 
     let unsigned_pkg = bridge
-        .produce_block(Some(pks[0].to_pubkey_hash()), vec![], vec![], [0u8; 32], 100)
+        .produce_block(
+            Some(pks[0].to_pubkey_hash()),
+            vec![],
+            vec![],
+            [0u8; 32],
+            100,
+        )
         .await
         .unwrap();
 
-    let err = validator.apply_remote_block(unsigned_pkg).await.unwrap_err();
+    let err = validator
+        .apply_remote_block(unsigned_pkg)
+        .await
+        .unwrap_err();
     assert!(matches!(
         err,
         NodeError::Domain(DomainError::InsufficientQuorum {

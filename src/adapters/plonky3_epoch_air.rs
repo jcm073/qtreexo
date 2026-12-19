@@ -434,9 +434,21 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
         {
             let mut wf = builder.when_first_row();
             wf.assert_zero(local[REG_BLK_IDX]);
-            assert_eq_n(&mut wf, limbs4_vars::<AB>(local, REG_CUR_HEIGHT), pub_start_height);
-            assert_eq_n(&mut wf, limbs8_vars::<AB>(local, ACC_ZK_ROOT), pub_prev_zk_root);
-            assert_eq_n(&mut wf, limbs4_vars::<AB>(local, ACC_NEXT_IDX), pub_prev_next_idx);
+            assert_eq_n(
+                &mut wf,
+                limbs4_vars::<AB>(local, REG_CUR_HEIGHT),
+                pub_start_height,
+            );
+            assert_eq_n(
+                &mut wf,
+                limbs8_vars::<AB>(local, ACC_ZK_ROOT),
+                pub_prev_zk_root,
+            );
+            assert_eq_n(
+                &mut wf,
+                limbs4_vars::<AB>(local, ACC_NEXT_IDX),
+                pub_prev_next_idx,
+            );
             assert_zero_n(&mut wf, limbs8_vars::<AB>(local, ACC_IO_COMMIT));
             for off in (ACC_TX_IN..NUM_EPOCH_ZK_COLS).step_by(4) {
                 assert_zero_n(&mut wf, limbs4_vars::<AB>(local, off));
@@ -481,7 +493,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     b.assert_eq(local[P2_IN + i], t);
                 }
                 assert_zero_n(&mut b, p2_in8_hi.clone());
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, P2_IN + 8), p2_out8_hi.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, P2_IN + 8),
+                    p2_out8_hi.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[]);
             }
@@ -494,7 +510,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
             ] {
                 let mut b = wt.when(local[cur_sel]);
                 b.assert_one(next[nxt_sel]);
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, P2_IN + 8), p2_out8_hi.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, P2_IN + 8),
+                    p2_out8_hi.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[]);
             }
@@ -517,11 +537,14 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     );
                 }
                 // Save leaf_hash = P2_OUT[0..8] into REG_HASH_BUF and initialize Merkle level 0:
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_HASH_BUF), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_HASH_BUF),
+                    p2_out8_lo.clone(),
+                );
                 for i in 0..8 {
                     let old_init = local[MODE_TX_IN].into() * p2_out8_lo[i].clone();
-                    let new_init = local[MODE_TX_IN].into()
-                        * AB::Expr::from_u32(tombstone[i])
+                    let new_init = local[MODE_TX_IN].into() * AB::Expr::from_u32(tombstone[i])
                         + is_create.clone() * p2_out8_lo[i].clone();
                     b.assert_eq(next[REG_OLD_NODE + i], old_init);
                     b.assert_eq(next[REG_NEW_NODE + i], new_init);
@@ -552,7 +575,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     b.assert_eq(local[P2_IN + i], left);
                     b.assert_eq(local[P2_IN + 8 + i], right);
                 }
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_OLD_NODE), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_OLD_NODE),
+                    p2_out8_lo.clone(),
+                );
                 assert_eq_n(
                     &mut b,
                     limbs8_vars::<AB>(next, REG_NEW_NODE),
@@ -626,7 +653,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     limbs8_vars::<AB>(next, REG_OLD_NODE),
                     limbs8_vars::<AB>(local, REG_OLD_NODE),
                 );
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_NEW_NODE), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_NEW_NODE),
+                    p2_out8_lo.clone(),
+                );
                 b.assert_eq(next[REG_LEVEL], local[REG_LEVEL].into() + AB::Expr::ONE);
                 b.assert_eq(next[COL_IS_HI_HALF], local[COL_IS_HI_HALF]);
                 b.assert_eq(next[REG_POW2], local[REG_POW2].into().double());
@@ -646,7 +677,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     limbs8_vars::<AB>(next, REG_OLD_NODE),
                     limbs8_vars::<AB>(local, REG_OLD_NODE),
                 );
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_NEW_NODE), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_NEW_NODE),
+                    p2_out8_lo.clone(),
+                );
                 b.assert_eq(next[REG_LEVEL], AB::Expr::from_u32(16));
                 b.assert_one(next[COL_IS_HI_HALF]);
                 b.assert_one(next[REG_POW2]);
@@ -667,7 +702,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     limbs8_vars::<AB>(local, REG_OLD_NODE),
                     limbs8_vars::<AB>(local, ACC_ZK_ROOT),
                 );
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, ACC_ZK_ROOT), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, ACC_ZK_ROOT),
+                    p2_out8_lo.clone(),
+                );
 
                 // Verify leaf position:
                 // - Creation (is_create == 1): pos == cur_next_idx, next.acc_next_idx = cur_next_idx + 1 (via COL_BITS_64)
@@ -689,9 +728,8 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     AB::Expr::ZERO,
                     AB::Expr::ZERO,
                 ];
-                let add_rhs: [AB::Expr; 4] = core::array::from_fn(|k| {
-                    is_spend.clone() * bits_limbs[k].clone()
-                });
+                let add_rhs: [AB::Expr; 4] =
+                    core::array::from_fn(|k| is_spend.clone() * bits_limbs[k].clone());
                 let add_sum: [AB::Expr; 4] = core::array::from_fn(|k| {
                     is_create.clone() * bits_limbs[k].clone()
                         + is_spend.clone() * cur_idx[k].clone()
@@ -740,7 +778,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                 b.assert_zero(local[P2_IN + 14]);
                 b.assert_zero(local[P2_IN + 15]);
                 // Store mid IO hash in next.REG_OLD_NODE, keep leaf_hash in REG_HASH_BUF & value in REG_CUR_VAL:
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_OLD_NODE), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_OLD_NODE),
+                    p2_out8_lo.clone(),
+                );
                 assert_eq_n(
                     &mut b,
                     limbs8_vars::<AB>(next, REG_HASH_BUF),
@@ -759,9 +801,8 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                         + local[MODE_TX_OUT].into() * local[ACC_TX_OUT + k].into()
                 });
                 let non_pegin = AB::Expr::ONE - local[MODE_PEGIN].into();
-                let rhs_val: [AB::Expr; 4] = core::array::from_fn(|k| {
-                    non_pegin.clone() * local[REG_CUR_VAL + k].into()
-                });
+                let rhs_val: [AB::Expr; 4] =
+                    core::array::from_fn(|k| non_pegin.clone() * local[REG_CUR_VAL + k].into());
                 assert_add_64_plus_c(
                     &mut b,
                     base_acc,
@@ -815,7 +856,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     p2_in8_hi.clone(),
                     limbs8_vars::<AB>(local, REG_HASH_BUF),
                 );
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, ACC_IO_COMMIT), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, ACC_IO_COMMIT),
+                    p2_out8_lo.clone(),
+                );
 
                 // 64-bit Addition #2: Epoch totals (ACC_EP_CB, ACC_EP_PEGIN, ACC_EP_TX_IN, ACC_EP_TX_OUT)
                 let ep_base: [AB::Expr; 4] = core::array::from_fn(|k| {
@@ -884,7 +929,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                 for z in [5, 6, 7, 12, 13, 14, 15] {
                     b.assert_zero(local[P2_IN + z]);
                 }
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_HASH_BUF), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_HASH_BUF),
+                    p2_out8_lo.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[]);
             }
@@ -896,7 +945,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     p2_in8_lo.clone(),
                     limbs8_vars::<AB>(local, REG_HASH_BUF),
                 );
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_HASH_BUF), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_HASH_BUF),
+                    p2_out8_lo.clone(),
+                );
                 assert_eq_n(
                     &mut b,
                     limbs4_vars::<AB>(next, REG_CUR_VAL),
@@ -910,7 +963,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     bits_limbs.clone(),
                     carries.clone(),
                 );
-                assert_eq_n(&mut b, limbs4_vars::<AB>(next, ACC_TX_OUT), bits_limbs.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs4_vars::<AB>(next, ACC_TX_OUT),
+                    bits_limbs.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[(ACC_TX_OUT, 4)]);
             }
@@ -922,7 +979,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     p2_in8_lo.clone(),
                     limbs8_vars::<AB>(local, REG_HASH_BUF),
                 );
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_HASH_BUF), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_HASH_BUF),
+                    p2_out8_lo.clone(),
+                );
                 assert_eq_n(
                     &mut b,
                     limbs4_vars::<AB>(next, REG_CUR_VAL),
@@ -936,7 +997,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     bits_limbs.clone(),
                     carries.clone(),
                 );
-                assert_eq_n(&mut b, limbs4_vars::<AB>(next, ACC_EP_PEGOUT), bits_limbs.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs4_vars::<AB>(next, ACC_EP_PEGOUT),
+                    bits_limbs.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[(ACC_EP_PEGOUT, 4)]);
             }
@@ -957,7 +1022,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     p2_in8_hi.clone(),
                     limbs8_vars::<AB>(local, REG_HASH_BUF),
                 );
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, ACC_IO_COMMIT), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, ACC_IO_COMMIT),
+                    p2_out8_lo.clone(),
+                );
                 assert_add_64_plus_c(
                     &mut b,
                     limbs4_vars::<AB>(local, ACC_EP_TX_OUT),
@@ -966,7 +1035,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     bits_limbs.clone(),
                     carries.clone(),
                 );
-                assert_eq_n(&mut b, limbs4_vars::<AB>(next, ACC_EP_TX_OUT), bits_limbs.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs4_vars::<AB>(next, ACC_EP_TX_OUT),
+                    bits_limbs.clone(),
+                );
                 b.assert_one(next[COL_PAST_CB]);
                 b.assert_one(next[COL_IN_STD_TX]);
                 b.assert_one(next[COL_SEEN_TX_OUT]);
@@ -992,7 +1065,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     limbs4_vars::<AB>(local, ACC_TX_IN),
                     carries.clone(),
                 );
-                assert_eq_n(&mut b, limbs4_vars::<AB>(next, REG_CUR_VAL), bits_limbs.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs4_vars::<AB>(next, REG_CUR_VAL),
+                    bits_limbs.clone(),
+                );
                 assert_zero_n(&mut b, limbs4_vars::<AB>(next, ACC_TX_IN));
                 assert_zero_n(&mut b, limbs4_vars::<AB>(next, ACC_TX_OUT));
                 assert_grammar_unchanged(&mut b, local, next);
@@ -1019,7 +1096,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     bits_limbs.clone(),
                     carries.clone(),
                 );
-                assert_eq_n(&mut b, limbs4_vars::<AB>(next, ACC_BLK_FEES), bits_limbs.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs4_vars::<AB>(next, ACC_BLK_FEES),
+                    bits_limbs.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[(ACC_BLK_FEES, 4)]);
             }
@@ -1034,7 +1115,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     bits_limbs.clone(),
                     carries.clone(),
                 );
-                assert_eq_n(&mut b, limbs4_vars::<AB>(next, ACC_EP_FEES), bits_limbs.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs4_vars::<AB>(next, ACC_EP_FEES),
+                    bits_limbs.clone(),
+                );
                 b.assert_one(next[COL_PAST_CB]);
                 b.assert_zero(next[COL_IN_STD_TX]);
                 b.assert_zero(next[COL_SEEN_TX_OUT]);
@@ -1065,7 +1150,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                 }
                 b.assert_one(onehot_sum);
                 b.assert_eq(onehot_idx, local[REG_BLK_IDX]);
-                assert_eq_n(&mut b, limbs4_vars::<AB>(next, REG_BLK_SUBSIDY), selected_subsidy);
+                assert_eq_n(
+                    &mut b,
+                    limbs4_vars::<AB>(next, REG_BLK_SUBSIDY),
+                    selected_subsidy,
+                );
 
                 // P2_IN = [[6, cur_h[0..4], 0, 0, 0], [l1_anchor_h[0..4], 0, 0, 0]]
                 b.assert_eq(local[P2_IN], AB::Expr::from_u32(IO_TAG_BLOCK_END));
@@ -1079,7 +1168,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                 for z in [5, 6, 7, 12, 13, 14, 15] {
                     b.assert_zero(local[P2_IN + z]);
                 }
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_HASH_BUF), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_HASH_BUF),
+                    p2_out8_lo.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[]);
             }
@@ -1092,7 +1185,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     limbs4_vars::<AB>(next, REG_BLK_SUBSIDY),
                     limbs4_vars::<AB>(local, REG_BLK_SUBSIDY),
                 );
-                assert_eq_n(&mut b, limbs4_vars::<AB>(next, REG_CUR_VAL), bits_limbs.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs4_vars::<AB>(next, REG_CUR_VAL),
+                    bits_limbs.clone(),
+                );
                 assert_eq_n(
                     &mut b,
                     p2_in8_lo.clone(),
@@ -1104,7 +1201,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                             * (local[P2_IN + 8 + i].into() - pub_last_blk_hash[i].clone()),
                     );
                 }
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_HASH_BUF), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_HASH_BUF),
+                    p2_out8_lo.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[]);
             }
@@ -1126,7 +1227,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                     bits_limbs.clone(),
                     carries.clone(),
                 );
-                assert_eq_n(&mut b, limbs4_vars::<AB>(next, REG_CUR_VAL), bits_limbs.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs4_vars::<AB>(next, REG_CUR_VAL),
+                    bits_limbs.clone(),
+                );
                 assert_eq_n(
                     &mut b,
                     p2_in8_lo.clone(),
@@ -1138,7 +1243,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                             * (local[P2_IN + 8 + i].into() - pub_last_blk_hash[8 + i].clone()),
                     );
                 }
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_HASH_BUF), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_HASH_BUF),
+                    p2_out8_lo.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[]);
             }
@@ -1166,7 +1275,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                             * (local[P2_IN + 8 + i].into() - pub_last_utreexo[i].clone()),
                     );
                 }
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_HASH_BUF), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_HASH_BUF),
+                    p2_out8_lo.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[]);
             }
@@ -1178,7 +1291,12 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                 assert_add_64_plus_c(
                     &mut b,
                     limbs4_vars::<AB>(local, REG_CUR_HEIGHT),
-                    [AB::Expr::ZERO, AB::Expr::ZERO, AB::Expr::ZERO, AB::Expr::ZERO],
+                    [
+                        AB::Expr::ZERO,
+                        AB::Expr::ZERO,
+                        AB::Expr::ZERO,
+                        AB::Expr::ZERO,
+                    ],
                     AB::Expr::ONE,
                     bits_limbs.clone(),
                     carries,
@@ -1195,7 +1313,11 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                             * (local[P2_IN + 8 + i].into() - pub_last_utreexo[8 + i].clone()),
                     );
                 }
-                assert_eq_n(&mut b, limbs8_vars::<AB>(next, REG_HASH_BUF), p2_out8_lo.clone());
+                assert_eq_n(
+                    &mut b,
+                    limbs8_vars::<AB>(next, REG_HASH_BUF),
+                    p2_out8_lo.clone(),
+                );
                 assert_grammar_unchanged(&mut b, local, next);
                 assert_persistent_unchanged_except(&mut b, local, next, &[(REG_CUR_HEIGHT, 4)]);
             }
@@ -1250,19 +1372,51 @@ impl<AB: AirBuilder<F = Val>> Air<AB> for QtreexoEpochStateAir {
                 limbs4_vars::<AB>(local, REG_CUR_HEIGHT),
                 pub_end_height_plus_1,
             );
-            assert_eq_n(&mut wl, limbs8_vars::<AB>(local, ACC_ZK_ROOT), pub_new_zk_root);
-            assert_eq_n(&mut wl, limbs4_vars::<AB>(local, ACC_NEXT_IDX), pub_new_next_idx);
-            assert_eq_n(&mut wl, limbs8_vars::<AB>(local, ACC_IO_COMMIT), pub_tx_io_commit);
+            assert_eq_n(
+                &mut wl,
+                limbs8_vars::<AB>(local, ACC_ZK_ROOT),
+                pub_new_zk_root,
+            );
+            assert_eq_n(
+                &mut wl,
+                limbs4_vars::<AB>(local, ACC_NEXT_IDX),
+                pub_new_next_idx,
+            );
+            assert_eq_n(
+                &mut wl,
+                limbs8_vars::<AB>(local, ACC_IO_COMMIT),
+                pub_tx_io_commit,
+            );
             assert_zero_n(&mut wl, limbs4_vars::<AB>(local, ACC_TX_IN));
             assert_zero_n(&mut wl, limbs4_vars::<AB>(local, ACC_TX_OUT));
             assert_zero_n(&mut wl, limbs4_vars::<AB>(local, ACC_BLK_CB));
             assert_zero_n(&mut wl, limbs4_vars::<AB>(local, ACC_BLK_FEES));
             assert_eq_n(&mut wl, limbs4_vars::<AB>(local, ACC_EP_CB), pub_total_cb);
-            assert_eq_n(&mut wl, limbs4_vars::<AB>(local, ACC_EP_FEES), pub_total_fees);
-            assert_eq_n(&mut wl, limbs4_vars::<AB>(local, ACC_EP_PEGIN), pub_total_pegin);
-            assert_eq_n(&mut wl, limbs4_vars::<AB>(local, ACC_EP_PEGOUT), pub_total_pegout);
-            assert_eq_n(&mut wl, limbs4_vars::<AB>(local, ACC_EP_TX_IN), pub_total_tx_in);
-            assert_eq_n(&mut wl, limbs4_vars::<AB>(local, ACC_EP_TX_OUT), pub_total_tx_out);
+            assert_eq_n(
+                &mut wl,
+                limbs4_vars::<AB>(local, ACC_EP_FEES),
+                pub_total_fees,
+            );
+            assert_eq_n(
+                &mut wl,
+                limbs4_vars::<AB>(local, ACC_EP_PEGIN),
+                pub_total_pegin,
+            );
+            assert_eq_n(
+                &mut wl,
+                limbs4_vars::<AB>(local, ACC_EP_PEGOUT),
+                pub_total_pegout,
+            );
+            assert_eq_n(
+                &mut wl,
+                limbs4_vars::<AB>(local, ACC_EP_TX_IN),
+                pub_total_tx_in,
+            );
+            assert_eq_n(
+                &mut wl,
+                limbs4_vars::<AB>(local, ACC_EP_TX_OUT),
+                pub_total_tx_out,
+            );
         }
     }
 }
@@ -1501,7 +1655,10 @@ pub fn build_epoch_trace_and_public_values(
         .checked_add(1)
         .ok_or_else(|| ZkProverError::InvalidWitness("trace row overflow".into()))?;
     let num_rows = total_needed.next_power_of_two().max(MIN_EPOCH_TRACE_ROWS);
-    let mut trace = RowMajorMatrix::new(Val::zero_vec(num_rows * NUM_EPOCH_ZK_COLS), NUM_EPOCH_ZK_COLS);
+    let mut trace = RowMajorMatrix::new(
+        Val::zero_vec(num_rows * NUM_EPOCH_ZK_COLS),
+        NUM_EPOCH_ZK_COLS,
+    );
     let zero_p2 = default_zero_p2_cols();
 
     let mut st = RunningState {
@@ -1595,7 +1752,8 @@ pub fn build_epoch_trace_and_public_values(
                     let chunks = encode_utxo_leaf_chunks(&mw.outpoint, &mw.entry);
                     let mut p2_state = [Val::ZERO; P2_WIDTH];
                     for (s_idx, chunk) in chunks.iter().enumerate() {
-                        let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                        let row = &mut trace.values
+                            [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                         st.stamp(row);
                         row[SEL_SPONGE_0 + s_idx] = Val::ONE;
                         row[mode_col] = Val::ONE;
@@ -1608,7 +1766,8 @@ pub fn build_epoch_trace_and_public_values(
                         p2_state = populate_poseidon2_16_cols(row, &p2_state);
                         cursor += 1;
                     }
-                    let computed_leaf: [u32; 8] = core::array::from_fn(|i| p2_state[i].as_canonical_u32());
+                    let computed_leaf: [u32; 8] =
+                        core::array::from_fn(|i| p2_state[i].as_canonical_u32());
                     if computed_leaf != mw.leaf_hash {
                         return Err(ZkProverError::InvalidWitness(
                             "MerkleUtxo leaf_hash does not match encoded UTXO".into(),
@@ -1639,7 +1798,8 @@ pub fn build_epoch_trace_and_public_values(
 
                         // SEL_MERKLE_OLD
                         let next_old = {
-                            let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                            let row = &mut trace.values
+                                [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                             st.stamp(row);
                             row[SEL_MERKLE_OLD] = Val::ONE;
                             row[mode_col] = Val::ONE;
@@ -1656,7 +1816,11 @@ pub fn build_epoch_trace_and_public_values(
                             write_digest8(row, REG_SIBLING, &sib);
                             write_u64_limbs(row, REG_CUR_VAL, mw.entry.value);
 
-                            let (l, r) = if dir_bit { (&sib, &old_node) } else { (&old_node, &sib) };
+                            let (l, r) = if dir_bit {
+                                (&sib, &old_node)
+                            } else {
+                                (&old_node, &sib)
+                            };
                             p2_from_halves(row, l, r)
                         };
                         cursor += 1;
@@ -1670,7 +1834,8 @@ pub fn build_epoch_trace_and_public_values(
 
                         // SEL_MERKLE_NEW_{MID|15|LAST}
                         let next_new = {
-                            let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                            let row = &mut trace.values
+                                [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                             st.stamp(row);
                             let sel = if lvl == 15 {
                                 SEL_MERKLE_NEW_15
@@ -1703,9 +1868,15 @@ pub fn build_epoch_trace_and_public_values(
                                         )));
                                     }
                                     let (inc_idx, carries) = add_u64_carries(st.next_idx, 0, 1)
-                                        .ok_or_else(|| ZkProverError::InvalidWitness("next_idx overflow".into()))?;
+                                        .ok_or_else(|| {
+                                            ZkProverError::InvalidWitness(
+                                                "next_idx overflow".into(),
+                                            )
+                                        })?;
                                     if inc_idx > (1u64 << ZK_UTXO_TREE_DEPTH) {
-                                        return Err(ZkProverError::InvalidWitness("tree capacity overflow".into()));
+                                        return Err(ZkProverError::InvalidWitness(
+                                            "tree capacity overflow".into(),
+                                        ));
                                     }
                                     write_bits64(row, inc_idx);
                                     write_carries(row, carries);
@@ -1718,16 +1889,26 @@ pub fn build_epoch_trace_and_public_values(
                                     }
                                     let diff = st.next_idx - 1 - (mw.pos as u64);
                                     let (chk, carries) = add_u64_carries(mw.pos as u64, diff, 1)
-                                        .ok_or_else(|| ZkProverError::InvalidWitness("pos+diff overflow".into()))?;
+                                        .ok_or_else(|| {
+                                            ZkProverError::InvalidWitness(
+                                                "pos+diff overflow".into(),
+                                            )
+                                        })?;
                                     if chk != st.next_idx {
-                                        return Err(ZkProverError::InvalidWitness("pos bound check failed".into()));
+                                        return Err(ZkProverError::InvalidWitness(
+                                            "pos bound check failed".into(),
+                                        ));
                                     }
                                     write_bits64(row, diff);
                                     write_carries(row, carries);
                                 }
                             }
 
-                            let (l, r) = if dir_bit { (&sib, &new_node) } else { (&new_node, &sib) };
+                            let (l, r) = if dir_bit {
+                                (&sib, &new_node)
+                            } else {
+                                (&new_node, &sib)
+                            };
                             p2_from_halves(row, l, r)
                         };
                         cursor += 1;
@@ -1751,7 +1932,8 @@ pub fn build_epoch_trace_and_public_values(
 
                     // 3. SEL_UTXO_IO_1 + Block/Tx 64-bit addition
                     let io_mid = {
-                        let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                        let row = &mut trace.values
+                            [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                         st.stamp(row);
                         row[SEL_UTXO_IO_1] = Val::ONE;
                         row[mode_col] = Val::ONE;
@@ -1761,20 +1943,25 @@ pub fn build_epoch_trace_and_public_values(
                         let (sum1, c1) = match mw.kind {
                             ZkMerkleOpKind::CoinbaseCreate => {
                                 let res = add_u64_carries(st.blk_cb, mw.entry.value, 0)
-                                    .ok_or_else(|| ZkProverError::InvalidWitness("blk_cb overflow".into()))?;
+                                    .ok_or_else(|| {
+                                        ZkProverError::InvalidWitness("blk_cb overflow".into())
+                                    })?;
                                 st.blk_cb = res.0;
                                 res
                             }
                             ZkMerkleOpKind::PegInCreate => (0, [false; 3]),
                             ZkMerkleOpKind::TxInputSpend => {
-                                let res = add_u64_carries(st.tx_in, mw.entry.value, 0)
-                                    .ok_or_else(|| ZkProverError::InvalidWitness("tx_in overflow".into()))?;
+                                let res = add_u64_carries(st.tx_in, mw.entry.value, 0).ok_or_else(
+                                    || ZkProverError::InvalidWitness("tx_in overflow".into()),
+                                )?;
                                 st.tx_in = res.0;
                                 res
                             }
                             ZkMerkleOpKind::TxOutputCreate => {
                                 let res = add_u64_carries(st.tx_out, mw.entry.value, 0)
-                                    .ok_or_else(|| ZkProverError::InvalidWitness("tx_out overflow".into()))?;
+                                    .ok_or_else(|| {
+                                        ZkProverError::InvalidWitness("tx_out overflow".into())
+                                    })?;
                                 st.tx_out = res.0;
                                 res
                             }
@@ -1790,7 +1977,8 @@ pub fn build_epoch_trace_and_public_values(
 
                     // 4. SEL_UTXO_IO_2 + Epoch 64-bit addition
                     {
-                        let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                        let row = &mut trace.values
+                            [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                         st.stamp(row);
                         row[SEL_UTXO_IO_2] = Val::ONE;
                         row[mode_col] = Val::ONE;
@@ -1800,26 +1988,33 @@ pub fn build_epoch_trace_and_public_values(
 
                         let (sum2, c2) = match mw.kind {
                             ZkMerkleOpKind::CoinbaseCreate => {
-                                let res = add_u64_carries(st.ep_cb, mw.entry.value, 0)
-                                    .ok_or_else(|| ZkProverError::InvalidWitness("ep_cb overflow".into()))?;
+                                let res = add_u64_carries(st.ep_cb, mw.entry.value, 0).ok_or_else(
+                                    || ZkProverError::InvalidWitness("ep_cb overflow".into()),
+                                )?;
                                 st.ep_cb = res.0;
                                 res
                             }
                             ZkMerkleOpKind::PegInCreate => {
                                 let res = add_u64_carries(st.ep_pegin, mw.entry.value, 0)
-                                    .ok_or_else(|| ZkProverError::InvalidWitness("ep_pegin overflow".into()))?;
+                                    .ok_or_else(|| {
+                                        ZkProverError::InvalidWitness("ep_pegin overflow".into())
+                                    })?;
                                 st.ep_pegin = res.0;
                                 res
                             }
                             ZkMerkleOpKind::TxInputSpend => {
                                 let res = add_u64_carries(st.ep_tx_in, mw.entry.value, 0)
-                                    .ok_or_else(|| ZkProverError::InvalidWitness("ep_tx_in overflow".into()))?;
+                                    .ok_or_else(|| {
+                                        ZkProverError::InvalidWitness("ep_tx_in overflow".into())
+                                    })?;
                                 st.ep_tx_in = res.0;
                                 res
                             }
                             ZkMerkleOpKind::TxOutputCreate => {
                                 let res = add_u64_carries(st.ep_tx_out, mw.entry.value, 0)
-                                    .ok_or_else(|| ZkProverError::InvalidWitness("ep_tx_out overflow".into()))?;
+                                    .ok_or_else(|| {
+                                        ZkProverError::InvalidWitness("ep_tx_out overflow".into())
+                                    })?;
                                 st.ep_tx_out = res.0;
                                 res
                             }
@@ -1853,7 +2048,8 @@ pub fn build_epoch_trace_and_public_values(
 
                     // SEL_PEGOUT_0
                     let p0 = {
-                        let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                        let row = &mut trace.values
+                            [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                         st.stamp(row);
                         row[SEL_PEGOUT_0] = Val::ONE;
                         write_bits64(row, *value);
@@ -1865,45 +2061,62 @@ pub fn build_epoch_trace_and_public_values(
 
                     // SEL_PEGOUT_1 (updates ACC_TX_OUT)
                     let p1 = {
-                        let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                        let row = &mut trace.values
+                            [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                         st.stamp(row);
                         row[SEL_PEGOUT_1] = Val::ONE;
                         write_digest8(row, REG_HASH_BUF, &p0);
                         write_u64_limbs(row, REG_CUR_VAL, *value);
-                        let (next_tx_out, c1) = add_u64_carries(st.tx_out, *value, 0)
-                            .ok_or_else(|| ZkProverError::InvalidWitness("tx_out overflow".into()))?;
+                        let (next_tx_out, c1) =
+                            add_u64_carries(st.tx_out, *value, 0).ok_or_else(|| {
+                                ZkProverError::InvalidWitness("tx_out overflow".into())
+                            })?;
                         write_bits64(row, next_tx_out);
                         write_carries(row, c1);
                         st.tx_out = next_tx_out;
-                        p2_from_halves(row, &p0, &hash256_half_to_u16_limbs(&recipient_pk_hash[0..16]))
+                        p2_from_halves(
+                            row,
+                            &p0,
+                            &hash256_half_to_u16_limbs(&recipient_pk_hash[0..16]),
+                        )
                     };
                     cursor += 1;
 
                     // SEL_PEGOUT_2 (updates ACC_EP_PEGOUT)
                     let p2 = {
-                        let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                        let row = &mut trace.values
+                            [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                         st.stamp(row);
                         row[SEL_PEGOUT_2] = Val::ONE;
                         write_digest8(row, REG_HASH_BUF, &p1);
                         write_u64_limbs(row, REG_CUR_VAL, *value);
                         let (next_ep_po, c2) = add_u64_carries(st.ep_pegout, *value, 0)
-                            .ok_or_else(|| ZkProverError::InvalidWitness("ep_pegout overflow".into()))?;
+                            .ok_or_else(|| {
+                                ZkProverError::InvalidWitness("ep_pegout overflow".into())
+                            })?;
                         write_bits64(row, next_ep_po);
                         write_carries(row, c2);
                         st.ep_pegout = next_ep_po;
-                        p2_from_halves(row, &p1, &hash256_half_to_u16_limbs(&recipient_pk_hash[16..32]))
+                        p2_from_halves(
+                            row,
+                            &p1,
+                            &hash256_half_to_u16_limbs(&recipient_pk_hash[16..32]),
+                        )
                     };
                     cursor += 1;
 
                     // SEL_PEGOUT_3 (folds into ACC_IO_COMMIT & updates ACC_EP_TX_OUT)
                     {
-                        let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                        let row = &mut trace.values
+                            [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                         st.stamp(row);
                         row[SEL_PEGOUT_3] = Val::ONE;
                         write_digest8(row, REG_HASH_BUF, &p2);
                         write_u64_limbs(row, REG_CUR_VAL, *value);
                         let (next_ep_to, c3) = add_u64_carries(st.ep_tx_out, *value, 0)
-                            .ok_or_else(|| ZkProverError::InvalidWitness("ep_tx_out overflow".into()))?;
+                            .ok_or_else(|| {
+                                ZkProverError::InvalidWitness("ep_tx_out overflow".into())
+                            })?;
                         write_bits64(row, next_ep_to);
                         write_carries(row, c3);
                         st.ep_tx_out = next_ep_to;
@@ -1924,12 +2137,15 @@ pub fn build_epoch_trace_and_public_values(
                     }
                     // SEL_TX_FEE_1: ACC_TX_OUT + fee == ACC_TX_IN
                     {
-                        let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                        let row = &mut trace.values
+                            [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                         row[..NUM_P2_COLS].copy_from_slice(zero_p2);
                         st.stamp(row);
                         row[SEL_TX_FEE_1] = Val::ONE;
-                        let (chk_in, c1) = add_u64_carries(st.tx_out, *fee, 0)
-                            .ok_or_else(|| ZkProverError::InvalidWitness("tx_out + fee overflow".into()))?;
+                        let (chk_in, c1) =
+                            add_u64_carries(st.tx_out, *fee, 0).ok_or_else(|| {
+                                ZkProverError::InvalidWitness("tx_out + fee overflow".into())
+                            })?;
                         if chk_in != st.tx_in {
                             return Err(ZkProverError::InvalidWitness(format!(
                                 "tx conservation failed: tx_in ({}) != tx_out ({}) + fee ({fee})",
@@ -1945,13 +2161,16 @@ pub fn build_epoch_trace_and_public_values(
 
                     // SEL_TX_FEE_2: updates ACC_BLK_FEES
                     {
-                        let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                        let row = &mut trace.values
+                            [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                         row[..NUM_P2_COLS].copy_from_slice(zero_p2);
                         st.stamp(row);
                         row[SEL_TX_FEE_2] = Val::ONE;
                         write_u64_limbs(row, REG_CUR_VAL, *fee);
-                        let (next_bf, c2) = add_u64_carries(st.blk_fees, *fee, 0)
-                            .ok_or_else(|| ZkProverError::InvalidWitness("blk_fees overflow".into()))?;
+                        let (next_bf, c2) =
+                            add_u64_carries(st.blk_fees, *fee, 0).ok_or_else(|| {
+                                ZkProverError::InvalidWitness("blk_fees overflow".into())
+                            })?;
                         write_bits64(row, next_bf);
                         write_carries(row, c2);
                         st.blk_fees = next_bf;
@@ -1960,13 +2179,16 @@ pub fn build_epoch_trace_and_public_values(
 
                     // SEL_TX_FEE_3: updates ACC_EP_FEES & closes standard tx
                     {
-                        let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+                        let row = &mut trace.values
+                            [cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
                         row[..NUM_P2_COLS].copy_from_slice(zero_p2);
                         st.stamp(row);
                         row[SEL_TX_FEE_3] = Val::ONE;
                         write_u64_limbs(row, REG_CUR_VAL, *fee);
-                        let (next_ef, c3) = add_u64_carries(st.ep_fees, *fee, 0)
-                            .ok_or_else(|| ZkProverError::InvalidWitness("ep_fees overflow".into()))?;
+                        let (next_ef, c3) =
+                            add_u64_carries(st.ep_fees, *fee, 0).ok_or_else(|| {
+                                ZkProverError::InvalidWitness("ep_fees overflow".into())
+                            })?;
                         write_bits64(row, next_ef);
                         write_carries(row, c3);
                         st.ep_fees = next_ef;
@@ -1993,12 +2215,22 @@ pub fn build_epoch_trace_and_public_values(
 
         // SEL_BLK_END_0: one-hot block index -> subsidy + header fold step 0
         let b0 = {
-            let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+            let row =
+                &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
             st.stamp(row);
             row[SEL_BLK_END_0] = Val::ONE;
             row[COL_IS_FINAL_BLOCK] = Val::from_bool(is_final_block);
             row[COL_BITS_64 + b_idx] = Val::ONE;
-            let meta = [IO_TAG_BLOCK_END, h_limbs[0], h_limbs[1], h_limbs[2], h_limbs[3], 0, 0, 0];
+            let meta = [
+                IO_TAG_BLOCK_END,
+                h_limbs[0],
+                h_limbs[1],
+                h_limbs[2],
+                h_limbs[3],
+                0,
+                0,
+                0,
+            ];
             let anchor_chunk = [a_limbs[0], a_limbs[1], a_limbs[2], a_limbs[3], 0, 0, 0, 0];
             p2_from_halves(row, &meta, &anchor_chunk)
         };
@@ -2006,7 +2238,8 @@ pub fn build_epoch_trace_and_public_values(
 
         // SEL_BLK_END_1: slack boolean decomposition + block_hash[0..16]
         let b1 = {
-            let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+            let row =
+                &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
             st.stamp(row);
             row[SEL_BLK_END_1] = Val::ONE;
             row[COL_IS_FINAL_BLOCK] = Val::from_bool(is_final_block);
@@ -2019,7 +2252,8 @@ pub fn build_epoch_trace_and_public_values(
 
         // SEL_BLK_END_2: cap = blk_cb + slack + block_hash[16..32]
         let (cap, b2) = {
-            let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+            let row =
+                &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
             st.stamp(row);
             row[SEL_BLK_END_2] = Val::ONE;
             row[COL_IS_FINAL_BLOCK] = Val::from_bool(is_final_block);
@@ -2030,14 +2264,19 @@ pub fn build_epoch_trace_and_public_values(
                 .ok_or_else(|| ZkProverError::InvalidWitness("cb + slack overflow".into()))?;
             write_bits64(row, cap_val);
             write_carries(row, c_cap);
-            let out = p2_from_halves(row, &b1, &hash256_half_to_u16_limbs(&blk.block_hash[16..32]));
+            let out = p2_from_halves(
+                row,
+                &b1,
+                &hash256_half_to_u16_limbs(&blk.block_hash[16..32]),
+            );
             (cap_val, out)
         };
         cursor += 1;
 
         // SEL_BLK_END_3: subsidy + blk_fees == cap + utreexo_root[0..16]
         let b3 = {
-            let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+            let row =
+                &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
             st.stamp(row);
             row[SEL_BLK_END_3] = Val::ONE;
             row[COL_IS_FINAL_BLOCK] = Val::from_bool(is_final_block);
@@ -2053,13 +2292,18 @@ pub fn build_epoch_trace_and_public_values(
                 )));
             }
             write_carries(row, c_sub);
-            p2_from_halves(row, &b2, &hash256_half_to_u16_limbs(&blk.utreexo_root_hash[0..16]))
+            p2_from_halves(
+                row,
+                &b2,
+                &hash256_half_to_u16_limbs(&blk.utreexo_root_hash[0..16]),
+            )
         };
         cursor += 1;
 
         // SEL_BLK_END_4: cur_height += 1 + utreexo_root[16..32]
         let b4 = {
-            let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+            let row =
+                &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
             st.stamp(row);
             row[SEL_BLK_END_4] = Val::ONE;
             row[COL_IS_FINAL_BLOCK] = Val::from_bool(is_final_block);
@@ -2069,13 +2313,18 @@ pub fn build_epoch_trace_and_public_values(
             write_bits64(row, next_h);
             write_carries(row, c_h);
             st.cur_height = next_h;
-            p2_from_halves(row, &b3, &hash256_half_to_u16_limbs(&blk.utreexo_root_hash[16..32]))
+            p2_from_halves(
+                row,
+                &b3,
+                &hash256_half_to_u16_limbs(&blk.utreexo_root_hash[16..32]),
+            )
         };
         cursor += 1;
 
         // SEL_BLK_END_5: fold header digest into ACC_IO_COMMIT, reset block accumulators, blk_idx += 1
         {
-            let row = &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
+            let row =
+                &mut trace.values[cursor * NUM_EPOCH_ZK_COLS..(cursor + 1) * NUM_EPOCH_ZK_COLS];
             st.stamp(row);
             row[SEL_BLK_END_5] = Val::ONE;
             row[COL_IS_FINAL_BLOCK] = Val::from_bool(is_final_block);

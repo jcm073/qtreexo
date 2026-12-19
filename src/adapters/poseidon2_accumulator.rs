@@ -1,7 +1,5 @@
 use crate::domain::crypto::Hash256;
-use crate::domain::model::{
-    BlockPackage, OutPoint, UtxoEntry, block_subsidy, compute_merkle_root,
-};
+use crate::domain::model::{BlockPackage, OutPoint, UtxoEntry, block_subsidy, compute_merkle_root};
 use crate::ports::zk_prover::{
     MAX_ZK_EPOCH_BLOCKS, ZK_UTXO_TREE_DEPTH, ZkAccumulatorState, ZkEpochBlockWitness,
     ZkEpochPublicInputs, ZkEpochStep, ZkEpochWitness, ZkMerkleOpKind, ZkMerkleUpdateWitness,
@@ -166,7 +164,8 @@ pub fn fold_io_pegout_op(
     let val_chunk = [v[0], v[1], v[2], v[3], 0, 0, 0, 0];
     let p0 = poseidon2_compress2(&meta, &val_chunk);
     let p1 = poseidon2_compress2(&p0, &hash256_half_to_u16_limbs(&recipient_pk_hash[0..16]));
-    let peg_digest = poseidon2_compress2(&p1, &hash256_half_to_u16_limbs(&recipient_pk_hash[16..32]));
+    let peg_digest =
+        poseidon2_compress2(&p1, &hash256_half_to_u16_limbs(&recipient_pk_hash[16..32]));
     poseidon2_compress2(io_acc, &peg_digest)
 }
 
@@ -186,7 +185,8 @@ pub fn fold_io_block_end(
     let b1 = poseidon2_compress2(&b0, &hash256_half_to_u16_limbs(&block_hash[0..16]));
     let b2 = poseidon2_compress2(&b1, &hash256_half_to_u16_limbs(&block_hash[16..32]));
     let b3 = poseidon2_compress2(&b2, &hash256_half_to_u16_limbs(&utreexo_root_hash[0..16]));
-    let hdr_digest = poseidon2_compress2(&b3, &hash256_half_to_u16_limbs(&utreexo_root_hash[16..32]));
+    let hdr_digest =
+        poseidon2_compress2(&b3, &hash256_half_to_u16_limbs(&utreexo_root_hash[16..32]));
     poseidon2_compress2(io_acc, &hdr_digest)
 }
 
@@ -260,7 +260,9 @@ pub fn compute_stateless_epoch_io_commitment(
                 )));
             }
             let txid = tx.txid().map_err(|e| {
-                ZkProverError::InvalidWitness(format!("txid error at height {height} tx {tx_idx}: {e}"))
+                ZkProverError::InvalidWitness(format!(
+                    "txid error at height {height} tx {tx_idx}: {e}"
+                ))
             })?;
 
             if tx.is_coinbase() {
@@ -285,7 +287,12 @@ pub fn compute_stateless_epoch_io_commitment(
                         height,
                     };
                     let leaf_hash = hash_utxo_leaf_poseidon2(&op, &entry);
-                    io_acc = fold_io_utxo_op(&io_acc, ZkMerkleOpKind::CoinbaseCreate, height, &leaf_hash);
+                    io_acc = fold_io_utxo_op(
+                        &io_acc,
+                        ZkMerkleOpKind::CoinbaseCreate,
+                        height,
+                        &leaf_hash,
+                    );
                     intra_created.insert(op, entry);
                 }
                 continue;
@@ -308,7 +315,8 @@ pub fn compute_stateless_epoch_io_commitment(
                         height,
                     };
                     let leaf_hash = hash_utxo_leaf_poseidon2(&op, &entry);
-                    io_acc = fold_io_utxo_op(&io_acc, ZkMerkleOpKind::PegInCreate, height, &leaf_hash);
+                    io_acc =
+                        fold_io_utxo_op(&io_acc, ZkMerkleOpKind::PegInCreate, height, &leaf_hash);
                     intra_created.insert(op, entry);
                 }
                 continue;
@@ -353,7 +361,12 @@ pub fn compute_stateless_epoch_io_commitment(
                         height,
                     };
                     let leaf_hash = hash_utxo_leaf_poseidon2(&op, &entry);
-                    io_acc = fold_io_utxo_op(&io_acc, ZkMerkleOpKind::TxOutputCreate, height, &leaf_hash);
+                    io_acc = fold_io_utxo_op(
+                        &io_acc,
+                        ZkMerkleOpKind::TxOutputCreate,
+                        height,
+                        &leaf_hash,
+                    );
                     intra_created.insert(op, entry);
                 }
             }
@@ -434,7 +447,11 @@ impl Poseidon2UtxoTree {
             .unwrap_or_else(|| empty_subtree_hashes()[level as usize])
     }
 
-    fn update_leaf_at(&mut self, pos: u32, new_leaf: [u32; 8]) -> ([[u32; 8]; ZK_UTXO_TREE_DEPTH], [u32; 8], [u32; 8]) {
+    fn update_leaf_at(
+        &mut self,
+        pos: u32,
+        new_leaf: [u32; 8],
+    ) -> ([[u32; 8]; ZK_UTXO_TREE_DEPTH], [u32; 8], [u32; 8]) {
         let old_root = self.root();
         let mut cur_idx = pos as u64;
         let siblings: [[u32; 8]; ZK_UTXO_TREE_DEPTH] = core::array::from_fn(|lvl| {
@@ -554,7 +571,10 @@ impl Poseidon2UtxoTree {
     }
 
     /// Applies one committed [`BlockPackage`] without retaining per-step Merkle witnesses (fast replay).
-    pub fn apply_block_fast(&mut self, pkg: &BlockPackage) -> Result<ZkAccumulatorState, ZkProverError> {
+    pub fn apply_block_fast(
+        &mut self,
+        pkg: &BlockPackage,
+    ) -> Result<ZkAccumulatorState, ZkProverError> {
         let _span = tracing::debug_span!(
             "zk.accumulator.apply_block",
             height = pkg.block.header.height
@@ -638,7 +658,12 @@ impl Poseidon2UtxoTree {
                         height,
                     };
                     let w = self.insert_utxo(ZkMerkleOpKind::CoinbaseCreate, op.clone(), entry)?;
-                    *io_acc = fold_io_utxo_op(io_acc, ZkMerkleOpKind::CoinbaseCreate, height, &w.leaf_hash);
+                    *io_acc = fold_io_utxo_op(
+                        io_acc,
+                        ZkMerkleOpKind::CoinbaseCreate,
+                        height,
+                        &w.leaf_hash,
+                    );
                     intra_created.insert(op);
                     steps.push(ZkEpochStep::MerkleUtxo(Box::new(w)));
                 }
@@ -665,7 +690,8 @@ impl Poseidon2UtxoTree {
                         height,
                     };
                     let w = self.insert_utxo(ZkMerkleOpKind::PegInCreate, op.clone(), entry)?;
-                    *io_acc = fold_io_utxo_op(io_acc, ZkMerkleOpKind::PegInCreate, height, &w.leaf_hash);
+                    *io_acc =
+                        fold_io_utxo_op(io_acc, ZkMerkleOpKind::PegInCreate, height, &w.leaf_hash);
                     intra_created.insert(op);
                     steps.push(ZkEpochStep::MerkleUtxo(Box::new(w)));
                 }
@@ -708,7 +734,8 @@ impl Poseidon2UtxoTree {
                     .checked_add(expected_entry.value)
                     .ok_or_else(|| ZkProverError::InvalidWitness("blk_tx_in overflow".into()))?;
                 let w = self.spend_utxo(outpoint, &expected_entry)?;
-                *io_acc = fold_io_utxo_op(io_acc, ZkMerkleOpKind::TxInputSpend, height, &w.leaf_hash);
+                *io_acc =
+                    fold_io_utxo_op(io_acc, ZkMerkleOpKind::TxInputSpend, height, &w.leaf_hash);
                 steps.push(ZkEpochStep::MerkleUtxo(Box::new(w)));
             }
 
@@ -721,9 +748,9 @@ impl Poseidon2UtxoTree {
                     .checked_add(out.value)
                     .ok_or_else(|| ZkProverError::InvalidWitness("blk_tx_out overflow".into()))?;
                 if out.is_pegout() {
-                    blk_pegout = blk_pegout
-                        .checked_add(out.value)
-                        .ok_or_else(|| ZkProverError::InvalidWitness("blk_pegout overflow".into()))?;
+                    blk_pegout = blk_pegout.checked_add(out.value).ok_or_else(|| {
+                        ZkProverError::InvalidWitness("blk_pegout overflow".into())
+                    })?;
                     *io_acc = fold_io_pegout_op(io_acc, height, out.value, &out.recipient_pk_hash);
                     steps.push(ZkEpochStep::PegOut {
                         value: out.value,
@@ -740,7 +767,12 @@ impl Poseidon2UtxoTree {
                         height,
                     };
                     let w = self.insert_utxo(ZkMerkleOpKind::TxOutputCreate, op.clone(), entry)?;
-                    *io_acc = fold_io_utxo_op(io_acc, ZkMerkleOpKind::TxOutputCreate, height, &w.leaf_hash);
+                    *io_acc = fold_io_utxo_op(
+                        io_acc,
+                        ZkMerkleOpKind::TxOutputCreate,
+                        height,
+                        &w.leaf_hash,
+                    );
                     intra_created.insert(op);
                     steps.push(ZkEpochStep::MerkleUtxo(Box::new(w)));
                 }
@@ -850,7 +882,8 @@ impl Poseidon2UtxoTree {
                     ));
                 }
             }
-            let (bw, [cb, fees, pi, po, ti, to]) = self.apply_block_for_witness(pkg, &mut io_acc)?;
+            let (bw, [cb, fees, pi, po, ti, to]) =
+                self.apply_block_for_witness(pkg, &mut io_acc)?;
             total_coinbase = total_coinbase
                 .checked_add(cb)
                 .ok_or_else(|| ZkProverError::InvalidWitness("epoch coinbase overflow".into()))?;

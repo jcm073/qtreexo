@@ -56,7 +56,9 @@ impl FromStr for L1OutputMode {
 
 #[derive(Debug, Error)]
 pub enum BitcoinL1Error {
-    #[error("invalid Bitcoin L1 network name '{0}' (expected mainnet|testnet|testnet4|signet|regtest)")]
+    #[error(
+        "invalid Bitcoin L1 network name '{0}' (expected mainnet|testnet|testnet4|signet|regtest)"
+    )]
     InvalidNetwork(String),
     #[error("invalid secp256k1 key material: {0}")]
     InvalidKey(String),
@@ -178,8 +180,8 @@ impl TaprootKeypair {
     }
 
     pub fn from_hex(hex_str: &str) -> Result<Self, BitcoinL1Error> {
-        let raw = hex::decode(hex_str.trim())
-            .map_err(|e| BitcoinL1Error::InvalidKey(e.to_string()))?;
+        let raw =
+            hex::decode(hex_str.trim()).map_err(|e| BitcoinL1Error::InvalidKey(e.to_string()))?;
         Self::from_bytes(&raw)
     }
 
@@ -206,7 +208,12 @@ impl TaprootKeypair {
     pub fn p2tr_address(&self, network: BitcoinNetwork) -> Result<Address, BitcoinL1Error> {
         let secp = Secp256k1::new();
         let xonly = self.x_only_public_key()?;
-        Ok(Address::p2tr(&secp, xonly, None, network.to_bitcoin_network()))
+        Ok(Address::p2tr(
+            &secp,
+            xonly,
+            None,
+            network.to_bitcoin_network(),
+        ))
     }
 }
 
@@ -400,7 +407,9 @@ impl TaprootVault {
 
 /// Builds the Tapscript commitment leaf embedding the full 112-byte Qtreexo L2 checkpoint:
 /// `OP_FALSE OP_IF <112B payload> OP_ENDIF OP_TRUE`.
-pub fn build_anchor_tapscript(commitment: &L2AnchorCommitment) -> Result<ScriptBuf, BitcoinL1Error> {
+pub fn build_anchor_tapscript(
+    commitment: &L2AnchorCommitment,
+) -> Result<ScriptBuf, BitcoinL1Error> {
     let payload = PushBytesBuf::try_from(commitment.tapscript_payload().to_vec())
         .map_err(|e| BitcoinL1Error::Script(e.to_string()))?;
     Ok(bitcoin::blockdata::script::Builder::new()
@@ -430,7 +439,9 @@ pub fn derive_anchor_taproot_output(
 }
 
 /// Builds the compact 48-byte `OP_RETURN` commitment script for L2 checkpoint anchoring.
-pub fn build_anchor_op_return(commitment: &L2AnchorCommitment) -> Result<ScriptBuf, BitcoinL1Error> {
+pub fn build_anchor_op_return(
+    commitment: &L2AnchorCommitment,
+) -> Result<ScriptBuf, BitcoinL1Error> {
     let payload = PushBytesBuf::try_from(commitment.op_return_payload().to_vec())
         .map_err(|e| BitcoinL1Error::Script(e.to_string()))?;
     Ok(ScriptBuf::new_op_return(payload))
@@ -701,11 +712,8 @@ pub fn build_and_sign_forced_exit_tx(
     )?;
     let script_bytes = vault.escape_script().as_bytes();
     let cb_bytes = vault.control_block().serialize();
-    tx.input[0].witness = Witness::from_slice(&[
-        sig_bytes.as_slice(),
-        script_bytes,
-        cb_bytes.as_slice(),
-    ]);
+    tx.input[0].witness =
+        Witness::from_slice(&[sig_bytes.as_slice(), script_bytes, cb_bytes.as_slice()]);
 
     Ok(tx)
 }
@@ -912,7 +920,8 @@ pub fn verify_taproot_forced_exit_spend(
     let control_block = ControlBlock::decode(cb_bytes)
         .map_err(|e| BitcoinL1Error::Verification(format!("invalid control block: {e}")))?;
     let secp = Secp256k1::verification_only();
-    if !control_block.verify_taproot_commitment(&secp, output_key.to_x_only_public_key(), tapscript) {
+    if !control_block.verify_taproot_commitment(&secp, output_key.to_x_only_public_key(), tapscript)
+    {
         return Err(BitcoinL1Error::Verification(
             "control block failed BIP-341 Taproot commitment verification".into(),
         ));
@@ -993,7 +1002,11 @@ impl P2mrControlBlock {
         curr
     }
 
-    pub fn verify_p2mr_commitment(&self, expected_merkle_root: TapNodeHash, script: &Script) -> bool {
+    pub fn verify_p2mr_commitment(
+        &self,
+        expected_merkle_root: TapNodeHash,
+        script: &Script,
+    ) -> bool {
         self.compute_merkle_root(script) == expected_merkle_root
     }
 }

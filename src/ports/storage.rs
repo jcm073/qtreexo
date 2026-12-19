@@ -119,7 +119,7 @@ pub trait StateRepository {
 
     /// Loads the persisted 40-byte dual Poseidon2 accumulator state at `height`.
     fn get_zk_state_root(&self, height: u64)
-        -> Result<Option<ZkAccumulatorState>, RepositoryError>;
+    -> Result<Option<ZkAccumulatorState>, RepositoryError>;
 
     /// Persists a zstd-compressed `Poseidon2UtxoTree` checkpoint at `height` (with sliding-window pruning).
     fn save_zk_tree_checkpoint(&self, height: u64, bytes: &[u8]) -> Result<(), RepositoryError>;

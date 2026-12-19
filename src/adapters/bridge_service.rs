@@ -194,8 +194,12 @@ impl ProofService for BridgeService {
     }
 
     fn roots_match(&self, stump: &Stump) -> bool {
-        let forest_roots: Vec<BitcoinNodeHash> =
-            self.forest.get_roots().iter().map(|n| n.get_data()).collect();
+        let forest_roots: Vec<BitcoinNodeHash> = self
+            .forest
+            .get_roots()
+            .iter()
+            .map(|n| n.get_data())
+            .collect();
         forest_roots == stump.roots
     }
 }

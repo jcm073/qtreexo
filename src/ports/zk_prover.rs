@@ -220,8 +220,8 @@ pub struct ZkEpochProof {
 impl ZkEpochProof {
     /// Deterministic domain-separated BLAKE3 digest of this serialized epoch proof for Bitcoin L1 `QTRZ` anchoring.
     pub fn commitment_hash(&self) -> Result<Hash256, ZkProverError> {
-        let encoded = postcard::to_allocvec(self)
-            .map_err(|e| ZkProverError::Serialization(e.to_string()))?;
+        let encoded =
+            postcard::to_allocvec(self).map_err(|e| ZkProverError::Serialization(e.to_string()))?;
         Ok(blake3::derive_key(
             "qtreexo/zk/epoch-proof-commitment/v1",
             &encoded,

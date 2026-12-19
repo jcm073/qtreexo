@@ -57,7 +57,9 @@ impl FromStr for LogFormat {
         match s.trim().to_ascii_lowercase().as_str() {
             "pretty" | "text" => Ok(Self::Pretty),
             "json" => Ok(Self::Json),
-            other => Err(format!("unsupported log format '{other}' (expected pretty|json)")),
+            other => Err(format!(
+                "unsupported log format '{other}' (expected pretty|json)"
+            )),
         }
     }
 }
@@ -319,11 +321,15 @@ impl QtreexoMetrics {
                 .build(),
             p2p_connections_active: meter
                 .u64_gauge("qtreexo.p2p.connections.active")
-                .with_description("Active P2P transport connections partitioned by transport (tcp/quic)")
+                .with_description(
+                    "Active P2P transport connections partitioned by transport (tcp/quic)",
+                )
                 .build(),
             p2p_messages_total: meter
                 .u64_counter("qtreexo.p2p.messages")
-                .with_description("Total P2P messages handled across gossipsub, unicast sync and mDNS")
+                .with_description(
+                    "Total P2P messages handled across gossipsub, unicast sync and mDNS",
+                )
                 .build(),
             p2p_wire_bytes_total: meter
                 .u64_counter("qtreexo.p2p.wire.bytes")
@@ -351,23 +357,33 @@ impl QtreexoMetrics {
             zk_epoch_prove_duration_seconds: meter
                 .f64_histogram("qtreexo.zk.epoch.prove.duration")
                 .with_unit("s")
-                .with_description("Time spent proving multi-block Merkle epoch transitions with Plonky3")
+                .with_description(
+                    "Time spent proving multi-block Merkle epoch transitions with Plonky3",
+                )
                 .build(),
             zk_epoch_proof_bytes: meter
                 .u64_gauge("qtreexo.zk.epoch.proof.bytes")
-                .with_description("Compressed Plonky3 ZK-STARK multi-block epoch proof size in bytes")
+                .with_description(
+                    "Compressed Plonky3 ZK-STARK multi-block epoch proof size in bytes",
+                )
                 .build(),
             zk_accumulator_leaves: meter
                 .u64_gauge("qtreexo.zk.accumulator.leaves")
-                .with_description("Monotonic leaf count in the dual Poseidon2 UTXO Merkle accumulator")
+                .with_description(
+                    "Monotonic leaf count in the dual Poseidon2 UTXO Merkle accumulator",
+                )
                 .build(),
             zk_proofs_total: meter
                 .u64_counter("qtreexo.zk.proofs")
-                .with_description("ZK-STARK proof requests by kind and result (generated, cache_hit, error)")
+                .with_description(
+                    "ZK-STARK proof requests by kind and result (generated, cache_hit, error)",
+                )
                 .build(),
             zk_verifications_total: meter
                 .u64_counter("qtreexo.zk.verifications")
-                .with_description("ZK-STARK verifications by kind and result (valid, invalid, error)")
+                .with_description(
+                    "ZK-STARK verifications by kind and result (valid, invalid, error)",
+                )
                 .build(),
             zk_verification_duration_seconds: meter
                 .f64_histogram("qtreexo.zk.verification.duration")
@@ -391,7 +407,9 @@ impl QtreexoMetrics {
                 .build(),
             zk_last_proven_height: meter
                 .u64_gauge("qtreexo.zk.last_proven_height")
-                .with_description("Highest L2 height covered by a generated ZK-STARK proof, by kind")
+                .with_description(
+                    "Highest L2 height covered by a generated ZK-STARK proof, by kind",
+                )
                 .build(),
             zk_worker_lagged_total: meter
                 .u64_counter("qtreexo.zk.worker.lagged")
@@ -436,7 +454,14 @@ impl QtreexoMetrics {
         Self::from_meter(&meter)
     }
 
-    pub fn set_chain_gauges(&self, mode: &str, height: u64, utxos: u64, mempool_len: u64, l1_h: u64) {
+    pub fn set_chain_gauges(
+        &self,
+        mode: &str,
+        height: u64,
+        utxos: u64,
+        mempool_len: u64,
+        l1_h: u64,
+    ) {
         let attrs = [KeyValue::new("mode", mode.to_string())];
         self.chain_height.record(height, &attrs);
         self.utxo_count.record(utxos, &attrs);

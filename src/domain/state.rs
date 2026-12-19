@@ -138,14 +138,11 @@ impl StumpValidator {
         }
 
         let vote_digest = block.header.vote_digest();
-        block
-            .committee_votes
-            .par_iter()
-            .try_for_each(|vote| {
-                let pk = &committee.members[vote.validator_index as usize];
-                pk.verify(&vote_digest, &vote.signature)
-                    .map_err(|_| DomainError::InvalidValidatorSignature(vote.validator_index))
-            })?;
+        block.committee_votes.par_iter().try_for_each(|vote| {
+            let pk = &committee.members[vote.validator_index as usize];
+            pk.verify(&vote_digest, &vote.signature)
+                .map_err(|_| DomainError::InvalidValidatorSignature(vote.validator_index))
+        })?;
 
         Ok(())
     }
@@ -239,8 +236,8 @@ impl StumpValidator {
             if !seen_inputs.insert(outpoint) {
                 return Err(DomainError::DoubleSpend(outpoint.clone()));
             }
-            let entry = lookup_utxo(outpoint)
-                .ok_or_else(|| DomainError::UtxoNotFound(outpoint.clone()))?;
+            let entry =
+                lookup_utxo(outpoint).ok_or_else(|| DomainError::UtxoNotFound(outpoint.clone()))?;
 
             collect_witness_sigs(
                 tx,
@@ -274,12 +271,12 @@ impl StumpValidator {
 
         // Parallel ML-DSA-65 verification when tx has multiple inputs.
         sig_tasks.par_iter().try_for_each(|task| {
-            task.pk
-                .verify(&task.digest, task.sig)
-                .map_err(|_| DomainError::SignatureVerificationFailed {
+            task.pk.verify(&task.digest, task.sig).map_err(|_| {
+                DomainError::SignatureVerificationFailed {
                     tx_index: task.tx_index,
                     in_index: task.in_index,
-                })
+                }
+            })
         })?;
 
         Ok(input_sum - output_sum)
@@ -653,12 +650,12 @@ impl StumpValidator {
 
         // 5. Verify all transaction input ML-DSA-65 signatures in parallel via `rayon`!
         sig_tasks.par_iter().try_for_each(|task| {
-            task.pk
-                .verify(&task.digest, task.sig)
-                .map_err(|_| DomainError::SignatureVerificationFailed {
+            task.pk.verify(&task.digest, task.sig).map_err(|_| {
+                DomainError::SignatureVerificationFailed {
                     tx_index: task.tx_index,
                     in_index: task.in_index,
-                })
+                }
+            })
         })?;
 
         // 6. Build deterministic Utreexo adds (excluding intra-block short-circuited outputs).

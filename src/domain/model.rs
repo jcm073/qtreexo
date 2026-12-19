@@ -270,7 +270,10 @@ impl Transaction {
     pub fn wtxid(&self) -> Result<Hash256, DomainError> {
         let txid = self.txid()?;
         let mut buf = Vec::with_capacity(
-            32 + 4 + self.witnesses.len() * (crate::domain::crypto::MLDSA65_PK_SIZE + crate::domain::crypto::MLDSA65_SIG_SIZE),
+            32 + 4
+                + self.witnesses.len()
+                    * (crate::domain::crypto::MLDSA65_PK_SIZE
+                        + crate::domain::crypto::MLDSA65_SIG_SIZE),
         );
         buf.extend_from_slice(&txid);
         buf.extend_from_slice(&(self.witnesses.len() as u32).to_le_bytes());
