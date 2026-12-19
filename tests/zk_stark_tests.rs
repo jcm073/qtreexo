@@ -1,9 +1,8 @@
 use bitcoin::Txid;
 use bitcoin::hashes::Hash as _;
 use blockchain::adapters::bitcoin_taproot::{
-    L1FundingUtxo, TaprootKeypair, build_and_sign_p2mr_anchor_tx,
-    build_and_sign_taproot_anchor_tx, verify_p2mr_anchor_tx, verify_taproot_anchor_tx,
-    verify_taproot_key_spend,
+    L1FundingUtxo, TaprootKeypair, build_and_sign_p2mr_anchor_tx, build_and_sign_taproot_anchor_tx,
+    verify_p2mr_anchor_tx, verify_taproot_anchor_tx, verify_taproot_key_spend,
 };
 use blockchain::adapters::grpc_api::proto::qtreexo_node_client::QtreexoNodeClient;
 use blockchain::adapters::grpc_api::proto::{
@@ -191,13 +190,7 @@ async fn plonky3_block_proof_roundtrip_and_tamper_rejection() {
 
     // Block 2: Coinbase + PegIn + Standard + PegOut + TxFee.
     let pkg2 = handle
-        .produce_block(
-            Some(alice_hash),
-            vec![pegin_tx],
-            voters,
-            [0x11u8; 32],
-            100,
-        )
+        .produce_block(Some(alice_hash), vec![pegin_tx], voters, [0x11u8; 32], 100)
         .await
         .expect("produce block 2");
 
@@ -391,7 +384,8 @@ fn plonky3_air_rejects_inflation_and_coinbase_overflow() {
     // (a) Non-boolean bit injection (catches BabyBear wrap-around attempts).
     let mut non_bool_trace = valid_trace.clone();
     non_bool_trace.values[width] = BabyBear::from_u32(2); // row 1, col 0 (COL_AMT_BITS[0])
-    let non_bool_report = check_all_constraints(&QtreexoBlockAir, &non_bool_trace, &valid_pvs, None);
+    let non_bool_report =
+        check_all_constraints(&QtreexoBlockAir, &non_bool_trace, &valid_pvs, None);
     assert!(
         !non_bool_report.failures.is_empty(),
         "AIR failed to reject non-boolean bit"
@@ -490,7 +484,10 @@ async fn node_actor_async_zk_proving_rest_grpc_and_rollback() {
 
     // REST GET /blocks/2/zk-proof must verify and return 200.
     let (status, body) = http_request(rpc.local_addr, "GET", "/blocks/2/zk-proof").await;
-    assert_eq!(status, 200, "unexpected GET /blocks/2/zk-proof body: {body}");
+    assert_eq!(
+        status, 200,
+        "unexpected GET /blocks/2/zk-proof body: {body}"
+    );
     let rest_resp: ZkProofResponse = serde_json::from_str(&body).expect("parse ZkProofResponse");
     assert!(rest_resp.verified);
     assert_eq!(rest_resp.height, 2);
@@ -509,7 +506,8 @@ async fn node_actor_async_zk_proving_rest_grpc_and_rollback() {
     assert_eq!(post_resp.height, 1);
 
     // Missing block on REST POST /blocks/999/zk-proof must return 404.
-    let (missing_rest_status, _) = http_request(rpc.local_addr, "POST", "/blocks/999/zk-proof").await;
+    let (missing_rest_status, _) =
+        http_request(rpc.local_addr, "POST", "/blocks/999/zk-proof").await;
     assert_eq!(missing_rest_status, 404);
 
     // gRPC GetBlockZkProof + VerifyBlockZkProof + tampered proof rejection.
@@ -582,7 +580,10 @@ async fn node_actor_async_zk_proving_rest_grpc_and_rollback() {
 
     // Atomic rollback at height 2 must delete ZK_PROOFS_TABLE[2].
     handle.rollback_tip().await.expect("rollback tip");
-    assert_eq!(handle.get_zk_proof(2).await.expect("get after rollback"), None);
+    assert_eq!(
+        handle.get_zk_proof(2).await.expect("get after rollback"),
+        None
+    );
     let (after_status, _) = http_request(rpc.local_addr, "GET", "/blocks/2/zk-proof").await;
     assert_eq!(after_status, 404);
 
@@ -624,9 +625,7 @@ fn poseidon2_gadget_parity_and_accumulator_checkpoint_roundtrip() {
         .flat_map(|c| c.iter().map(|&v| BabyBear::from_u32(v)))
         .collect();
     let sponge = PaddingFreeSponge::<Poseidon2BabyBear<16>, 16, 8, 8>::new(perm);
-    let sponge_digest = sponge
-        .hash_slice(&flat)
-        .map(|v| v.as_canonical_u32());
+    let sponge_digest = sponge.hash_slice(&flat).map(|v| v.as_canonical_u32());
     assert_eq!(leaf_digest, sponge_digest);
 
     // 3. Depth-32 Poseidon2UtxoTree insertion, tombstoning, anti-double-spend & zstd checkpoint roundtrip.
@@ -764,13 +763,15 @@ async fn plonky3_epoch_merkle_air_soundness_rejects_fake_utxo_value_and_double_s
     assert!(compute_stateless_epoch_io_commitment(&bad_merkle_pkgs).is_err());
 
     let mut extra_spent_pkgs = packages.clone();
-    extra_spent_pkgs[0].spent_utxos.push(blockchain::domain::model::SpentUtxo {
-        outpoint: OutPoint {
-            txid: [0xEE; 32],
-            vout: 7,
-        },
-        entry: cb1_entry.clone(),
-    });
+    extra_spent_pkgs[0]
+        .spent_utxos
+        .push(blockchain::domain::model::SpentUtxo {
+            outpoint: OutPoint {
+                txid: [0xEE; 32],
+                vout: 7,
+            },
+            entry: cb1_entry.clone(),
+        });
     assert!(compute_stateless_epoch_io_commitment(&extra_spent_pkgs).is_err());
 
     let mut tree = Poseidon2UtxoTree::new();
@@ -959,8 +960,7 @@ async fn epoch_proving_worker_rest_grpc_l1_qtrz_anchor_and_rollback() {
         ep_proof.public_inputs.new_zk_state.next_leaf_index
     );
 
-    let (ep_status, ep_body) =
-        http_request(rpc.local_addr, "GET", "/zk/epochs/1/3/proof").await;
+    let (ep_status, ep_body) = http_request(rpc.local_addr, "GET", "/zk/epochs/1/3/proof").await;
     assert_eq!(ep_status, 200, "unexpected epoch proof body: {ep_body}");
     let ep_rest: ZkEpochProofResponse =
         serde_json::from_str(&ep_body).expect("parse ZkEpochProofResponse");
@@ -1108,8 +1108,7 @@ async fn epoch_proving_worker_rest_grpc_l1_qtrz_anchor_and_rollback() {
             .expect("state root 3 after rollback"),
         None
     );
-    let (ep_after_status, _) =
-        http_request(rpc.local_addr, "GET", "/zk/epochs/1/3/proof").await;
+    let (ep_after_status, _) = http_request(rpc.local_addr, "GET", "/zk/epochs/1/3/proof").await;
     assert_eq!(ep_after_status, 404);
 
     zk_worker.shutdown();

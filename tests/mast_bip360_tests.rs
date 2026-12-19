@@ -56,8 +56,9 @@ async fn l2_mast_p2mr_multisig_2_of_3_stateless_and_rayon() {
     let bridge_db = TempDb::new("msig_bridge");
     let val_db = TempDb::new("msig_val");
 
-    let committee_seeds: Vec<MlDsaSecretSeed> =
-        (0..4).map(|_| MlDsaSecretSeed::generate().expect("seed").0).collect();
+    let committee_seeds: Vec<MlDsaSecretSeed> = (0..4)
+        .map(|_| MlDsaSecretSeed::generate().expect("seed").0)
+        .collect();
     let committee = CommitteeConfig::bft(committee_seeds.iter().map(|s| s.public_key()).collect())
         .expect("bft");
     let voters: Vec<(u16, MlDsaSecretSeed)> = committee_seeds
@@ -92,7 +93,10 @@ async fn l2_mast_p2mr_multisig_2_of_3_stateless_and_rayon() {
         .produce_block(Some(alice_hash), vec![], voters.clone(), [0u8; 32], 100)
         .await
         .expect("mine block 1");
-    validator.apply_remote_block(pkg1.clone()).await.expect("sync 1");
+    validator
+        .apply_remote_block(pkg1.clone())
+        .await
+        .expect("sync 1");
 
     let cb1_txid = pkg1.block.transactions[0].txid().expect("cb1 txid");
     let cb1_val = pkg1.block.transactions[0].body.outputs[0].value;
@@ -195,7 +199,9 @@ async fn l2_mast_p2mr_multisig_2_of_3_stateless_and_rayon() {
         ],
     })];
     assert!(matches!(
-        StumpValidator::validate_standalone_tx_at_height(&dup_idx_tx, DEFAULT_CHAIN_ID, 3, |_| Some(mast_utxo_entry.clone())),
+        StumpValidator::validate_standalone_tx_at_height(&dup_idx_tx, DEFAULT_CHAIN_ID, 3, |_| {
+            Some(mast_utxo_entry.clone())
+        }),
         Err(DomainError::MastScriptError { .. })
     ));
 
@@ -223,7 +229,12 @@ async fn l2_mast_p2mr_multisig_2_of_3_stateless_and_rayon() {
         ],
     })];
     assert!(matches!(
-        StumpValidator::validate_standalone_tx_at_height(&cross_leaf_tx, DEFAULT_CHAIN_ID, 3, |_| Some(mast_utxo_entry.clone())),
+        StumpValidator::validate_standalone_tx_at_height(
+            &cross_leaf_tx,
+            DEFAULT_CHAIN_ID,
+            3,
+            |_| Some(mast_utxo_entry.clone())
+        ),
         Err(DomainError::SignatureVerificationFailed { .. })
     ));
 
@@ -254,7 +265,10 @@ async fn l2_mast_p2mr_multisig_2_of_3_stateless_and_rayon() {
 
     let val_status = validator.status().await.expect("val status");
     assert_eq!(val_status.height, 3);
-    assert_eq!(val_status.utxo_count, 0, "validator must stay 100% stateless");
+    assert_eq!(
+        val_status.utxo_count, 0,
+        "validator must stay 100% stateless"
+    );
 
     let bob_bal = bridge.get_balance(bob_hash).await.expect("bob bal");
     assert_eq!(bob_bal.balance, 119_000);
@@ -304,9 +318,8 @@ async fn l2_mast_cltv_csv_timelocks_and_cross_chain_sha256_blake3_htlc() {
             pubkey_hash: refund_hash,
         },
     ]);
-    let tree =
-        MastTree::from_leaves(vec![cltv_leaf.clone(), htlc_leaf.clone(), csv_leaf.clone()])
-            .expect("tree");
+    let tree = MastTree::from_leaves(vec![cltv_leaf.clone(), htlc_leaf.clone(), csv_leaf.clone()])
+        .expect("tree");
     let commitment = tree.output_commitment();
 
     let utxo_op = OutPoint {
@@ -342,7 +355,9 @@ async fn l2_mast_cltv_csv_timelocks_and_cross_chain_sha256_blake3_htlc() {
         }],
     })];
     assert!(matches!(
-        StumpValidator::validate_standalone_tx_at_height(&cltv_tx, DEFAULT_CHAIN_ID, 4, |_| Some(utxo_entry.clone())),
+        StumpValidator::validate_standalone_tx_at_height(&cltv_tx, DEFAULT_CHAIN_ID, 4, |_| Some(
+            utxo_entry.clone()
+        )),
         Err(DomainError::TimelockNotSatisfied {
             required: 5,
             actual: 4,
@@ -350,7 +365,9 @@ async fn l2_mast_cltv_csv_timelocks_and_cross_chain_sha256_blake3_htlc() {
         })
     ));
     assert_eq!(
-        StumpValidator::validate_standalone_tx_at_height(&cltv_tx, DEFAULT_CHAIN_ID, 5, |_| Some(utxo_entry.clone())),
+        StumpValidator::validate_standalone_tx_at_height(&cltv_tx, DEFAULT_CHAIN_ID, 5, |_| Some(
+            utxo_entry.clone()
+        )),
         Ok(1_000)
     );
 
@@ -377,7 +394,9 @@ async fn l2_mast_cltv_csv_timelocks_and_cross_chain_sha256_blake3_htlc() {
         }],
     })];
     assert!(matches!(
-        StumpValidator::validate_standalone_tx_at_height(&csv_tx, DEFAULT_CHAIN_ID, 12, |_| Some(utxo_entry.clone())),
+        StumpValidator::validate_standalone_tx_at_height(&csv_tx, DEFAULT_CHAIN_ID, 12, |_| Some(
+            utxo_entry.clone()
+        )),
         Err(DomainError::TimelockNotSatisfied {
             required: 13,
             actual: 12,
@@ -385,7 +404,9 @@ async fn l2_mast_cltv_csv_timelocks_and_cross_chain_sha256_blake3_htlc() {
         })
     ));
     assert_eq!(
-        StumpValidator::validate_standalone_tx_at_height(&csv_tx, DEFAULT_CHAIN_ID, 13, |_| Some(utxo_entry.clone())),
+        StumpValidator::validate_standalone_tx_at_height(&csv_tx, DEFAULT_CHAIN_ID, 13, |_| Some(
+            utxo_entry.clone()
+        )),
         Ok(1_000)
     );
 
@@ -420,7 +441,12 @@ async fn l2_mast_cltv_csv_timelocks_and_cross_chain_sha256_blake3_htlc() {
         ],
     })];
     assert!(matches!(
-        StumpValidator::validate_standalone_tx_at_height(&bad_htlc, DEFAULT_CHAIN_ID, 11, |_| Some(utxo_entry.clone())),
+        StumpValidator::validate_standalone_tx_at_height(
+            &bad_htlc,
+            DEFAULT_CHAIN_ID,
+            11,
+            |_| Some(utxo_entry.clone())
+        ),
         Err(DomainError::HashLockMismatch { .. })
     ));
 
@@ -438,7 +464,9 @@ async fn l2_mast_cltv_csv_timelocks_and_cross_chain_sha256_blake3_htlc() {
         ],
     })];
     assert_eq!(
-        StumpValidator::validate_standalone_tx_at_height(&htlc_tx, DEFAULT_CHAIN_ID, 11, |_| Some(utxo_entry.clone())),
+        StumpValidator::validate_standalone_tx_at_height(&htlc_tx, DEFAULT_CHAIN_ID, 11, |_| Some(
+            utxo_entry.clone()
+        )),
         Ok(1_000)
     );
 }
@@ -511,7 +539,10 @@ fn l2_mast_control_block_bip360_encoding_and_dos_bounds() {
     // Strict domain separation between SingleKey, P2MR MAST, and Peg-Out burn hashes.
     let root = tree3.merkle_root();
     assert_ne!(hash::address(&root), hash::mast_p2mr_output(&root));
-    assert_ne!(hash::mast_p2mr_output(&root), hash::pegout_burn(&root, false));
+    assert_ne!(
+        hash::mast_p2mr_output(&root),
+        hash::pegout_burn(&root, false)
+    );
 
     // Global block CPU cap TooManySignaturesInBlock (16 sigs/input * 251 inputs = 4016 > 4000).
     let (s, pk) = MlDsaSecretSeed::generate().expect("sig");
@@ -566,12 +597,10 @@ fn l2_mast_control_block_bip360_encoding_and_dos_bounds() {
     );
     heavy_tx.witnesses = witnesses;
 
-    let res = StumpValidator::validate_standalone_tx_at_height(
-        &heavy_tx,
-        DEFAULT_CHAIN_ID,
-        2,
-        |op| utxo_map.get(op).cloned(),
-    );
+    let res =
+        StumpValidator::validate_standalone_tx_at_height(&heavy_tx, DEFAULT_CHAIN_ID, 2, |op| {
+            utxo_map.get(op).cloned()
+        });
     assert!(matches!(
         res,
         Err(DomainError::TooManySignaturesInBlock {
@@ -611,16 +640,50 @@ fn l1_bip360_p2mr_vault_anchor_and_mainnet_safety_guard() {
     assert_eq!(spk.as_bytes()[0], 0x52, "OP_2 opcode");
     assert_eq!(spk.as_bytes()[1], 0x20, "OP_PUSHBYTES_32");
 
-    assert!(p2mr_vault.address(BitcoinNetwork::Mainnet).expect("m").to_string().starts_with("bc1z"));
-    assert!(p2mr_vault.address(BitcoinNetwork::Signet).expect("s").to_string().starts_with("tb1z"));
-    assert!(p2mr_vault.address(BitcoinNetwork::Regtest).expect("r").to_string().starts_with("bcrt1z"));
-    assert!(p2mr_address(p2mr_vault.merkle_root(), BitcoinNetwork::Testnet).expect("t").to_string().starts_with("tb1z"));
+    assert!(
+        p2mr_vault
+            .address(BitcoinNetwork::Mainnet)
+            .expect("m")
+            .to_string()
+            .starts_with("bc1z")
+    );
+    assert!(
+        p2mr_vault
+            .address(BitcoinNetwork::Signet)
+            .expect("s")
+            .to_string()
+            .starts_with("tb1z")
+    );
+    assert!(
+        p2mr_vault
+            .address(BitcoinNetwork::Regtest)
+            .expect("r")
+            .to_string()
+            .starts_with("bcrt1z")
+    );
+    assert!(
+        p2mr_address(p2mr_vault.merkle_root(), BitcoinNetwork::Testnet)
+            .expect("t")
+            .to_string()
+            .starts_with("tb1z")
+    );
 
     let p2mr_cb = p2mr_vault.escape_control_block().serialize();
-    assert_eq!(p2tr_cb.len(), 65, "BIP-341 Taproot 2-leaf control block is 33 + 32*1 bytes");
-    assert_eq!(p2mr_cb.len(), 33, "BIP-360 P2MR 2-leaf control block is 1 + 32*1 bytes (no internal key)");
+    assert_eq!(
+        p2tr_cb.len(),
+        65,
+        "BIP-341 Taproot 2-leaf control block is 33 + 32*1 bytes"
+    );
+    assert_eq!(
+        p2mr_cb.len(),
+        33,
+        "BIP-360 P2MR 2-leaf control block is 1 + 32*1 bytes (no internal key)"
+    );
     assert_eq!(p2tr_cb.len() - p2mr_cb.len(), 32);
-    assert_eq!(p2mr_cb[0], 0xc1, "P2MR control byte must set parity bit 0x01");
+    assert_eq!(
+        p2mr_cb[0], 0xc1,
+        "P2MR control byte must set parity bit 0x01"
+    );
     assert_eq!(
         P2mrControlBlock::decode(&p2mr_cb).expect("decode cb"),
         *p2mr_vault.escape_control_block()

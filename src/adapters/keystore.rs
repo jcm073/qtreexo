@@ -116,8 +116,8 @@ impl EncryptedKeystore {
         let mut nonce = [0u8; AEAD_NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| KeystoreError::Rng)?;
 
-        let params =
-            Params::new(m_cost_kib, t_cost, p_cost, Some(32)).map_err(|e| KeystoreError::Kdf(e.to_string()))?;
+        let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
+            .map_err(|e| KeystoreError::Kdf(e.to_string()))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
 
         let mut derived_key = [0u8; 32];
@@ -129,7 +129,8 @@ impl EncryptedKeystore {
             mldsa_seed: mldsa_seed.as_bytes().to_vec(),
             mlkem_seed: mlkem_seed.map(|k| k.as_bytes().to_vec()),
         };
-        let mut raw_plaintext = postcard::to_allocvec(&material).map_err(|_| KeystoreError::Encrypt)?;
+        let mut raw_plaintext =
+            postcard::to_allocvec(&material).map_err(|_| KeystoreError::Encrypt)?;
         let aad = Self::build_aad(1, m_cost_kib, t_cost, p_cost, &salt);
 
         let cipher = ChaCha20Poly1305::new(&derived_key.into());
@@ -182,7 +183,13 @@ impl EncryptedKeystore {
             .hash_password_into(password.as_bytes(), &salt, &mut derived_key)
             .map_err(|e| KeystoreError::Kdf(e.to_string()))?;
 
-        let aad = Self::build_aad(self.version, self.m_cost_kib, self.t_cost, self.p_cost, &salt);
+        let aad = Self::build_aad(
+            self.version,
+            self.m_cost_kib,
+            self.t_cost,
+            self.p_cost,
+            &salt,
+        );
         let cipher = ChaCha20Poly1305::new(&derived_key.into());
         let mut plaintext = cipher
             .decrypt(
@@ -215,7 +222,10 @@ impl EncryptedKeystore {
                 if bytes.len() != MLKEM768_SEED_SIZE {
                     return Err(KeystoreError::InvalidKeyMaterial);
                 }
-                Some(PqKemSecretKey::from_bytes(bytes).map_err(|_| KeystoreError::InvalidKeyMaterial)?)
+                Some(
+                    PqKemSecretKey::from_bytes(bytes)
+                        .map_err(|_| KeystoreError::InvalidKeyMaterial)?,
+                )
             }
             None => None,
         };

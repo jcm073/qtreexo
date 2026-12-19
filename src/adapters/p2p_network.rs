@@ -606,10 +606,8 @@ fn build_swarm_with_metrics(
             )
             .map_err(std::io::Error::other)?;
 
-            let mdns = mdns::tokio::Behaviour::new(
-                mdns::Config::default(),
-                key.public().to_peer_id(),
-            )?;
+            let mdns =
+                mdns::tokio::Behaviour::new(mdns::Config::default(), key.public().to_peer_id())?;
 
             let sync = request_response::Behaviour::with_codec(
                 SyncCodec::new(metrics.clone()),
@@ -1066,12 +1064,11 @@ fn unwrap_traced_wire_message(
     trace_propagation: bool,
 ) -> Result<(WireMessage, Option<WireTraceContext>), &'static str> {
     match msg {
-        WireMessage::Traced { ctx, payload } => unwrap_traced_payload(
-            ctx,
-            &payload,
-            trace_propagation,
-            |inner| matches!(inner, WireMessage::Traced { .. }),
-        ),
+        WireMessage::Traced { ctx, payload } => {
+            unwrap_traced_payload(ctx, &payload, trace_propagation, |inner| {
+                matches!(inner, WireMessage::Traced { .. })
+            })
+        }
         other => Ok((other, None)),
     }
 }
@@ -1081,12 +1078,11 @@ fn unwrap_traced_sync_request(
     trace_propagation: bool,
 ) -> Result<(SyncRequest, Option<WireTraceContext>), &'static str> {
     match req {
-        SyncRequest::Traced { ctx, payload } => unwrap_traced_payload(
-            ctx,
-            &payload,
-            trace_propagation,
-            |inner| matches!(inner, SyncRequest::Traced { .. }),
-        ),
+        SyncRequest::Traced { ctx, payload } => {
+            unwrap_traced_payload(ctx, &payload, trace_propagation, |inner| {
+                matches!(inner, SyncRequest::Traced { .. })
+            })
+        }
         other => Ok((other, None)),
     }
 }
@@ -1211,7 +1207,8 @@ async fn handle_sync_event(
             request_id,
             response,
         } => {
-            let caller_span = if let Some((started, kind, span)) = pending_sync.remove(&request_id) {
+            let caller_span = if let Some((started, kind, span)) = pending_sync.remove(&request_id)
+            {
                 metrics.record_p2p_sync_rtt(kind, started.elapsed().as_secs_f64());
                 span
             } else {
@@ -1424,7 +1421,10 @@ fn handle_wire_message<'a>(
                 if let Some(dk) = kem_secret
                     && let Ok(inner_bytes) = PqKem::open_envelope(dk, P2P_SEALED_AAD, &envelope)
                     && let Ok(inner_msg) = postcard::from_bytes::<WireMessage>(&inner_bytes)
-                    && !matches!(inner_msg, WireMessage::Sealed(_) | WireMessage::Traced { .. })
+                    && !matches!(
+                        inner_msg,
+                        WireMessage::Sealed(_) | WireMessage::Traced { .. }
+                    )
                 {
                     handle_wire_message(
                         swarm,

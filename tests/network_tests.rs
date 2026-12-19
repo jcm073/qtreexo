@@ -140,7 +140,10 @@ async fn compact_block_relay_between_bridge_and_stateless_validator_with_bft() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(synced_1, "Validator B must receive Block 1 via CompactBlock");
+    assert!(
+        synced_1,
+        "Validator B must receive Block 1 via CompactBlock"
+    );
     assert_eq!(
         node_b.status().await.unwrap().tip_hash,
         hex::encode(pkg1.block.hash())
@@ -160,7 +163,10 @@ async fn compact_block_relay_between_bridge_and_stateless_validator_with_bft() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(cached_on_b, "Validator B should cache Alice's tx for CompactBlock reconstruction");
+    assert!(
+        cached_on_b,
+        "Validator B should cache Alice's tx for CompactBlock reconstruction"
+    );
 
     // 3. Block 2: Node A produces Block 2 -> check CompactBlock wire size vs FullBlock!
     let pkg2 = node_a
@@ -242,8 +248,12 @@ async fn quic_v1_compact_block_relay_and_unicast_sync() {
         .collect();
     let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
     let committee = CommitteeConfig::bft(pks).expect("committee");
-    let voters: Vec<(u16, MlDsaSecretSeed)> =
-        seeds.into_iter().take(3).enumerate().map(|(i, s)| (i as u16, s)).collect();
+    let voters: Vec<(u16, MlDsaSecretSeed)> = seeds
+        .into_iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, s)| (i as u16, s))
+        .collect();
 
     let (_, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
     let alice_hash = alice_pk.to_pubkey_hash();
@@ -359,13 +369,7 @@ async fn quic_v1_compact_block_relay_and_unicast_sync() {
         .sign_all_inputs(&[(&bob_seed, &cb2_entry)])
         .expect("sign unseen tx");
     let pkg3 = node_a
-        .produce_block(
-            Some(alice_hash),
-            vec![tx_unseen],
-            voters,
-            [0u8; 32],
-            100,
-        )
+        .produce_block(Some(alice_hash), vec![tx_unseen], voters, [0u8; 32], 100)
         .await
         .expect("block 3");
 
@@ -389,14 +393,22 @@ async fn quic_v1_compact_block_relay_and_unicast_sync() {
     let prom_a = render_prometheus_metrics(&reg_a).expect("render prom a");
     let prom_b = render_prometheus_metrics(&reg_b).expect("render prom b");
     assert!(
-        prom_metric_value(&prom_a, "qtreexo_p2p_connections_active", r#"transport="quic""#)
-            .unwrap_or(0.0)
+        prom_metric_value(
+            &prom_a,
+            "qtreexo_p2p_connections_active",
+            r#"transport="quic""#
+        )
+        .unwrap_or(0.0)
             >= 1.0,
         "Bridge must report active QUIC connection: {prom_a}"
     );
     assert!(
-        prom_metric_value(&prom_b, "qtreexo_p2p_connections_active", r#"transport="quic""#)
-            .unwrap_or(0.0)
+        prom_metric_value(
+            &prom_b,
+            "qtreexo_p2p_connections_active",
+            r#"transport="quic""#
+        )
+        .unwrap_or(0.0)
             >= 1.0,
         "Validator must report active QUIC connection: {prom_b}"
     );
@@ -423,8 +435,12 @@ async fn dual_stack_tcp_and_quic_interop_and_fallback() {
         .collect();
     let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
     let committee = CommitteeConfig::bft(pks).expect("committee");
-    let voters: Vec<(u16, MlDsaSecretSeed)> =
-        seeds.into_iter().take(3).enumerate().map(|(i, s)| (i as u16, s)).collect();
+    let voters: Vec<(u16, MlDsaSecretSeed)> = seeds
+        .into_iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, s)| (i as u16, s))
+        .collect();
 
     let (alice_seed, alice_pk) = MlDsaSecretSeed::generate().expect("alice");
     let alice_hash = alice_pk.to_pubkey_hash();
@@ -559,19 +575,33 @@ async fn dual_stack_tcp_and_quic_interop_and_fallback() {
         "Dual-stack Bridge must keep both QUIC-only and TCP-only validators synced at height 2"
     );
     let expected_tip = hex::encode(pkg2.block.hash());
-    assert_eq!(val_q.status().await.expect("status q").tip_hash, expected_tip);
-    assert_eq!(val_t.status().await.expect("status t").tip_hash, expected_tip);
+    assert_eq!(
+        val_q.status().await.expect("status q").tip_hash,
+        expected_tip
+    );
+    assert_eq!(
+        val_t.status().await.expect("status t").tip_hash,
+        expected_tip
+    );
 
     let prom_bridge = render_prometheus_metrics(&reg_bridge).expect("render dual prom");
     assert!(
-        prom_metric_value(&prom_bridge, "qtreexo_p2p_connections_active", r#"transport="quic""#)
-            .unwrap_or(0.0)
+        prom_metric_value(
+            &prom_bridge,
+            "qtreexo_p2p_connections_active",
+            r#"transport="quic""#
+        )
+        .unwrap_or(0.0)
             >= 1.0,
         "Dual-stack Bridge must report >=1 active QUIC connection: {prom_bridge}"
     );
     assert!(
-        prom_metric_value(&prom_bridge, "qtreexo_p2p_connections_active", r#"transport="tcp""#)
-            .unwrap_or(0.0)
+        prom_metric_value(
+            &prom_bridge,
+            "qtreexo_p2p_connections_active",
+            r#"transport="tcp""#
+        )
+        .unwrap_or(0.0)
             >= 1.0,
         "Dual-stack Bridge must report >=1 active TCP connection: {prom_bridge}"
     );

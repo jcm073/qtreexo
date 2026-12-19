@@ -81,7 +81,11 @@ pub struct PegOutBurnProof {
 
 impl PegOutBurnProof {
     /// Extracts and builds a [`PegOutBurnProof`] for `block.transactions[tx_index].body.outputs[vout]`.
-    pub fn build_from_block(block: &Block, tx_index: usize, vout: u32) -> Result<Self, DomainError> {
+    pub fn build_from_block(
+        block: &Block,
+        tx_index: usize,
+        vout: u32,
+    ) -> Result<Self, DomainError> {
         let tx = block
             .transactions
             .get(tx_index)

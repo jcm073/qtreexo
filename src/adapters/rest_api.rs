@@ -185,9 +185,9 @@ impl ApiError {
 impl From<NodeError> for ApiError {
     fn from(err: NodeError) -> Self {
         let status = match &err {
-            NodeError::Mempool(_)
-            | NodeError::Domain(_)
-            | NodeError::InvalidPegOut(_) => StatusCode::BAD_REQUEST,
+            NodeError::Mempool(_) | NodeError::Domain(_) | NodeError::InvalidPegOut(_) => {
+                StatusCode::BAD_REQUEST
+            }
             NodeError::Settlement(SettlementError::NotConfigured(_)) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -211,7 +211,13 @@ impl From<NodeError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(ErrorBody { error: self.message })).into_response()
+        (
+            self.status,
+            Json(ErrorBody {
+                error: self.message,
+            }),
+        )
+            .into_response()
     }
 }
 
@@ -269,17 +275,13 @@ async fn rest_observability_and_guard(
             Ok(()) => {}
             Err(GuardRejection::Unauthorized) => {
                 state.metrics.record_api_rejected("rest", "unauthorized");
-                return ApiError::new(
-                    StatusCode::UNAUTHORIZED,
-                    "missing or invalid bearer token",
-                )
-                .into_response();
+                return ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid bearer token")
+                    .into_response();
             }
             Err(GuardRejection::RateLimited) => {
                 state.metrics.record_api_rejected("rest", "rate_limited");
-                let mut resp =
-                    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded")
-                        .into_response();
+                let mut resp = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded")
+                    .into_response();
                 resp.headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
                 return resp;
@@ -402,7 +404,10 @@ async fn post_tx(
         Ok(r) => r,
         Err(_) => {
             state.metrics.record_tx_submitted("rest", false, "rejected");
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid hex payload"));
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid hex payload",
+            ));
         }
     };
     let tx = match Transaction::deserialize(&raw) {
@@ -457,7 +462,10 @@ async fn post_sealed_tx(
     };
     let Ok(env_bytes) = hex::decode(&req.envelope_hex) else {
         state.metrics.record_tx_submitted("rest", true, "rejected");
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid envelope hex"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid envelope hex",
+        ));
     };
     let envelope: PqSealedEnvelope = match postcard::from_bytes(&env_bytes) {
         Ok(env) => env,
@@ -514,9 +522,9 @@ async fn get_l1_pegout_proof(
 ) -> Result<Json<PegOutBurnProof>, ApiError> {
     let bytes = hex::decode(&txid_hex)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid hex txid"))?;
-    let txid: [u8; 32] = bytes.try_into().map_err(|_| {
-        ApiError::new(StatusCode::BAD_REQUEST, "txid must be a 32-byte hex string")
-    })?;
+    let txid: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "txid must be a 32-byte hex string"))?;
     match state.handle.get_pegout_proof(txid, vout).await? {
         Some(proof) => Ok(Json(proof)),
         None => Err(ApiError::new(

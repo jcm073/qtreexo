@@ -355,7 +355,9 @@ impl BftEngine {
         self.proposals.insert(r, proposal.clone());
         self.validated_proposals.insert(r, true);
 
-        actions.push(BftAction::Broadcast(BftMessage::Proposal(Box::new(proposal))));
+        actions.push(BftAction::Broadcast(BftMessage::Proposal(Box::new(
+            proposal,
+        ))));
         self.cast_prevote(r, Some(bh), &mut actions);
         actions
     }
@@ -414,12 +416,13 @@ impl BftEngine {
         {
             let locked_hash = self.locked_package.as_ref().map(|p| p.block.hash());
             let prop_valid_round = self.proposals.get(&round).and_then(|p| p.valid_round);
-            let unlocked_or_matching = match (&self.locked_package, self.locked_round, prop_valid_round) {
-                (None, _, _) => true,
-                (Some(_), _, _) if locked_hash == Some(block_hash) => true,
-                (Some(_), Some(lr), Some(vr)) if vr >= lr => true,
-                _ => false,
-            };
+            let unlocked_or_matching =
+                match (&self.locked_package, self.locked_round, prop_valid_round) {
+                    (None, _, _) => true,
+                    (Some(_), _, _) if locked_hash == Some(block_hash) => true,
+                    (Some(_), Some(lr), Some(vr)) if vr >= lr => true,
+                    _ => false,
+                };
             let target = if is_valid && unlocked_or_matching {
                 Some(block_hash)
             } else {

@@ -28,7 +28,10 @@ pub struct BftDriverConfig {
 }
 
 impl BftDriverConfig {
-    pub fn new(committee: CommitteeConfig, local_validator: Option<(u16, MlDsaSecretSeed)>) -> Self {
+    pub fn new(
+        committee: CommitteeConfig,
+        local_validator: Option<(u16, MlDsaSecretSeed)>,
+    ) -> Self {
         Self {
             committee,
             local_validator,
@@ -283,11 +286,7 @@ async fn process_bft_message(
     equivocations_store: &Arc<Mutex<Vec<EquivocationEvidence>>>,
     metrics: &QtreexoMetrics,
 ) {
-    let span = tracing::info_span!(
-        "bft.handle_message",
-        height = engine.height(),
-        buffered
-    );
+    let span = tracing::info_span!("bft.handle_message", height = engine.height(), buffered);
     if let Some(ctx) = trace_ctx
         && let Some(remote_cx) = ctx.to_remote_context()
     {
@@ -345,7 +344,10 @@ async fn drain_actions(
             }
             BftAction::ValidateProposal { round, package } => {
                 let bh = package.block.hash();
-                let is_valid = node_handle.validate_candidate_package(package).await.is_ok();
+                let is_valid = node_handle
+                    .validate_candidate_package(package)
+                    .await
+                    .is_ok();
                 queue.extend(engine.on_proposal_validated(round, bh, is_valid));
             }
             BftAction::CommitBlock(pkg) => {

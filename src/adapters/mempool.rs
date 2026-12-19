@@ -118,7 +118,9 @@ impl Mempool {
                 .cmp(&a.fee_rate_milli())
                 .then_with(|| a.txid.cmp(&b.txid))
         });
-        let total_fees = entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.fee));
+        let total_fees = entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.fee));
         let txids = entries.iter().map(|e| hex::encode(e.txid)).collect();
         MempoolSummary {
             count: entries.len(),
@@ -141,7 +143,13 @@ impl Mempool {
         F: Fn(&OutPoint) -> Option<UtxoEntry>,
         G: Fn(&OutPoint) -> bool,
     {
-        self.insert_at_height(tx, expected_chain_id, u64::MAX, fast_utxo_filter, lookup_utxo)
+        self.insert_at_height(
+            tx,
+            expected_chain_id,
+            u64::MAX,
+            fast_utxo_filter,
+            lookup_utxo,
+        )
     }
 
     pub fn insert_at_height<F, G>(

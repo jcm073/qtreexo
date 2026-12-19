@@ -13,9 +13,8 @@ use bitcoin::{
 use blockchain::adapters::bitcoin_taproot::{
     ANCHOR_DUST_SATS, BitcoinNetwork, L1FundingUtxo, TaprootKeypair, TaprootVault,
     build_and_sign_cooperative_pegout_tx, build_and_sign_forced_exit_tx,
-    build_and_sign_taproot_anchor_tx, build_pegin_op_return_script,
-    parse_bitcoin_address_script, verify_taproot_anchor_tx, verify_taproot_forced_exit_spend,
-    verify_taproot_key_spend,
+    build_and_sign_taproot_anchor_tx, build_pegin_op_return_script, parse_bitcoin_address_script,
+    verify_taproot_anchor_tx, verify_taproot_forced_exit_spend, verify_taproot_key_spend,
 };
 use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, spawn_node_actor};
@@ -72,9 +71,7 @@ async fn http_request(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
             json.len()
         ),
-        None => format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        ),
+        None => format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
     };
     stream.write_all(req.as_bytes()).await.expect("write req");
     let mut resp = String::new();
@@ -96,12 +93,18 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
     let bridge_db = TempDb::new("pegout_bridge");
     let val_db = TempDb::new("pegout_validator");
 
-    let committee_seeds: Vec<MlDsaSecretSeed> =
-        (0..4).map(|_| MlDsaSecretSeed::generate().expect("seed").0).collect();
+    let committee_seeds: Vec<MlDsaSecretSeed> = (0..4)
+        .map(|_| MlDsaSecretSeed::generate().expect("seed").0)
+        .collect();
     let committee_pks: Vec<_> = committee_seeds.iter().map(|s| s.public_key()).collect();
     let committee = CommitteeConfig::bft(committee_pks).expect("bft committee");
-    let voters: Vec<(u16, MlDsaSecretSeed)> =
-        committee_seeds.iter().take(3).cloned().enumerate().map(|(i, s)| (i as u16, s)).collect();
+    let voters: Vec<(u16, MlDsaSecretSeed)> = committee_seeds
+        .iter()
+        .take(3)
+        .cloned()
+        .enumerate()
+        .map(|(i, s)| (i as u16, s))
+        .collect();
 
     let (alice_seed, _) = MlDsaSecretSeed::generate().expect("alice");
     let alice_hash = alice_seed.public_key().to_pubkey_hash();
@@ -138,37 +141,57 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
     // 1. Dust < 546 sats rejected.
     let mut dust_tx = Transaction::unsigned(
         DEFAULT_CHAIN_ID,
-        vec![OutPoint { txid: cb1_txid, vout: 0 }],
+        vec![OutPoint {
+            txid: cb1_txid,
+            vout: 0,
+        }],
         vec![TxOut::pegout(545, dest_spk.clone(), false)],
     );
-    dust_tx.sign_all_inputs(&[(&alice_seed, &cb1_utxo)]).expect("sign");
-    let dust_err = StumpValidator::validate_standalone_tx(&dust_tx, DEFAULT_CHAIN_ID, |_| Some(cb1_utxo.clone()));
-    assert!(matches!(dust_err, Err(DomainError::PegOutBelowMinimum { value: 545, .. })));
+    dust_tx
+        .sign_all_inputs(&[(&alice_seed, &cb1_utxo)])
+        .expect("sign");
+    let dust_err = StumpValidator::validate_standalone_tx(&dust_tx, DEFAULT_CHAIN_ID, |_| {
+        Some(cb1_utxo.clone())
+    });
+    assert!(matches!(
+        dust_err,
+        Err(DomainError::PegOutBelowMinimum { value: 545, .. })
+    ));
 
     // 2. Empty and oversized script_pubkey rejected.
     let mut empty_script_tx = Transaction::unsigned(
         DEFAULT_CHAIN_ID,
-        vec![OutPoint { txid: cb1_txid, vout: 0 }],
+        vec![OutPoint {
+            txid: cb1_txid,
+            vout: 0,
+        }],
         vec![TxOut::pegout(1_000, vec![], false)],
     );
     empty_script_tx
         .sign_all_inputs(&[(&alice_seed, &cb1_utxo)])
         .expect("sign");
     assert!(matches!(
-        StumpValidator::validate_standalone_tx(&empty_script_tx, DEFAULT_CHAIN_ID, |_| Some(cb1_utxo.clone())),
+        StumpValidator::validate_standalone_tx(&empty_script_tx, DEFAULT_CHAIN_ID, |_| Some(
+            cb1_utxo.clone()
+        )),
         Err(DomainError::InvalidPegOutOutput { .. })
     ));
 
     let mut big_script_tx = Transaction::unsigned(
         DEFAULT_CHAIN_ID,
-        vec![OutPoint { txid: cb1_txid, vout: 0 }],
+        vec![OutPoint {
+            txid: cb1_txid,
+            vout: 0,
+        }],
         vec![TxOut::pegout(1_000, vec![0x51; 65], false)],
     );
     big_script_tx
         .sign_all_inputs(&[(&alice_seed, &cb1_utxo)])
         .expect("sign");
     assert!(matches!(
-        StumpValidator::validate_standalone_tx(&big_script_tx, DEFAULT_CHAIN_ID, |_| Some(cb1_utxo.clone())),
+        StumpValidator::validate_standalone_tx(&big_script_tx, DEFAULT_CHAIN_ID, |_| Some(
+            cb1_utxo.clone()
+        )),
         Err(DomainError::InvalidPegOutOutput { .. })
     ));
 
@@ -177,14 +200,19 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
     bad_hash_out.recipient_pk_hash[0] ^= 0xff;
     let mut bad_hash_tx = Transaction::unsigned(
         DEFAULT_CHAIN_ID,
-        vec![OutPoint { txid: cb1_txid, vout: 0 }],
+        vec![OutPoint {
+            txid: cb1_txid,
+            vout: 0,
+        }],
         vec![bad_hash_out],
     );
     bad_hash_tx
         .sign_all_inputs(&[(&alice_seed, &cb1_utxo)])
         .expect("sign");
     assert!(matches!(
-        StumpValidator::validate_standalone_tx(&bad_hash_tx, DEFAULT_CHAIN_ID, |_| Some(cb1_utxo.clone())),
+        StumpValidator::validate_standalone_tx(&bad_hash_tx, DEFAULT_CHAIN_ID, |_| Some(
+            cb1_utxo.clone()
+        )),
         Err(DomainError::InvalidPegOutOutput { .. })
     ));
 
@@ -227,7 +255,10 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
         &[],
         &rustreexo::proof::Proof::default(),
     );
-    assert!(matches!(cb_err, Err(DomainError::InvalidPegOutOutput { tx_index: 0, .. })));
+    assert!(matches!(
+        cb_err,
+        Err(DomainError::InvalidPegOutOutput { tx_index: 0, .. })
+    ));
 
     // Now submit valid Peg-Out burn (50,000 sats + 500 sat fee -> change UTXO at vout 1).
     let pegout_tx = bridge
@@ -248,17 +279,29 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
 
     let val_status = validator.status().await.expect("val status");
     assert_eq!(val_status.height, 2);
-    assert_eq!(val_status.utxo_count, 0, "validator must stay 100% stateless");
+    assert_eq!(
+        val_status.utxo_count, 0,
+        "validator must stay 100% stateless"
+    );
 
     // Bridge UTXO index contains ONLY Alice's change at vout 1; burn output vout 0 never entered Utreexo/UTXO_TABLE!
     let bridge_bal = bridge.get_balance(alice_hash).await.expect("alice bal");
     assert_eq!(bridge_bal.utxos.len(), 1);
-    assert_eq!(bridge_bal.utxos[0].0, OutPoint { txid: pegout_txid, vout: 1 });
+    assert_eq!(
+        bridge_bal.utxos[0].0,
+        OutPoint {
+            txid: pegout_txid,
+            vout: 1
+        }
+    );
     assert_eq!(bridge_bal.balance, cb1_utxo.value - 50_500);
 
     let spend_burn_tx = Transaction::unsigned(
         DEFAULT_CHAIN_ID,
-        vec![OutPoint { txid: pegout_txid, vout: 0 }],
+        vec![OutPoint {
+            txid: pegout_txid,
+            vout: 0,
+        }],
         vec![TxOut::standard(10_000, alice_hash)],
     );
     let submit_burn_err = bridge.submit_tx(spend_burn_tx).await;
@@ -278,7 +321,13 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
 
     // Atomic rollback removes Peg-Out receipt from PEGOUTS_TABLE as well.
     bridge.rollback_tip().await.expect("rollback block 2");
-    assert!(bridge.list_pegouts(0).await.expect("pegouts after rollback").is_empty());
+    assert!(
+        bridge
+            .list_pegouts(0)
+            .await
+            .expect("pegouts after rollback")
+            .is_empty()
+    );
 
     validator.shutdown().await;
     bridge.shutdown().await;
@@ -286,8 +335,9 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
 
 #[test]
 fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
-    let committee_seeds: Vec<MlDsaSecretSeed> =
-        (0..4).map(|_| MlDsaSecretSeed::generate().expect("seed").0).collect();
+    let committee_seeds: Vec<MlDsaSecretSeed> = (0..4)
+        .map(|_| MlDsaSecretSeed::generate().expect("seed").0)
+        .collect();
     let committee = CommitteeConfig::bft(committee_seeds.iter().map(|s| s.public_key()).collect())
         .expect("bft committee");
 
@@ -301,35 +351,55 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     };
 
     // Build 5 transactions (odd count exercises odd-trailing-node Merkle promotion!).
-    let tx0 = Transaction::coinbase(DEFAULT_CHAIN_ID, 2, vec![TxOut::standard(50_000, [0x01; 32])]);
+    let tx0 = Transaction::coinbase(
+        DEFAULT_CHAIN_ID,
+        2,
+        vec![TxOut::standard(50_000, [0x01; 32])],
+    );
     let mut tx1 = Transaction::unsigned(
         DEFAULT_CHAIN_ID,
-        vec![OutPoint { txid: [0x11; 32], vout: 0 }],
+        vec![OutPoint {
+            txid: [0x11; 32],
+            vout: 0,
+        }],
         vec![TxOut::standard(10_000, [0x02; 32])],
     );
-    tx1.sign_all_inputs(&[(&alice_seed, &dummy_entry)]).expect("sign tx1");
+    tx1.sign_all_inputs(&[(&alice_seed, &dummy_entry)])
+        .expect("sign tx1");
 
     let mut tx2 = Transaction::unsigned(
         DEFAULT_CHAIN_ID,
-        vec![OutPoint { txid: [0x22; 32], vout: 0 }],
+        vec![OutPoint {
+            txid: [0x22; 32],
+            vout: 0,
+        }],
         vec![TxOut::standard(20_000, [0x03; 32])],
     );
-    tx2.sign_all_inputs(&[(&alice_seed, &dummy_entry)]).expect("sign tx2");
+    tx2.sign_all_inputs(&[(&alice_seed, &dummy_entry)])
+        .expect("sign tx2");
 
     let mut tx3 = Transaction::unsigned(
         DEFAULT_CHAIN_ID,
-        vec![OutPoint { txid: [0x33; 32], vout: 0 }],
+        vec![OutPoint {
+            txid: [0x33; 32],
+            vout: 0,
+        }],
         vec![TxOut::standard(30_000, [0x04; 32])],
     );
-    tx3.sign_all_inputs(&[(&alice_seed, &dummy_entry)]).expect("sign tx3");
+    tx3.sign_all_inputs(&[(&alice_seed, &dummy_entry)])
+        .expect("sign tx3");
 
     // Odd trailing transaction at index 4 is the Peg-Out burn (with forced_exit = true).
     let mut tx4 = Transaction::unsigned(
         DEFAULT_CHAIN_ID,
-        vec![OutPoint { txid: [0x44; 32], vout: 0 }],
+        vec![OutPoint {
+            txid: [0x44; 32],
+            vout: 0,
+        }],
         vec![TxOut::pegout(80_000, l1_spk.clone(), true)],
     );
-    tx4.sign_all_inputs(&[(&alice_seed, &dummy_entry)]).expect("sign tx4");
+    tx4.sign_all_inputs(&[(&alice_seed, &dummy_entry)])
+        .expect("sign tx4");
 
     let txs = vec![tx0, tx1, tx2, tx3, tx4];
     let merkle_root = compute_merkle_root(&txs).expect("merkle root");
@@ -351,7 +421,10 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     }
 
     let proof = PegOutBurnProof::build_from_block(&block, 4, 0).expect("build burn proof");
-    assert_eq!(proof.forced_exit_timelock_blocks, FORCED_EXIT_TIMELOCK_L1_BLOCKS);
+    assert_eq!(
+        proof.forced_exit_timelock_blocks,
+        FORCED_EXIT_TIMELOCK_L1_BLOCKS
+    );
     assert!(proof.receipt.forced_exit);
     assert_eq!(proof.receipt.l1_script_pubkey, l1_spk);
     proof
@@ -379,7 +452,10 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     low_quorum.committee_votes.pop();
     assert!(matches!(
         low_quorum.verify(&committee, DEFAULT_CHAIN_ID),
-        Err(DomainError::InsufficientQuorum { actual: 2, required: 3 })
+        Err(DomainError::InsufficientQuorum {
+            actual: 2,
+            required: 3
+        })
     ));
 }
 
@@ -482,7 +558,12 @@ fn taproot_anchor_cooperative_pegout_and_forced_exit_bip340_crypto() {
     assert!(verify_taproot_forced_exit_spend(&forced_tx, 0, &forced_prevouts, &vault).is_err());
 
     // Valid Signet bech32m vault address formatting check.
-    assert!(vault.address(BitcoinNetwork::Signet).to_string().starts_with("tb1p"));
+    assert!(
+        vault
+            .address(BitcoinNetwork::Signet)
+            .to_string()
+            .starts_with("tb1p")
+    );
 }
 
 #[derive(Default)]
@@ -531,7 +612,10 @@ async fn mock_broadcast_tx(
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
     let txid = tx.compute_txid().to_string();
-    st.lock().expect("lock").broadcasted_raw_txs.push(body.trim().to_string());
+    st.lock()
+        .expect("lock")
+        .broadcasted_raw_txs
+        .push(body.trim().to_string());
     (StatusCode::OK, txid).into_response()
 }
 
@@ -551,7 +635,9 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
     let vault_addr = vault.address(BitcoinNetwork::Signet);
 
     let anchor_kp = TaprootKeypair::generate().expect("anchor kp");
-    let anchor_addr = anchor_kp.p2tr_address(BitcoinNetwork::Signet).expect("anchor addr");
+    let anchor_addr = anchor_kp
+        .p2tr_address(BitcoinNetwork::Signet)
+        .expect("anchor addr");
 
     // Construct real bitcoin::Transaction for the Peg-In deposit (vault output + QPI1 OP_RETURN).
     let op_return_spk =
@@ -647,7 +733,9 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
         .route("/tx", post(mock_broadcast_tx))
         .with_state(mock_state.clone());
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock esplora");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock esplora");
     let mock_addr = listener.local_addr().expect("mock local addr");
     tokio::spawn(async move {
         let _ = axum::serve(listener, mock_router).await;
@@ -725,7 +813,10 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
     let raw_bytes = hex::decode(&captured_raw_hex).expect("hex");
     let btc_anchor_tx: BtcTransaction =
         bitcoin::consensus::deserialize(&raw_bytes).expect("decode raw tx");
-    assert_eq!(btc_anchor_tx.compute_txid().to_string(), anchor_rec.bitcoin_txid_display);
+    assert_eq!(
+        btc_anchor_tx.compute_txid().to_string(),
+        anchor_rec.bitcoin_txid_display
+    );
 
     verify_taproot_anchor_tx(
         &btc_anchor_tx,
@@ -740,7 +831,8 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
     verify_taproot_key_spend(&btc_anchor_tx, 0, &[anchor_prevout])
         .expect("verify broadcasted anchor key-path schnorr");
 
-    let (status, anchors_list_body) = http_request(rpc.local_addr, "GET", "/l1/anchors", None).await;
+    let (status, anchors_list_body) =
+        http_request(rpc.local_addr, "GET", "/l1/anchors", None).await;
     assert_eq!(status, 200);
     let anchors_list: Vec<L1AnchorRecord> =
         serde_json::from_str(&anchors_list_body).expect("anchors list json");
@@ -781,9 +873,13 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
         .verify(&CommitteeConfig::open_test(), DEFAULT_CHAIN_ID)
         .expect("verify HTTP-returned burn proof");
 
-    let (status_404, _) =
-        http_request(rpc.local_addr, "GET", &format!("/l1/pegouts/{pegout_txid_hex}/9/proof"), None)
-            .await;
+    let (status_404, _) = http_request(
+        rpc.local_addr,
+        "GET",
+        &format!("/l1/pegouts/{pegout_txid_hex}/9/proof"),
+        None,
+    )
+    .await;
     assert_eq!(status_404, 404);
 
     rpc.shutdown();

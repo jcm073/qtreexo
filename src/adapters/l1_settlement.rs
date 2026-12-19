@@ -135,16 +135,11 @@ impl L1Settlement for StaticL1Settlement {
             .cloned()
             .collect();
         out.sort_by(|a, b| {
-            (
-                a.origin.l1_block_height,
-                a.origin.l1_txid,
-                a.origin.l1_vout,
-            )
-                .cmp(&(
-                    b.origin.l1_block_height,
-                    b.origin.l1_txid,
-                    b.origin.l1_vout,
-                ))
+            (a.origin.l1_block_height, a.origin.l1_txid, a.origin.l1_vout).cmp(&(
+                b.origin.l1_block_height,
+                b.origin.l1_txid,
+                b.origin.l1_vout,
+            ))
         });
         Ok(out)
     }
@@ -165,11 +160,7 @@ pub struct EsploraConfig {
 }
 
 impl EsploraConfig {
-    pub fn new(
-        esplora_url: impl Into<String>,
-        network: BitcoinNetwork,
-        chain_id: u32,
-    ) -> Self {
+    pub fn new(esplora_url: impl Into<String>, network: BitcoinNetwork, chain_id: u32) -> Self {
         Self {
             esplora_url: esplora_url.into(),
             network,
@@ -200,7 +191,8 @@ pub struct BitcoinEsploraSettlement {
 
 impl BitcoinEsploraSettlement {
     pub fn new(config: EsploraConfig) -> Result<Self, SettlementError> {
-        if config.network == BitcoinNetwork::Mainnet && config.output_mode == L1OutputMode::Bip360P2mr
+        if config.network == BitcoinNetwork::Mainnet
+            && config.output_mode == L1OutputMode::Bip360P2mr
         {
             return Err(SettlementError::Taproot(
                 "BIP-360 P2MR (SegWit v2) is not yet activated on Bitcoin Mainnet; use P2TR on Mainnet or P2MR on Regtest/BIP-360 forks".into(),
@@ -286,9 +278,7 @@ impl BitcoinEsploraSettlement {
             .client
             .get_tx_info(&txid)
             .map_err(|e| SettlementError::Connector(e.to_string()))?
-            .ok_or_else(|| {
-                SettlementError::OriginNotFound(format!("{txid}:{}", origin.l1_vout))
-            })?;
+            .ok_or_else(|| SettlementError::OriginNotFound(format!("{txid}:{}", origin.l1_vout)))?;
 
         if !info.status.confirmed {
             return Err(SettlementError::OriginNotFound(format!(
@@ -461,16 +451,11 @@ impl L1Settlement for BitcoinEsploraSettlement {
         }
 
         observed.sort_by(|a, b| {
-            (
-                a.origin.l1_block_height,
-                a.origin.l1_txid,
-                a.origin.l1_vout,
-            )
-                .cmp(&(
-                    b.origin.l1_block_height,
-                    b.origin.l1_txid,
-                    b.origin.l1_vout,
-                ))
+            (a.origin.l1_block_height, a.origin.l1_txid, a.origin.l1_vout).cmp(&(
+                b.origin.l1_block_height,
+                b.origin.l1_txid,
+                b.origin.l1_vout,
+            ))
         });
 
         Ok(observed)
@@ -556,8 +541,9 @@ impl L1Settlement for BitcoinEsploraSettlement {
     fn broadcast_raw_tx_hex(&self, tx_hex: &str) -> Result<Hash256, SettlementError> {
         let raw = hex::decode(tx_hex.trim())
             .map_err(|e| SettlementError::Taproot(format!("invalid raw tx hex: {e}")))?;
-        let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&raw)
-            .map_err(|e| SettlementError::Taproot(format!("invalid raw tx consensus encoding: {e}")))?;
+        let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&raw).map_err(|e| {
+            SettlementError::Taproot(format!("invalid raw tx consensus encoding: {e}"))
+        })?;
         let txid = self
             .client
             .broadcast(&tx)

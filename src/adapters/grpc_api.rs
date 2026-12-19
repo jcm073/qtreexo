@@ -29,8 +29,7 @@ pub mod proto {
 }
 
 /// Encoded protobuf `FileDescriptorSet` emitted purely in Rust by `protox` in `build.rs`.
-pub const FILE_DESCRIPTOR_SET: &[u8] =
-    tonic::include_file_descriptor_set!("qtreexo_descriptor");
+pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("qtreexo_descriptor");
 
 /// Associated data bound into `SubmitSealedTransaction` ML-KEM-768 envelopes (isolated from REST/P2P).
 pub const GRPC_SEALED_TX_AAD: &[u8] = b"blockchain/grpc/tx_sealed/v1";
@@ -185,9 +184,9 @@ fn map_node_error(err: NodeError) -> Status {
         | NodeError::ZeroAmount
         | NodeError::InsufficientBalance { .. } => Status::invalid_argument(err.to_string()),
         NodeError::BridgeModeRequired => Status::failed_precondition(err.to_string()),
-        NodeError::Settlement(SettlementError::InvalidOriginOutput(_) | SettlementError::OriginNotFound(_)) => {
-            Status::invalid_argument(err.to_string())
-        }
+        NodeError::Settlement(
+            SettlementError::InvalidOriginOutput(_) | SettlementError::OriginNotFound(_),
+        ) => Status::invalid_argument(err.to_string()),
         NodeError::Settlement(_) | NodeError::ActorClosed => Status::unavailable(err.to_string()),
         NodeError::ZkProver(ZkProverError::NotConfigured(_)) => {
             Status::failed_precondition(err.to_string())
@@ -516,19 +515,27 @@ impl QtreexoNode for QtreexoGrpcService {
             let tx = match Transaction::deserialize(&req.tx_bytes) {
                 Ok(tx) => tx,
                 Err(e) => {
-                    self.state.metrics.record_tx_submitted("grpc", false, "rejected");
-                    return Err(Status::invalid_argument(format!("invalid tx encoding: {e}")));
+                    self.state
+                        .metrics
+                        .record_tx_submitted("grpc", false, "rejected");
+                    return Err(Status::invalid_argument(format!(
+                        "invalid tx encoding: {e}"
+                    )));
                 }
             };
             match self.state.handle.submit_tx(tx).await {
                 Ok(txid) => {
-                    self.state.metrics.record_tx_submitted("grpc", false, "accepted");
+                    self.state
+                        .metrics
+                        .record_tx_submitted("grpc", false, "accepted");
                     Ok(Response::new(SubmitTransactionResponse {
                         txid: txid.to_vec(),
                     }))
                 }
                 Err(err) => {
-                    self.state.metrics.record_tx_submitted("grpc", false, "rejected");
+                    self.state
+                        .metrics
+                        .record_tx_submitted("grpc", false, "rejected");
                     Err(map_node_error(err))
                 }
             }
@@ -560,7 +567,9 @@ impl QtreexoNode for QtreexoGrpcService {
                     Ok(tx) => match self.state.handle.submit_tx(tx).await {
                         Ok(txid) => {
                             accepted += 1;
-                            self.state.metrics.record_tx_submitted("grpc", false, "accepted");
+                            self.state
+                                .metrics
+                                .record_tx_submitted("grpc", false, "accepted");
                             results.push(SubmitTxItemResult {
                                 index,
                                 accepted: true,
@@ -570,7 +579,9 @@ impl QtreexoNode for QtreexoGrpcService {
                         }
                         Err(err) => {
                             rejected += 1;
-                            self.state.metrics.record_tx_submitted("grpc", false, "rejected");
+                            self.state
+                                .metrics
+                                .record_tx_submitted("grpc", false, "rejected");
                             results.push(SubmitTxItemResult {
                                 index,
                                 accepted: false,
@@ -581,7 +592,9 @@ impl QtreexoNode for QtreexoGrpcService {
                     },
                     Err(err) => {
                         rejected += 1;
-                        self.state.metrics.record_tx_submitted("grpc", false, "rejected");
+                        self.state
+                            .metrics
+                            .record_tx_submitted("grpc", false, "rejected");
                         results.push(SubmitTxItemResult {
                             index,
                             accepted: false,
@@ -628,7 +641,9 @@ impl QtreexoNode for QtreexoGrpcService {
         let req = request.into_inner();
         self.run_unary("SubmitSealedTransaction", &metadata, async {
             let Some((dk, _)) = self.state.kem_keypair.as_deref() else {
-                self.state.metrics.record_tx_submitted("grpc", true, "rejected");
+                self.state
+                    .metrics
+                    .record_tx_submitted("grpc", true, "rejected");
                 return Err(Status::unavailable(
                     "ML-KEM-768 sealed submission is not enabled on this node",
                 ));
@@ -636,7 +651,9 @@ impl QtreexoNode for QtreexoGrpcService {
             let envelope: PqSealedEnvelope = match postcard::from_bytes(&req.envelope_bytes) {
                 Ok(env) => env,
                 Err(e) => {
-                    self.state.metrics.record_tx_submitted("grpc", true, "rejected");
+                    self.state
+                        .metrics
+                        .record_tx_submitted("grpc", true, "rejected");
                     return Err(Status::invalid_argument(format!(
                         "invalid envelope encoding: {e}"
                     )));
@@ -644,7 +661,9 @@ impl QtreexoNode for QtreexoGrpcService {
             };
 
             let Ok(plaintext) = PqKem::open_envelope(dk, GRPC_SEALED_TX_AAD, &envelope) else {
-                self.state.metrics.record_tx_submitted("grpc", true, "rejected");
+                self.state
+                    .metrics
+                    .record_tx_submitted("grpc", true, "rejected");
                 return Err(Status::invalid_argument(
                     "failed to decrypt or authenticate ML-KEM-768 sealed envelope",
                 ));
@@ -653,19 +672,25 @@ impl QtreexoNode for QtreexoGrpcService {
             let tx = match Transaction::deserialize(&plaintext) {
                 Ok(tx) => tx,
                 Err(e) => {
-                    self.state.metrics.record_tx_submitted("grpc", true, "rejected");
+                    self.state
+                        .metrics
+                        .record_tx_submitted("grpc", true, "rejected");
                     return Err(Status::invalid_argument(format!("invalid tx payload: {e}")));
                 }
             };
             match self.state.handle.submit_tx(tx).await {
                 Ok(txid) => {
-                    self.state.metrics.record_tx_submitted("grpc", true, "accepted");
+                    self.state
+                        .metrics
+                        .record_tx_submitted("grpc", true, "accepted");
                     Ok(Response::new(SubmitTransactionResponse {
                         txid: txid.to_vec(),
                     }))
                 }
                 Err(err) => {
-                    self.state.metrics.record_tx_submitted("grpc", true, "rejected");
+                    self.state
+                        .metrics
+                        .record_tx_submitted("grpc", true, "rejected");
                     Err(map_node_error(err))
                 }
             }
@@ -716,8 +741,9 @@ impl QtreexoNode for QtreexoGrpcService {
                     ))
                 })?;
 
-            let proof_bytes = postcard::to_allocvec(&proof)
-                .map_err(|e| Status::internal(format!("failed to encode peg-out burn proof: {e}")))?;
+            let proof_bytes = postcard::to_allocvec(&proof).map_err(|e| {
+                Status::internal(format!("failed to encode peg-out burn proof: {e}"))
+            })?;
 
             Ok(Response::new(GetPegOutProofResponse {
                 receipt: Some(pegout_receipt_to_proto(&proof.receipt)),
@@ -887,10 +913,7 @@ impl QtreexoNode for QtreexoGrpcService {
                 let handle = handle.clone();
                 async move {
                     if let NodeEvent::BlockCommitted { height, .. } = event {
-                        let receipts = handle
-                            .list_pegouts(height)
-                            .await
-                            .map_err(map_node_error)?;
+                        let receipts = handle.list_pegouts(height).await.map_err(map_node_error)?;
                         return Ok(receipts
                             .iter()
                             .filter(|r| r.l2_block_height == height)
@@ -961,7 +984,9 @@ impl QtreexoNode for QtreexoGrpcService {
         let req = request.into_inner();
         self.run_unary("VerifyBlockZkProof", &metadata, async {
             let (proof, rem) = postcard::take_from_bytes::<ZkBlockProof>(&req.proof_bytes)
-                .map_err(|e| Status::invalid_argument(format!("invalid ZkBlockProof bytes: {e}")))?;
+                .map_err(|e| {
+                    Status::invalid_argument(format!("invalid ZkBlockProof bytes: {e}"))
+                })?;
             if !rem.is_empty() {
                 return Err(Status::invalid_argument(
                     "trailing bytes in ZkBlockProof payload",
@@ -1052,7 +1077,9 @@ impl QtreexoNode for QtreexoGrpcService {
         let req = request.into_inner();
         self.run_unary("VerifyEpochZkProof", &metadata, async {
             let (proof, rem) = postcard::take_from_bytes::<ZkEpochProof>(&req.proof_bytes)
-                .map_err(|e| Status::invalid_argument(format!("invalid ZkEpochProof bytes: {e}")))?;
+                .map_err(|e| {
+                    Status::invalid_argument(format!("invalid ZkEpochProof bytes: {e}"))
+                })?;
             if !rem.is_empty() {
                 return Err(Status::invalid_argument(
                     "trailing bytes in ZkEpochProof payload",
@@ -1060,11 +1087,7 @@ impl QtreexoNode for QtreexoGrpcService {
             }
             let start_height = proof.public_inputs.start_height;
             let end_height = proof.public_inputs.end_height;
-            let new_zk_utxo_root = proof
-                .public_inputs
-                .new_zk_state
-                .root_to_hash256()
-                .to_vec();
+            let new_zk_utxo_root = proof.public_inputs.new_zk_state.root_to_hash256().to_vec();
             let new_next_leaf_index = proof.public_inputs.new_zk_state.next_leaf_index;
             match self.state.handle.verify_zk_epoch_proof(proof).await {
                 Ok(()) => Ok(Response::new(VerifyEpochZkProofResponse {

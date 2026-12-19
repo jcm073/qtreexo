@@ -7,8 +7,8 @@ use crate::domain::crypto::Hash256;
 use crate::domain::model::{BlockPackage, block_subsidy};
 use crate::ports::zk_prover::{
     MAX_ZK_PROOF_DECOMPRESSED_BYTES, ZK_EPOCH_PROOF_VERSION, ZK_PROOF_VERSION, ZkBlockEvent,
-    ZkBlockProof, ZkBlockPublicInputs, ZkBlockWitness, ZkEpochProof, ZkEpochWitness,
-    ZkProverError, ZkStateProver, extract_block_zk_witness,
+    ZkBlockProof, ZkBlockPublicInputs, ZkBlockWitness, ZkEpochProof, ZkEpochWitness, ZkProverError,
+    ZkStateProver, extract_block_zk_witness,
 };
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_baby_bear::{BabyBear, Poseidon2BabyBear, default_babybear_poseidon2_16};
@@ -170,7 +170,10 @@ fn assert_add_64<AB: AirBuilder>(
         x[2].clone() + y[2].clone() + carries[1].clone(),
         sum[2].clone() + base * carries[2].clone(),
     );
-    builder.assert_eq(x[3].clone() + y[3].clone() + carries[2].clone(), sum[3].clone());
+    builder.assert_eq(
+        x[3].clone() + y[3].clone() + carries[2].clone(),
+        sum[3].clone(),
+    );
 }
 
 fn assert_unchanged_except<AB: AirBuilder>(
@@ -229,10 +232,7 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
         let carries_b: [AB::Expr; 3] = core::array::from_fn(|k| local[COL_CARRY_B + k].into());
 
         // Padding row carries zero amount.
-        assert_zero_limbs(
-            &mut builder.when(local[SEL_PADDING]),
-            amt.clone(),
-        );
+        assert_zero_limbs(&mut builder.when(local[SEL_PADDING]), amt.clone());
 
         // 2. First row initializes all running accumulators and slack_done to zero.
         {
@@ -249,15 +249,18 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
             // Coinbase is only permitted at row 0.
             wt.assert_zero(next[SEL_COINBASE]);
             // Monotonic padding once padding starts.
-            wt.when(local[SEL_PADDING])
-                .assert_one(next[SEL_PADDING]);
+            wt.when(local[SEL_PADDING]).assert_one(next[SEL_PADDING]);
 
             // 3a. Coinbase
             {
                 let mut b = wt.when(local[SEL_COINBASE]);
                 b.assert_zero(local[COL_SLACK_DONE]);
                 b.assert_zero(next[COL_SLACK_DONE]);
-                assert_eq_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_COINBASE), amt.clone());
+                assert_eq_limbs(
+                    &mut b,
+                    limbs_from_vars::<AB>(next, ACC_COINBASE),
+                    amt.clone(),
+                );
                 assert_unchanged_except(&mut b, local, next, Some(ACC_COINBASE), None);
             }
 
@@ -273,7 +276,11 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
                     sum_a.clone(),
                     carries_a.clone(),
                 );
-                assert_eq_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_PEGIN), sum_a.clone());
+                assert_eq_limbs(
+                    &mut b,
+                    limbs_from_vars::<AB>(next, ACC_PEGIN),
+                    sum_a.clone(),
+                );
                 assert_unchanged_except(&mut b, local, next, Some(ACC_PEGIN), None);
             }
 
@@ -289,7 +296,11 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
                     sum_a.clone(),
                     carries_a.clone(),
                 );
-                assert_eq_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_TX_IN), sum_a.clone());
+                assert_eq_limbs(
+                    &mut b,
+                    limbs_from_vars::<AB>(next, ACC_TX_IN),
+                    sum_a.clone(),
+                );
                 assert_add_64(
                     &mut b,
                     limbs_from_vars::<AB>(local, ACC_BLOCK_IN),
@@ -297,14 +308,12 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
                     sum_b.clone(),
                     carries_b.clone(),
                 );
-                assert_eq_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_BLOCK_IN), sum_b.clone());
-                assert_unchanged_except(
+                assert_eq_limbs(
                     &mut b,
-                    local,
-                    next,
-                    Some(ACC_TX_IN),
-                    Some(ACC_BLOCK_IN),
+                    limbs_from_vars::<AB>(next, ACC_BLOCK_IN),
+                    sum_b.clone(),
                 );
+                assert_unchanged_except(&mut b, local, next, Some(ACC_TX_IN), Some(ACC_BLOCK_IN));
             }
 
             // 3d. TxOutput (non-pegout)
@@ -319,7 +328,11 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
                     sum_a.clone(),
                     carries_a.clone(),
                 );
-                assert_eq_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_TX_OUT), sum_a.clone());
+                assert_eq_limbs(
+                    &mut b,
+                    limbs_from_vars::<AB>(next, ACC_TX_OUT),
+                    sum_a.clone(),
+                );
                 assert_add_64(
                     &mut b,
                     limbs_from_vars::<AB>(local, ACC_STD_OUT),
@@ -327,7 +340,11 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
                     sum_b.clone(),
                     carries_b.clone(),
                 );
-                assert_eq_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_STD_OUT), sum_b.clone());
+                assert_eq_limbs(
+                    &mut b,
+                    limbs_from_vars::<AB>(next, ACC_STD_OUT),
+                    sum_b.clone(),
+                );
                 assert_unchanged_except(&mut b, local, next, Some(ACC_TX_OUT), Some(ACC_STD_OUT));
             }
 
@@ -343,7 +360,11 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
                     sum_a.clone(),
                     carries_a.clone(),
                 );
-                assert_eq_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_TX_OUT), sum_a.clone());
+                assert_eq_limbs(
+                    &mut b,
+                    limbs_from_vars::<AB>(next, ACC_TX_OUT),
+                    sum_a.clone(),
+                );
                 assert_add_64(
                     &mut b,
                     limbs_from_vars::<AB>(local, ACC_PEGOUT),
@@ -351,7 +372,11 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
                     sum_b.clone(),
                     carries_b.clone(),
                 );
-                assert_eq_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_PEGOUT), sum_b.clone());
+                assert_eq_limbs(
+                    &mut b,
+                    limbs_from_vars::<AB>(next, ACC_PEGOUT),
+                    sum_b.clone(),
+                );
                 assert_unchanged_except(&mut b, local, next, Some(ACC_TX_OUT), Some(ACC_PEGOUT));
             }
 
@@ -377,7 +402,13 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
                 assert_eq_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_FEES), sum_b);
                 assert_zero_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_TX_IN));
                 assert_zero_limbs(&mut b, limbs_from_vars::<AB>(next, ACC_TX_OUT));
-                for acc_offset in [ACC_COINBASE, ACC_PEGIN, ACC_PEGOUT, ACC_BLOCK_IN, ACC_STD_OUT] {
+                for acc_offset in [
+                    ACC_COINBASE,
+                    ACC_PEGIN,
+                    ACC_PEGOUT,
+                    ACC_BLOCK_IN,
+                    ACC_STD_OUT,
+                ] {
                     assert_eq_limbs(
                         &mut b,
                         limbs_from_vars::<AB>(next, acc_offset),
@@ -434,7 +465,11 @@ impl<AB: AirBuilder> Air<AB> for QtreexoBlockAir {
             );
             assert_eq_limbs(&mut wl, limbs_from_vars::<AB>(local, ACC_FEES), pub_fees);
             assert_eq_limbs(&mut wl, limbs_from_vars::<AB>(local, ACC_PEGIN), pub_pegin);
-            assert_eq_limbs(&mut wl, limbs_from_vars::<AB>(local, ACC_PEGOUT), pub_pegout);
+            assert_eq_limbs(
+                &mut wl,
+                limbs_from_vars::<AB>(local, ACC_PEGOUT),
+                pub_pegout,
+            );
             assert_eq_limbs(
                 &mut wl,
                 limbs_from_vars::<AB>(local, ACC_BLOCK_IN),
@@ -723,9 +758,8 @@ pub fn build_witness_trace_and_public_values(
     // Coinbase slack row: acc_coinbase + slack == block_subsidy + acc_fees
     let slack_idx = witness.events.len();
     {
-        let (cap_a, ca) = add_with_carries(acc_coinbase, witness.coinbase_slack).ok_or_else(|| {
-            ZkProverError::InvalidWitness("coinbase + slack u64 overflow".into())
-        })?;
+        let (cap_a, ca) = add_with_carries(acc_coinbase, witness.coinbase_slack)
+            .ok_or_else(|| ZkProverError::InvalidWitness("coinbase + slack u64 overflow".into()))?;
         let (cap_b, cb) = add_with_carries(pis.block_subsidy, acc_fees)
             .ok_or_else(|| ZkProverError::InvalidWitness("subsidy + fees u64 overflow".into()))?;
         if cap_a != cap_b {

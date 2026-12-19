@@ -321,9 +321,7 @@ pub fn evaluate_mast_witness<'a>(
             "P2MR Merkle branch exceeds MAX_MAST_DEPTH",
         ));
     }
-    if witness.leaf_script.ops.is_empty()
-        || witness.leaf_script.ops.len() > MAX_MAST_SCRIPT_OPS
-    {
+    if witness.leaf_script.ops.is_empty() || witness.leaf_script.ops.len() > MAX_MAST_SCRIPT_OPS {
         return Err(DomainError::MastScriptError {
             tx_index,
             in_index,
@@ -383,7 +381,10 @@ pub fn evaluate_mast_witness<'a>(
                 pubkey_hashes,
             } => {
                 let k = usize::from(*threshold);
-                if k == 0 || k > pubkey_hashes.len() || pubkey_hashes.len() > MAX_MAST_SIGS_PER_INPUT {
+                if k == 0
+                    || k > pubkey_hashes.len()
+                    || pubkey_hashes.len() > MAX_MAST_SIGS_PER_INPUT
+                {
                     return Err(DomainError::MastScriptError {
                         tx_index,
                         in_index,
@@ -416,13 +417,13 @@ pub fn evaluate_mast_witness<'a>(
                     }
                     prev_idx = Some(*key_index);
 
-                    let expected_pk_hash = pubkey_hashes
-                        .get(usize::from(*key_index))
-                        .ok_or(DomainError::MastScriptError {
+                    let expected_pk_hash = pubkey_hashes.get(usize::from(*key_index)).ok_or(
+                        DomainError::MastScriptError {
                             tx_index,
                             in_index,
                             reason: "multisig key_index out of bounds",
-                        })?;
+                        },
+                    )?;
                     if &public_key.to_pubkey_hash() != expected_pk_hash {
                         return Err(DomainError::PublicKeyHashMismatch { tx_index, in_index });
                     }
@@ -450,7 +451,9 @@ pub fn evaluate_mast_witness<'a>(
                     });
                 }
             }
-            MastOp::CheckSequenceVerify { min_relative_blocks } => {
+            MastOp::CheckSequenceVerify {
+                min_relative_blocks,
+            } => {
                 let required = utxo_height
                     .checked_add(*min_relative_blocks)
                     .ok_or(DomainError::ArithmeticOverflow)?;

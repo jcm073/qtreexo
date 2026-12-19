@@ -468,9 +468,7 @@ pub struct PqSealedEnvelope {
 pub struct PqKem;
 
 impl PqKem {
-    pub fn encapsulate(
-        ek_bytes: &[u8],
-    ) -> Result<(PqKemCiphertext, PqSharedSecret), DomainError> {
+    pub fn encapsulate(ek_bytes: &[u8]) -> Result<(PqKemCiphertext, PqSharedSecret), DomainError> {
         let ek = EncapsulationKey::<MlKem768>::new_from_slice(ek_bytes)
             .map_err(|_| DomainError::InvalidKemPublicKey)?;
         let mut m_bytes = [0u8; 32];
@@ -481,7 +479,10 @@ impl PqKem {
         let (ct, ss) = ek.encapsulate_deterministic(&m);
         let mut shared = [0u8; 32];
         shared.copy_from_slice(ss.as_slice());
-        Ok((PqKemCiphertext(ct.as_slice().to_vec()), PqSharedSecret(shared)))
+        Ok((
+            PqKemCiphertext(ct.as_slice().to_vec()),
+            PqSharedSecret(shared),
+        ))
     }
 
     pub fn decapsulate(
@@ -489,11 +490,10 @@ impl PqKem {
         ct: &PqKemCiphertext,
     ) -> Result<PqSharedSecret, DomainError> {
         let dk = DecapsulationKey::<MlKem768>::from_seed(dk_secret.seed.into());
-        let ct_arr: ml_kem::ml_kem_768::Ciphertext = ct
-            .0
-            .as_slice()
-            .try_into()
-            .map_err(|_| DomainError::InvalidKemCiphertext)?;
+        let ct_arr: ml_kem::ml_kem_768::Ciphertext =
+            ct.0.as_slice()
+                .try_into()
+                .map_err(|_| DomainError::InvalidKemCiphertext)?;
         let ss = dk.decapsulate(&ct_arr);
         let mut shared = [0u8; 32];
         shared.copy_from_slice(ss.as_slice());

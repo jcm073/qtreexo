@@ -288,7 +288,10 @@ fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
         if o == op { Some(entry.clone()) } else { None }
     })
     .unwrap_err();
-    assert!(matches!(err, DomainError::UnauthorizedPegInMint { tx_index: 0 }));
+    assert!(matches!(
+        err,
+        DomainError::UnauthorizedPegInMint { tx_index: 0 }
+    ));
 
     // Wrong chain_id rejected!
     let wrong_chain_tx = Transaction::unsigned(
@@ -297,7 +300,9 @@ fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
         vec![TxOut::standard(90_000, bob_hash)],
     );
     assert!(matches!(
-        StumpValidator::validate_standalone_tx(&wrong_chain_tx, DEFAULT_CHAIN_ID, |_| Some(entry.clone())),
+        StumpValidator::validate_standalone_tx(&wrong_chain_tx, DEFAULT_CHAIN_ID, |_| Some(
+            entry.clone()
+        )),
         Err(DomainError::InvalidChainId {
             expected: DEFAULT_CHAIN_ID,
             actual: 0xDEAD_BEEF

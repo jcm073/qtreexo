@@ -62,10 +62,7 @@ impl fmt::Debug for ApiGuard {
 
 impl ApiGuard {
     pub fn from_config(cfg: &ApiGuardConfig) -> Option<Arc<Self>> {
-        let token = cfg
-            .bearer_token
-            .as_deref()
-            .filter(|t| !t.is_empty());
+        let token = cfg.bearer_token.as_deref().filter(|t| !t.is_empty());
         if token.is_none() && cfg.rate_limit_rps == 0 {
             return None;
         }
@@ -146,7 +143,9 @@ impl ApiGuard {
             tokens: burst,
             last_refill: now,
         });
-        let elapsed = now.saturating_duration_since(bucket.last_refill).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
         bucket.last_refill = now;
 

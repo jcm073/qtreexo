@@ -47,7 +47,10 @@ fn build_test_candidate(
     let cb = Transaction::coinbase(
         DEFAULT_CHAIN_ID,
         height,
-        vec![TxOut::standard(5_000, reward_seed.public_key().to_pubkey_hash())],
+        vec![TxOut::standard(
+            5_000,
+            reward_seed.public_key().to_pubkey_hash(),
+        )],
     );
     let block = StumpValidator::build_candidate_block(
         &Stump::new(),
@@ -238,7 +241,14 @@ fn bft_engine_timeout_view_change_and_safety_lock() {
     let _ = lock_engine.on_proposal_validated(0, bh_a, true);
     // Feed 3 Prevotes for A in round 0 -> lock_engine locks on A!
     for v_idx in [1u16, 2, 3] {
-        let v = BftVote::sign(1, 0, VoteKind::Prevote, v_idx, Some(bh_a), &seeds[v_idx as usize]);
+        let v = BftVote::sign(
+            1,
+            0,
+            VoteKind::Prevote,
+            v_idx,
+            Some(bh_a),
+            &seeds[v_idx as usize],
+        );
         let _ = lock_engine.on_vote(v);
     }
     assert_eq!(lock_engine.step(), BftStep::Precommit);
@@ -332,7 +342,10 @@ async fn persistent_peer_id_and_unicast_request_response_sync() {
         node_a.clone(),
     )
     .unwrap();
-    assert_eq!(p2p_a.peer_id, first_peer_id, "PeerId must persist across restarts");
+    assert_eq!(
+        p2p_a.peer_id, first_peer_id,
+        "PeerId must persist across restarts"
+    );
     let addr_a = tokio::time::timeout(Duration::from_secs(5), p2p_a.wait_for_listen_addr())
         .await
         .unwrap()
@@ -375,7 +388,10 @@ async fn persistent_peer_id_and_unicast_request_response_sync() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(synced, "Node B must sync all 3 blocks via unicast request_response");
+    assert!(
+        synced,
+        "Node B must sync all 3 blocks via unicast request_response"
+    );
     assert_eq!(
         node_b.status().await.unwrap().tip_hash,
         node_a.status().await.unwrap().tip_hash
@@ -448,7 +464,8 @@ async fn live_four_node_bft_network_consensus_and_crash_view_change() {
     // Spawn live BFT drivers with fast test timers
     let mut drivers = Vec::new();
     for i in 0..4 {
-        let mut bft_cfg = BftDriverConfig::new(committee.clone(), Some((i as u16, seeds[i].clone())));
+        let mut bft_cfg =
+            BftDriverConfig::new(committee.clone(), Some((i as u16, seeds[i].clone())));
         bft_cfg.reward_to = Some(pks[i].to_pubkey_hash());
         bft_cfg.propose_interval_ms = 120;
         bft_cfg.base_timeout_ms = 600;
@@ -473,7 +490,10 @@ async fn live_four_node_bft_network_consensus_and_crash_view_change() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(reached_h3, "4-node BFT network must autonomously finalize >= 3 blocks");
+    assert!(
+        reached_h3,
+        "4-node BFT network must autonomously finalize >= 3 blocks"
+    );
 
     // Verify block 1..=3 consistency and stateless validator invariant (utxo_count == 0)
     let tip_at_3 = nodes[0].get_block_package(3).await.unwrap().unwrap();
@@ -602,7 +622,8 @@ async fn live_four_node_bft_consensus_over_quic_v1() {
 
     let mut drivers = Vec::new();
     for i in 0..4 {
-        let mut bft_cfg = BftDriverConfig::new(committee.clone(), Some((i as u16, seeds[i].clone())));
+        let mut bft_cfg =
+            BftDriverConfig::new(committee.clone(), Some((i as u16, seeds[i].clone())));
         bft_cfg.reward_to = Some(pks[i].to_pubkey_hash());
         bft_cfg.propose_interval_ms = 120;
         bft_cfg.base_timeout_ms = 600;
