@@ -23,7 +23,17 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object format; actions/checkout only
+      # initialises SHA-1 repos ("couldn't find remote ref <64-hex>").
+      - name: Checkout (SHA-256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 --no-tags origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}" || { echo "HEAD $(git rev-parse HEAD) != ${GITHUB_SHA}"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -33,7 +43,17 @@ jobs:
     name: clippy (all targets, -D warnings)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object format; actions/checkout only
+      # initialises SHA-1 repos ("couldn't find remote ref <64-hex>").
+      - name: Checkout (SHA-256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 --no-tags origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}" || { echo "HEAD $(git rev-parse HEAD) != ${GITHUB_SHA}"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -45,7 +65,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object format; actions/checkout only
+      # initialises SHA-1 repos ("couldn't find remote ref <64-hex>").
+      - name: Checkout (SHA-256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 --no-tags origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}" || { echo "HEAD $(git rev-parse HEAD) != ${GITHUB_SHA}"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
@@ -56,7 +86,17 @@ jobs:
     name: cargo audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object format; actions/checkout only
+      # initialises SHA-1 repos ("couldn't find remote ref <64-hex>").
+      - name: Checkout (SHA-256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 --no-tags origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}" || { echo "HEAD $(git rev-parse HEAD) != ${GITHUB_SHA}"; exit 1; }
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
