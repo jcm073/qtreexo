@@ -1,0 +1,11 @@
+/target
+/.git
+/.github
+/deploy/testnet/keys
+/deploy/testnet/data
+/deploy/testnet/.env
+*.redb
+/pql2_db*
+*.key
+*.pem
+*.seed

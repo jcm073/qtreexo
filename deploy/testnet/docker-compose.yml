@@ -1,0 +1,211 @@
+# Qtreexo local testnet: 1 Bridge (full state, non-voting) + 4 stateless BFT Validators
+# (committee of 4, quorum 3 => tolerates 1 crashed/byzantine validator).
+#
+#   ./gen-keys.sh && docker compose up -d --build && ./smoke.sh
+#
+# Host ports (loopback only):
+#   bridge      REST 8080 · gRPC 50051 · Prometheus 9090
+#   validator-N REST 808(1+N)  (/health, /metrics, /blocks/{h})
+#
+# Static IPs are used because libp2p is built without DNS multiaddr support;
+# every node lists every other node as a bootstrap peer and keeps re-dialing
+# until connected, so start order does not matter.
+
+name: qtreexo-testnet
+
+x-node: &node
+  image: qtreexo:local
+  build:
+    context: ../..
+  user: "${QTREEXO_UID:-1000}:${QTREEXO_GID:-1000}"
+  restart: unless-stopped
+  stop_grace_period: 30s
+  environment: &node-env
+    QTREEXO_API_TOKEN: ${QTREEXO_API_TOKEN:?run ./gen-keys.sh first}
+    RUST_LOG: ${RUST_LOG:-info}
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/qtreexo", "healthcheck", "--url", "http://127.0.0.1:8080/health"]
+    interval: 10s
+    timeout: 5s
+    start_period: 10s
+    retries: 3
+
+services:
+  bridge:
+    <<: *node
+    hostname: bridge
+    command:
+      - start
+      - --mode=bridge
+      - --db-path=/data/qtreexo.redb
+      - --p2p-key=/data/p2p.key
+      - --p2p-listen=/ip4/0.0.0.0/tcp/9001
+      - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
+      - --bootstrap-peer=/ip4/172.28.0.11/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.12/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.13/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.14/tcp/9001
+      - --rpc-listen=0.0.0.0:8080
+      - --grpc-listen=0.0.0.0:50051
+      - --metrics-listen=0.0.0.0:9090
+      - --log-format=json
+      - --committee-pk=${COMMITTEE_PK_0:?run ./gen-keys.sh first}
+      - --committee-pk=${COMMITTEE_PK_1:?run ./gen-keys.sh first}
+      - --committee-pk=${COMMITTEE_PK_2:?run ./gen-keys.sh first}
+      - --committee-pk=${COMMITTEE_PK_3:?run ./gen-keys.sh first}
+    volumes:
+      - ./data/bridge:/data
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:50051:50051"
+      - "127.0.0.1:9090:9090"
+    networks:
+      testnet:
+        ipv4_address: 172.28.0.10
+
+  validator-0:
+    <<: *node
+    hostname: validator-0
+    environment:
+      <<: *node-env
+      QTREEXO_VALIDATOR_PASSWORD: ${VALIDATOR_PASSWORD_0:?run ./gen-keys.sh first}
+    command:
+      - start
+      - --mode=validator
+      - --validator-index=0
+      - --validator-wallet=/keys/validator-0.key
+      - --reward-to=${VALIDATOR_PKH_0:?run ./gen-keys.sh first}
+      - --db-path=/data/qtreexo.redb
+      - --p2p-key=/data/p2p.key
+      - --p2p-listen=/ip4/0.0.0.0/tcp/9001
+      - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
+      - --bootstrap-peer=/ip4/172.28.0.10/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.12/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.13/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.14/tcp/9001
+      - --rpc-listen=0.0.0.0:8080
+      - --log-format=json
+      - --committee-pk=${COMMITTEE_PK_0}
+      - --committee-pk=${COMMITTEE_PK_1}
+      - --committee-pk=${COMMITTEE_PK_2}
+      - --committee-pk=${COMMITTEE_PK_3}
+    volumes:
+      - ./data/validator-0:/data
+      - ./keys/validator-0.key:/keys/validator-0.key:ro
+    ports:
+      - "127.0.0.1:8081:8080"
+    networks:
+      testnet:
+        ipv4_address: 172.28.0.11
+
+  validator-1:
+    <<: *node
+    hostname: validator-1
+    environment:
+      <<: *node-env
+      QTREEXO_VALIDATOR_PASSWORD: ${VALIDATOR_PASSWORD_1:?run ./gen-keys.sh first}
+    command:
+      - start
+      - --mode=validator
+      - --validator-index=1
+      - --validator-wallet=/keys/validator-1.key
+      - --reward-to=${VALIDATOR_PKH_1:?run ./gen-keys.sh first}
+      - --db-path=/data/qtreexo.redb
+      - --p2p-key=/data/p2p.key
+      - --p2p-listen=/ip4/0.0.0.0/tcp/9001
+      - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
+      - --bootstrap-peer=/ip4/172.28.0.10/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.11/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.13/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.14/tcp/9001
+      - --rpc-listen=0.0.0.0:8080
+      - --log-format=json
+      - --committee-pk=${COMMITTEE_PK_0}
+      - --committee-pk=${COMMITTEE_PK_1}
+      - --committee-pk=${COMMITTEE_PK_2}
+      - --committee-pk=${COMMITTEE_PK_3}
+    volumes:
+      - ./data/validator-1:/data
+      - ./keys/validator-1.key:/keys/validator-1.key:ro
+    ports:
+      - "127.0.0.1:8082:8080"
+    networks:
+      testnet:
+        ipv4_address: 172.28.0.12
+
+  validator-2:
+    <<: *node
+    hostname: validator-2
+    environment:
+      <<: *node-env
+      QTREEXO_VALIDATOR_PASSWORD: ${VALIDATOR_PASSWORD_2:?run ./gen-keys.sh first}
+    command:
+      - start
+      - --mode=validator
+      - --validator-index=2
+      - --validator-wallet=/keys/validator-2.key
+      - --reward-to=${VALIDATOR_PKH_2:?run ./gen-keys.sh first}
+      - --db-path=/data/qtreexo.redb
+      - --p2p-key=/data/p2p.key
+      - --p2p-listen=/ip4/0.0.0.0/tcp/9001
+      - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
+      - --bootstrap-peer=/ip4/172.28.0.10/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.11/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.12/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.14/tcp/9001
+      - --rpc-listen=0.0.0.0:8080
+      - --log-format=json
+      - --committee-pk=${COMMITTEE_PK_0}
+      - --committee-pk=${COMMITTEE_PK_1}
+      - --committee-pk=${COMMITTEE_PK_2}
+      - --committee-pk=${COMMITTEE_PK_3}
+    volumes:
+      - ./data/validator-2:/data
+      - ./keys/validator-2.key:/keys/validator-2.key:ro
+    ports:
+      - "127.0.0.1:8083:8080"
+    networks:
+      testnet:
+        ipv4_address: 172.28.0.13
+
+  validator-3:
+    <<: *node
+    hostname: validator-3
+    environment:
+      <<: *node-env
+      QTREEXO_VALIDATOR_PASSWORD: ${VALIDATOR_PASSWORD_3:?run ./gen-keys.sh first}
+    command:
+      - start
+      - --mode=validator
+      - --validator-index=3
+      - --validator-wallet=/keys/validator-3.key
+      - --reward-to=${VALIDATOR_PKH_3:?run ./gen-keys.sh first}
+      - --db-path=/data/qtreexo.redb
+      - --p2p-key=/data/p2p.key
+      - --p2p-listen=/ip4/0.0.0.0/tcp/9001
+      - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
+      - --bootstrap-peer=/ip4/172.28.0.10/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.11/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.12/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.13/tcp/9001
+      - --rpc-listen=0.0.0.0:8080
+      - --log-format=json
+      - --committee-pk=${COMMITTEE_PK_0}
+      - --committee-pk=${COMMITTEE_PK_1}
+      - --committee-pk=${COMMITTEE_PK_2}
+      - --committee-pk=${COMMITTEE_PK_3}
+    volumes:
+      - ./data/validator-3:/data
+      - ./keys/validator-3.key:/keys/validator-3.key:ro
+    ports:
+      - "127.0.0.1:8084:8080"
+    networks:
+      testnet:
+        ipv4_address: 172.28.0.14
+
+networks:
+  testnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# End-to-end testnet check:
+#   1. every node reaches height >= TARGET_HEIGHT,
+#   2. all nodes agree on the block hash at TARGET_HEIGHT,
+#   3. (--crash) with validator-3 stopped (f = 1), the remaining 3/4 quorum keeps
+#      finalizing and every live node agrees again; validator-3 is then restarted
+#      and must catch up.
+#
+#   ./smoke.sh [--crash]
+#
+# Env: NODES (space-separated base URLs), TARGET_HEIGHT (default 5),
+#      TIMEOUT_SECS (default 120), QTREEXO_API_TOKEN (read from .env if unset).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CRASH=false
+[[ "${1:-}" == "--crash" ]] && CRASH=true
+
+if [[ -z "${QTREEXO_API_TOKEN:-}" && -f "$HERE/.env" ]]; then
+  QTREEXO_API_TOKEN="$(sed -n 's/^QTREEXO_API_TOKEN=//p' "$HERE/.env")"
+fi
+NODES="${NODES:-http://127.0.0.1:8080 http://127.0.0.1:8081 http://127.0.0.1:8082 http://127.0.0.1:8083 http://127.0.0.1:8084}"
+TARGET_HEIGHT="${TARGET_HEIGHT:-5}"
+TIMEOUT_SECS="${TIMEOUT_SECS:-120}"
+
+auth=()
+[[ -n "${QTREEXO_API_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $QTREEXO_API_TOKEN")
+
+height_of() { curl -fsS --max-time 3 "$1/health" 2>/dev/null | sed -n 's/.*"height":\([0-9]*\).*/\1/p'; }
+hash_at() { curl -fsS --max-time 5 "${auth[@]}" "$1/blocks/$2" | sed -n 's/^{"hash":"\([0-9a-f]*\)".*/\1/p'; }
+
+# wait_all_at_least <height> <nodes...>
+wait_all_at_least() {
+  local want="$1"; shift
+  local deadline=$((SECONDS + TIMEOUT_SECS))
+  while :; do
+    local line="" ok=true
+    for n in "$@"; do
+      local h; h="$(height_of "$n")"
+      line+=" ${n##*:}=${h:-down}"
+      [[ -n "$h" && "$h" -ge "$want" ]] || ok=false
+    done
+    printf '\r  heights:%s   ' "$line"
+    $ok && { echo; return 0; }
+    if (( SECONDS >= deadline )); then
+      echo; echo "FAIL: not all nodes reached height $want within ${TIMEOUT_SECS}s" >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
+
+# assert_same_hash <height> <nodes...>
+assert_same_hash() {
+  local h="$1"; shift
+  local ref=""
+  for n in "$@"; do
+    local got; got="$(hash_at "$n" "$h")"
+    if [[ -z "$got" ]]; then echo "FAIL: $n has no block $h" >&2; return 1; fi
+    if [[ -z "$ref" ]]; then ref="$got"
+    elif [[ "$got" != "$ref" ]]; then
+      echo "FAIL: fork at height $h: $n has $got, expected $ref" >&2; return 1
+    fi
+  done
+  echo "  block $h hash agreed by $# nodes: ${ref:0:16}…"
+}
+
+max_height() {
+  local m=0
+  for n in "$@"; do local h; h="$(height_of "$n")"; [[ -n "$h" && "$h" -gt "$m" ]] && m="$h"; done
+  echo "$m"
+}
+
+read -r -a ALL <<<"$NODES"
+
+echo "[1/2] waiting for ${#ALL[@]} nodes to finalize height >= $TARGET_HEIGHT"
+wait_all_at_least "$TARGET_HEIGHT" "${ALL[@]}"
+assert_same_hash "$TARGET_HEIGHT" "${ALL[@]}"
+
+if $CRASH; then
+  LIVE=("${ALL[@]:0:${#ALL[@]}-1}")
+  echo "[2/2] crash fault: stopping validator-3 (quorum 3/4 must keep going)"
+  docker compose -f "$HERE/docker-compose.yml" stop validator-3 >/dev/null
+  target=$(( $(max_height "${LIVE[@]}") + 3 ))
+  wait_all_at_least "$target" "${LIVE[@]}"
+  assert_same_hash "$target" "${LIVE[@]}"
+
+  echo "      restarting validator-3 (must catch up via sync)"
+  docker compose -f "$HERE/docker-compose.yml" start validator-3 >/dev/null
+  wait_all_at_least "$target" "${ALL[@]}"
+  assert_same_hash "$target" "${ALL[@]}"
+else
+  echo "[2/2] crash-fault phase skipped (pass --crash to run it)"
+fi
+
+echo "OK: testnet healthy"

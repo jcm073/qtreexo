@@ -1,0 +1,63 @@
+# Qtreexo node as a templated systemd service; one instance per node role on a host.
+#
+#   install -Dm755 qtreexo /usr/local/bin/qtreexo
+#   useradd --system --user-group --home-dir /var/lib/qtreexo --shell /usr/sbin/nologin qtreexo
+#   install -Dm640 -o root -g qtreexo validator.env.example /etc/qtreexo/validator.env   # then edit
+#   install -Dm644 qtreexo@.service /etc/systemd/system/qtreexo@.service
+#   systemctl daemon-reload && systemctl enable --now qtreexo@validator
+#
+# Instance name %i selects /etc/qtreexo/%i.env and state dir /var/lib/qtreexo/%i.
+
+[Unit]
+Description=Qtreexo post-quantum UTXO L2 node (%i)
+Documentation=https://github.com/jcm073/qtreexo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=qtreexo
+Group=qtreexo
+EnvironmentFile=/etc/qtreexo/%i.env
+# $QTREEXO_ARGS (unbraced) is word-split by systemd into separate arguments.
+ExecStart=/usr/local/bin/qtreexo start --db-path=/var/lib/qtreexo/%i/qtreexo.redb --p2p-key=/var/lib/qtreexo/%i/p2p.key $QTREEXO_ARGS
+StateDirectory=qtreexo/%i
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/qtreexo/%i
+
+# Graceful shutdown (SIGTERM flushes checkpoints and releases the redb lock).
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# AF_NETLINK: libp2p watches interface addresses; AF_UNIX: local resolver/journald.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
