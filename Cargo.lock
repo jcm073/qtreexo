@@ -561,6 +561,7 @@ dependencies = [
  "clap",
  "criterion",
  "esplora-client",
+ "futures",
  "getrandom 0.4.4",
  "hex",
  "libp2p",

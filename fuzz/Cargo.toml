@@ -1,0 +1,44 @@
+[package]
+name = "blockchain-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+blockchain = { path = ".." }
+# Same versions as the main crate, to drive the real `SyncCodec` and re-encode for roundtrips.
+libp2p = { version = "0.57.1", default-features = false, features = ["request-response"] }
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+
+# Keep this crate out of any parent workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "wire_message"
+path = "fuzz_targets/wire_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_codec"
+path = "fuzz_targets/sync_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transaction"
+path = "fuzz_targets/transaction.rs"
+test = false
+doc = false
+bench = false

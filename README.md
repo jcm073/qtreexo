@@ -309,4 +309,17 @@ cargo test
 cargo audit
 ```
 
+### Fuzzing das superfícies de rede (`cargo-fuzz`)
+
+Alvos libFuzzer em [fuzz/](fuzz) para tudo que recebe bytes arbitrários de peers/clientes: `wire_message` (gossip: zstd + `postcard` + `WireMessage::Traced`), `sync_codec` (`SyncCodec` unicast `/qtreexo/sync/1.0.0`) e `transaction` (`POST /tx` / `SubmitTransaction`). Além de *panics*, cada alvo verifica *roundtrip* estável e a rejeição de envelopes `Traced` aninhados. O crate `fuzz/` é isolado: só ele usa nightly — o binário de produção continua em stable.
+
+```bash
+rustup toolchain install nightly --profile minimal && cargo install cargo-fuzz
+cargo run --example fuzz_seeds                                   # corpus semente com mensagens válidas (stable)
+cargo +nightly fuzz run --sanitizer none wire_message -- -max_total_time=300
+```
+
+No CI, o job `fuzz` roda cada alvo por 60 s (nightly fixada) e publica os *crashes* como artefato.
+
+
 Para acompanhar o progresso completo, topologia, arquitetura ZK-STARK e licença, consulte [ROADMAP.MD](ROADMAP.MD), [TOPOLOGY.md](TOPOLOGY.md), [ZK_STARK_GUIDE.md](ZK_STARK_GUIDE.md) e [license.md](license.md).

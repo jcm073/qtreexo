@@ -137,3 +137,54 @@ jobs:
         if: always()
         working-directory: deploy/testnet
         run: docker compose down -v
+
+  fuzz:
+    # Test tooling only: nightly is confined to the isolated `fuzz/` crate; every
+    # production build above stays on stable.
+    name: fuzz (cargo-fuzz, 60s per target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FUZZ_NIGHTLY: nightly-2026-12-18
+    steps:
+      # This repository uses SHA-256 object format; actions/checkout only
+      # initialises SHA-1 repos ("couldn't find remote ref <64-hex>").
+      - name: Checkout (SHA-256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 --no-tags origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}" || { echo "HEAD $(git rev-parse HEAD) != ${GITHUB_SHA}"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned nightly (fuzz only)
+        run: rustup toolchain install "$FUZZ_NIGHTLY" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> target
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Generate seed corpus (stable)
+        run: cargo run --locked --example fuzz_seeds
+      - name: Build fuzz targets
+        run: cargo "+$FUZZ_NIGHTLY" fuzz build --sanitizer none
+      - name: Fuzz
+        run: |
+          for target in wire_message sync_codec transaction; do
+            echo "::group::$target"
+            cargo "+$FUZZ_NIGHTLY" fuzz run --sanitizer none "$target" -- \
+              -max_total_time=60 -rss_limit_mb=2048 -timeout=10 -print_final_stats=1
+            echo "::endgroup::"
+          done
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore

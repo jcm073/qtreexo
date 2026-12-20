@@ -119,3 +119,11 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Métricas Prometheus / `tracing` estruturado + OpenTelemetry APM (`OTLP/gRPC Zstd`) + rate limiting e autenticação Bearer opcional nas APIs REST/gRPC
 - [x] Pipeline CI/CD GitHub Actions (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo bench --no-run`, `cargo audit` diário)
 - [x] Empacotamento Docker (multi-stage, não-root) / Systemd (unit template endurecida) e testnet multi-nó (1 Bridge + 4 Validadores BFT via `docker compose`, `smoke.sh --crash` no CI) + rediscagem periódica de `--bootstrap-peer` e shutdown gracioso em `SIGTERM`
+
+## Etapa 7 — Validação Integrada, Fuzzing & Release
+- [x] Fuzzing contínuo (`cargo-fuzz` / libFuzzer, crate isolado em nightly) das superfícies de rede que recebem bytes arbitrários de peers: `decode_wire_message` (zstd + `postcard`), desempacotamento `WireMessage::Traced`, codec unicast `/qtreexo/sync/1.0.0` e `Transaction::deserialize`, com corpus semente válido (`examples/fuzz_seeds.rs`), oráculos de *roundtrip* e rodada de 60 s/alvo no CI
+- [ ] Testnet com Bitcoin L1 regtest (`bitcoind` + Esplora) e `--zk-prover`: `smoke.sh` validando Peg-In `QPI1`, âncoras Taproot `QTRX`/`QTRZ` e provas de época ZK-STARK em ambiente multi-nó
+- [ ] Pipeline de release: tags versionadas, imagem publicada (GHCR) multi-arch (`amd64`/`arm64`) assinada com `cosign` + SBOM, e versão única entre `Cargo.toml` e `--version`
+- [ ] Rotação do comitê BFT on-chain (entrada/saída de validadores e troca de chaves sem nova cadeia)
+- [ ] Transporte P2P pós-quântico (handshake híbrido X25519 + `ML-KEM-768`)
+- [ ] Descoberta de peers em WAN (Kademlia + multiaddrs DNS)
