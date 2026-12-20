@@ -122,8 +122,9 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 
 ## Etapa 7 — Validação Integrada, Fuzzing & Release
 - [x] Fuzzing contínuo (`cargo-fuzz` / libFuzzer, crate isolado em nightly) das superfícies de rede que recebem bytes arbitrários de peers: `decode_wire_message` (zstd + `postcard`), desempacotamento `WireMessage::Traced`, codec unicast `/qtreexo/sync/1.0.0` e `Transaction::deserialize`, com corpus semente válido (`examples/fuzz_seeds.rs`), oráculos de *roundtrip* e rodada de 60 s/alvo no CI
-- [ ] Testnet com Bitcoin L1 regtest (`bitcoind` + Esplora) e `--zk-prover`: `smoke.sh` validando Peg-In `QPI1`, âncoras Taproot `QTRX`/`QTRZ` e provas de época ZK-STARK em ambiente multi-nó
+- [x] Testnet com Bitcoin L1 regtest (overlay `docker-compose.l1.yml`: Bitcoin Core v32.1 + Esplora `mempool/electrs` fixados por digest, RPC só por cookie) e `--zk-prover`: `smoke-l1.sh --pegin` validando Peg-In `QPI1` (6 confirmações), âncoras Taproot `QTRX`/`QTRZ` confirmadas na L1 e provas de época ZK-STARK em 5 nós, no CI (job `testnet-l1`); validadores *stateless* recebem blocos candidatos do Bridge (`--block-builder-peer`, desempate por taxas) com guardas anti-censura de Peg-In (snapshot L1 não-bloqueante, voto nil com evidência positiva, janela L1 congelada no fallback)
 - [ ] Pipeline de release: tags versionadas, imagem publicada (GHCR) multi-arch (`amd64`/`arm64`) assinada com `cosign` + SBOM, e versão única entre `Cargo.toml` e `--version`
 - [ ] Rotação do comitê BFT on-chain (entrada/saída de validadores e troca de chaves sem nova cadeia)
 - [ ] Transporte P2P pós-quântico (handshake híbrido X25519 + `ML-KEM-768`)
-- [ ] Descoberta de peers em WAN (Kademlia + multiaddrs DNS)
+- [ ] mDNS opt-in (`--mdns`, desligado por padrão) e `--chain-id` nos tópicos/protocolos P2P (isolamento entre redes) — fases 0–1 de [P2P_DISCOVERY.md](P2P_DISCOVERY.md)
+- [ ] Descoberta de peers em WAN: `identify` + `kad` (server no Bridge/full nodes, client nos validadores) + `connection_limits`, depois `autonat` e seeds `dnsaddr` — fases 2–4 de [P2P_DISCOVERY.md](P2P_DISCOVERY.md)

@@ -138,6 +138,45 @@ jobs:
         working-directory: deploy/testnet
         run: docker compose down -v
 
+  testnet-l1:
+    name: docker testnet e2e + Bitcoin L1 regtest (anchors QTRX/QTRZ + peg-in)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.l1.yml
+    steps:
+      # This repository uses SHA-256 object format; actions/checkout only
+      # initialises SHA-1 repos ("couldn't find remote ref <64-hex>").
+      - name: Checkout (SHA-256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 --no-tags origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}" || { echo "HEAD $(git rev-parse HEAD) != ${GITHUB_SHA}"; exit 1; }
+      - name: Build image
+        run: docker build -t qtreexo:local .
+      - name: Generate committee + L1 regtest keys
+        run: ./deploy/testnet/gen-keys.sh
+      - name: Start testnet + bitcoind + Esplora + L1 miner
+        working-directory: deploy/testnet
+        run: docker compose up -d --no-build --wait --wait-timeout 240
+      - name: Smoke test (L1 tip, QTRX/QTRZ anchors, ZK epoch proof, QPI1 peg-in)
+        working-directory: deploy/testnet
+        env:
+          TIMEOUT_SECS: "420"
+        run: ./smoke-l1.sh --pegin
+      - name: Node + L1 logs
+        if: failure()
+        working-directory: deploy/testnet
+        run: docker compose logs --no-color --tail 300
+      - name: Tear down
+        if: always()
+        working-directory: deploy/testnet
+        run: docker compose down -v
+
   fuzz:
     # Test tooling only: nightly is confined to the isolated `fuzz/` crate; every
     # production build above stays on stable.

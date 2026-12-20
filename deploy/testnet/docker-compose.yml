@@ -1,5 +1,7 @@
 # Qtreexo local testnet: 1 Bridge (full state, non-voting) + 4 stateless BFT Validators
-# (committee of 4, quorum 3 => tolerates 1 crashed/byzantine validator).
+# (committee of 4, quorum 3 => tolerates 1 crashed/byzantine validator). The Bridge is the
+# validators' only trusted block builder (pinned by PeerId): proposers fetch candidate
+# blocks with user transactions and matured L1 Peg-Ins from it.
 #
 #   ./gen-keys.sh && docker compose up -d --build && ./smoke.sh
 #
@@ -38,7 +40,7 @@ services:
       - start
       - --mode=bridge
       - --db-path=/data/qtreexo.redb
-      - --p2p-key=/data/p2p.key
+      - --p2p-key=/keys/bridge-p2p.key
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
       - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
       - --bootstrap-peer=/ip4/172.28.0.11/tcp/9001
@@ -55,6 +57,7 @@ services:
       - --committee-pk=${COMMITTEE_PK_3:?run ./gen-keys.sh first}
     volumes:
       - ./data/bridge:/data
+      - ./keys/bridge-p2p.key:/keys/bridge-p2p.key:ro
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:50051:50051"
@@ -75,6 +78,7 @@ services:
       - --validator-index=0
       - --validator-wallet=/keys/validator-0.key
       - --reward-to=${VALIDATOR_PKH_0:?run ./gen-keys.sh first}
+      - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/data/p2p.key
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
@@ -110,6 +114,7 @@ services:
       - --validator-index=1
       - --validator-wallet=/keys/validator-1.key
       - --reward-to=${VALIDATOR_PKH_1:?run ./gen-keys.sh first}
+      - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/data/p2p.key
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
@@ -145,6 +150,7 @@ services:
       - --validator-index=2
       - --validator-wallet=/keys/validator-2.key
       - --reward-to=${VALIDATOR_PKH_2:?run ./gen-keys.sh first}
+      - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/data/p2p.key
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
@@ -180,6 +186,7 @@ services:
       - --validator-index=3
       - --validator-wallet=/keys/validator-3.key
       - --reward-to=${VALIDATOR_PKH_3:?run ./gen-keys.sh first}
+      - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/data/p2p.key
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001

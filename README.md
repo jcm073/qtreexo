@@ -224,6 +224,40 @@ docker compose down           # dados persistem em ./data; `rm -rf data keys .en
 
 Os nós se conectam via `--bootstrap-peer` e **rediscam a cada 15 s** os pares ainda inalcançáveis, então a ordem de inicialização e reinícios não importam (sem depender de mDNS). A senha do keystore vem de `QTREEXO_VALIDATOR_PASSWORD` (não aparece em `ps`), e `SIGTERM` (`docker stop`/`systemctl stop`) executa o shutdown gracioso. O mesmo cenário roda no CI a cada push (job `testnet`).
 
+#### 6.1 Testnet com Bitcoin L1 regtest (`bitcoind` + Esplora) e `--zk-prover`
+
+O overlay [`docker-compose.l1.yml`](deploy/testnet/docker-compose.l1.yml) adiciona um Bitcoin Core v32.1 em regtest, o Esplora (`mempool/electrs`, mesma API do mempool.space) e um minerador. Todas as imagens são fixadas por digest. Os 5 nós passam a seguir o topo da L1. O Bridge ancora o estado na L1 a cada `L1_ANCHOR_INTERVAL` blocos (padrão 4): uma âncora `QTRX` comum ou, na fronteira de cada época, uma `QTRZ` com a prova ZK-STARK da época (`ZK_EPOCH_BLOCKS`, padrão 8).
+
+```bash
+docker build -t qtreexo:local .
+cd deploy/testnet
+./gen-keys.sh                 # + chave P2P do Bridge, signer de âncora e vault de Peg-In (regtest)
+docker compose -f docker-compose.yml -f docker-compose.l1.yml up -d --wait   # Esplora em 127.0.0.1:3002
+./smoke-l1.sh --pegin         # topo L1 nos 5 nós, âncoras QTRX/QTRZ confirmadas, prova de época, Peg-In QPI1
+docker compose -f docker-compose.yml -f docker-compose.l1.yml down
+```
+
+- **Minerador (`l1-miner.sh`):** cria a carteira `miner`, minera até o bloco 101 e manda 20 UTXOs ao endereço Taproot do signer de âncoras. Antes, confere que o endereço derivado pelo nó bate com o `deriveaddresses` do Bitcoin Core. Depois minera 1 bloco a cada 5 s.
+- **Peg-In (`--pegin`):** o smoke envia 0,005 BTC ao vault com um `OP_RETURN` `QPI1 || chain_id || pk_hash`. Após 6 confirmações (`MIN_L1_CONFIRMATIONS`, regra de consenso), confere que os 500000 sats foram mintados na L2.
+- **Sem senha de RPC:** o `bitcoind` usa só autenticação por cookie. O `.cookie` é novo a cada start, montado somente leitura no Esplora e no minerador, e a porta RPC não é publicada no host.
+
+**Validadores *stateless* e blocos do Bridge.** Validadores sem estado não conseguem montar blocos com Peg-Ins ou transações de usuários. Quando é a vez deles de propor, pedem um bloco candidato ao Bridge (`--block-builder-peer <PeerId do Bridge>`, obtido com `qtreexo p2p-peer-id --key <arquivo>`). O tempo de espera é `--block-builder-timeout-ms` (padrão 800 ms), limitado a 3/4 do timeout da rodada. O candidato só é aceito se:
+- o pai e a altura corretos;
+- a coinbase paga apenas ao proposer;
+- o pacote é válido;
+- nenhum Peg-In maduro da janela L1 ficou de fora.
+
+Entre vários candidatos vence o que paga **mais taxas**, e a quantidade de transações só desempata. Sem candidato aceitável, o validador propõe um bloco próprio que **não avança** a janela L1, então nenhum depósito se perde.
+
+**Sem chamadas de rede durante a rodada.** A conferência de Peg-Ins usa um snapshot do vault atualizado em background. Sem uma visão recente da L1, o bloco do Bridge é rejeitado. A consulta da altura L1 tem timeout de 500 ms e espera 5 s após uma falha. Os validadores ainda votam nulo numa proposta que omite um Peg-In maduro, mas só com evidência positiva de um snapshot recente. Assim, um proposer comprometido não consegue finalizar a omissão.
+
+Todos os parâmetros L1/ZK aceitam variáveis de ambiente `QTREEXO_*`:
+- `QTREEXO_ESPLORA_URL`, `QTREEXO_BTC_NETWORK`, `QTREEXO_L1_VAULT_ADDRESS`, `QTREEXO_L1_ANCHOR_SK`
+- `QTREEXO_L1_ANCHOR_INTERVAL`, `QTREEXO_L1_POLL_SECS`, `QTREEXO_L1_OUTPUT_MODE`
+- `QTREEXO_ZK_PROVER`, `QTREEXO_ZK_EPOCH_BLOCKS`, `QTREEXO_L1_ANCHOR_ZK_WAIT_SECS`
+
+A chave L1 fica fora do `ps` e do `--help`. Para gerar um par de chaves L1: `qtreexo l1-keygen --btc-network regtest`. Na fronteira de época, a âncora espera até `--l1-anchor-zk-wait-secs` (padrão 120) pela prova da época, para publicar `QTRZ` em vez de `QTRX`. O CI roda esse cenário a cada push (job `testnet-l1`).
+
 ### 7. Deploy em VMs com systemd
 
 Unit template endurecida em [deploy/systemd/qtreexo@.service](deploy/systemd/qtreexo@.service) (`ProtectSystem=strict`, sem capabilities, filtro de syscalls, `systemd-analyze security` ≈ 1.4) com exemplos [`bridge.env.example`](deploy/systemd/bridge.env.example) e [`validator.env.example`](deploy/systemd/validator.env.example):
@@ -302,7 +336,7 @@ grpcurl -plaintext 127.0.0.1:50051 qtreexo.v1.QtreexoNode/GetStatus
 # Lint estrito (zero warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Suíte completa: testes unitários, BFT distribuído (TCP e QUIC-v1), Dual-Stack, MAST/BIP-360, L1/Taproot/Esplora, gRPC, OpenTelemetry/ApiGuard, ZK-STARK (Plonky3 bloco + época Merkle) e proptest (55 testes)
+# Suíte completa: testes unitários, BFT distribuído (TCP e QUIC-v1), Dual-Stack, MAST/BIP-360, L1/Taproot/Esplora, gRPC, OpenTelemetry/ApiGuard, ZK-STARK (Plonky3 bloco + época Merkle), builders de bloco do Bridge, guardas anti-censura de Peg-In e proptest (68 testes)
 cargo test
 
 # Auditoria contínua de vulnerabilidades (RustSec)
@@ -321,5 +355,12 @@ cargo +nightly fuzz run --sanitizer none wire_message -- -max_total_time=300
 
 No CI, o job `fuzz` roda cada alvo por 60 s (nightly fixada) e publica os *crashes* como artefato.
 
+### Testes ponta a ponta em Docker
+
+No CI, a cada push:
+- **`testnet`:** `smoke.sh --crash`, com consenso BFT, queda de um validador e catch-up.
+- **`testnet-l1`:** `smoke-l1.sh --pegin`, com Bitcoin L1 regtest, âncoras `QTRX`/`QTRZ`, prova de época ZK e Peg-In `QPI1`.
+
+Veja as [seções 6 e 6.1](#6-testnet-multi-nó-com-docker-1-bridge--4-validadores-bft).
 
 Para acompanhar o progresso completo, topologia, arquitetura ZK-STARK e licença, consulte [ROADMAP.MD](ROADMAP.MD), [TOPOLOGY.md](TOPOLOGY.md), [ZK_STARK_GUIDE.md](ZK_STARK_GUIDE.md) e [license.md](license.md).

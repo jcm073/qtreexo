@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Generates the 4 BFT validator keystores (ML-DSA-65, Argon2id + ChaCha20-Poly1305)
-# and the `.env` consumed by docker-compose.yml.
+# Generates the 4 BFT validator keystores (ML-DSA-65, Argon2id + ChaCha20-Poly1305),
+# the Bitcoin L1 regtest keys (anchor signer + Peg-In vault, for docker-compose.l1.yml)
+# and the `.env` consumed by docker compose.
 #
 #   ./gen-keys.sh            # refuses to overwrite existing keys
 #   ./gen-keys.sh --force    # regenerate (a NEW committee => wipe ./data too)
@@ -76,6 +77,38 @@ for i in $(seq 0 $((VALIDATORS - 1))); do
   echo "validator-$i: pk_hash=$pkh"
 done
 
+# The Bridge's libp2p identity is generated up front so validators can pin it as their
+# only trusted block builder (`--block-builder-peer`).
+rm -f "$KEYS/bridge-p2p.key"
+bridge_peer_id="$(run p2p-peer-id --key "$KEY_DIR/bridge-p2p.key")"
+if [[ ! "$bridge_peer_id" =~ ^12D3KooW[1-9A-HJ-NP-Za-km-z]+$ ]]; then
+  echo "error: could not parse p2p-peer-id output" >&2
+  exit 1
+fi
+echo "BRIDGE_PEER_ID=$bridge_peer_id" >> "$ENV_FILE.tmp"
+echo "bridge:      peer_id=$bridge_peer_id"
+
+# Bitcoin L1 regtest material for docker-compose.l1.yml (unused by the base testnet).
+# `l1-keygen` prints {"secret_key_hex","x_only_pubkey_hex","p2tr_address",...} on one line.
+json_field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" <<<"$2"; }
+anchor="$(run l1-keygen --btc-network regtest)"
+vault="$(run l1-keygen --btc-network regtest)"
+for f in secret_key_hex x_only_pubkey_hex p2tr_address; do
+  if [[ -z "$(json_field "$f" "$anchor")" || -z "$(json_field "$f" "$vault")" ]]; then
+    echo "error: could not parse l1-keygen output ($f)" >&2
+    exit 1
+  fi
+done
+{
+  echo "L1_ANCHOR_SK=$(json_field secret_key_hex "$anchor")"
+  echo "L1_ANCHOR_XONLY=$(json_field x_only_pubkey_hex "$anchor")"
+  echo "L1_ANCHOR_ADDRESS=$(json_field p2tr_address "$anchor")"
+  echo "L1_VAULT_SK=$(json_field secret_key_hex "$vault")"
+  echo "L1_VAULT_ADDRESS=$(json_field p2tr_address "$vault")"
+} >> "$ENV_FILE.tmp"
+echo "l1 anchor: $(json_field p2tr_address "$anchor")"
+echo "l1 vault:  $(json_field p2tr_address "$vault")"
+
 mv "$ENV_FILE.tmp" "$ENV_FILE"
-mkdir -p "$HERE/data"/{bridge,validator-0,validator-1,validator-2,validator-3}
+mkdir -p "$HERE/data"/{bridge,validator-0,validator-1,validator-2,validator-3,bitcoind,esplora}
 echo "wrote $ENV_FILE and $KEYS/validator-{0..$((VALIDATORS - 1))}.key"
