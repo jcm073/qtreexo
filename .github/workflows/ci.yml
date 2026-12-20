@@ -185,6 +185,9 @@ jobs:
     timeout-minutes: 45
     env:
       FUZZ_NIGHTLY: nightly-2026-12-18
+      # The prebuilt cargo-fuzz binary is a musl build and defaults `--target` to its own
+      # triple, which the minimal nightly has no std for; build for the runner's gnu host.
+      FUZZ_TARGET: x86_64-unknown-linux-gnu
     steps:
       # This repository uses SHA-256 object format; actions/checkout only
       # initialises SHA-1 repos ("couldn't find remote ref <64-hex>").
@@ -211,12 +214,12 @@ jobs:
       - name: Generate seed corpus (stable)
         run: cargo run --locked --example fuzz_seeds
       - name: Build fuzz targets
-        run: cargo "+$FUZZ_NIGHTLY" fuzz build --sanitizer none
+        run: cargo "+$FUZZ_NIGHTLY" fuzz build --sanitizer none --target "$FUZZ_TARGET"
       - name: Fuzz
         run: |
           for target in wire_message sync_codec transaction; do
             echo "::group::$target"
-            cargo "+$FUZZ_NIGHTLY" fuzz run --sanitizer none "$target" -- \
+            cargo "+$FUZZ_NIGHTLY" fuzz run --sanitizer none --target "$FUZZ_TARGET" "$target" -- \
               -max_total_time=60 -rss_limit_mb=2048 -timeout=10 -print_final_stats=1
             echo "::endgroup::"
           done
