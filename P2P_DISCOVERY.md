@@ -1,6 +1,6 @@
 # Estudo: descoberta de peers em WAN (Kademlia)
 
-Status: **fases 0–2 implementadas** (mDNS opt-in, `--chain-id` nos nomes P2P e endurecimento para peers desconhecidos, §5); fases 3–4 continuam como proposta de desenho, revisada contra o código atual e a API do libp2p 0.57.1 (`libp2p-identify` 0.48, `libp2p-kad` 0.49). Corresponde ao item "Descoberta de peers em WAN" da Etapa 7 do [ROADMAP](ROADMAP.MD).
+Status: **fases 0–3 implementadas** (mDNS opt-in, `--chain-id` nos nomes P2P, endurecimento para peers desconhecidos §5 e descoberta via Kademlia §6); a fase 4 continua como proposta de desenho, revisada contra o código atual e a API do libp2p 0.57.1 (`libp2p-identify` 0.48, `libp2p-kad` 0.49). Corresponde ao item "Descoberta de peers em WAN" da Etapa 7 do [ROADMAP](ROADMAP.MD).
 
 ## 1. Problema
 
@@ -9,7 +9,7 @@ Hoje um nó só conhece os peers que recebe via `--bootstrap-peer`. Eles são re
 - **Comitê BFT:** como é fixo e conhecido, a lista estática é o comportamento desejado.
 - **Rede pública:** cada full node ou observador fica preso à sua lista. Se todos os bootstraps caírem ou forem maliciosos, o nó fica isolado ou eclipsado, e a malha do gossipsub fica pequena e frágil.
 
-Estado do `BlockchainBehaviour` (libp2p 0.57.1), após as fases 0–2:
+Estado do `BlockchainBehaviour` (libp2p 0.57.1), após as fases 0–3:
 
 | Componente | Presente | Observação |
 |---|---|---|
@@ -19,7 +19,8 @@ Estado do `BlockchainBehaviour` (libp2p 0.57.1), após as fases 0–2:
 | `identify` | sim (fase 2) | `protocol_version` `qtreexo/<chain_id_hex>/1.0.0`; peers de outra rede são desconectados |
 | `connection_limits` | sim (fase 2) | 32 entradas, 16 pendentes, 2 por peer |
 | `allow_block_list` | opt-in (`--p2p-allow-peer`, `Toggle`) | nos validadores: só comitê + Bridge |
-| `kad` / `autonat` | não | features `kad`, `autonat`, `dns` disponíveis no libp2p 0.57.1 |
+| `kad` | `Toggle` (fase 3, `--kad`) | `/qtreexo/<chain_id_hex>/kad/1.0.0`; padrão `auto` no Bridge, `off` nos validadores |
+| `autonat` / `dns` | não | fase 4 |
 
 ### 1.1 Pressupostos que não valiam numa rede pública (resolvidos na fase 2, §5)
 
@@ -87,11 +88,11 @@ Validadores não devem se expor ao DHT público, porque isso reduz a superfície
 ### 2.7 Métricas
 Eventos de descoberta e rejeição reaproveitam o contador existente `qtreexo_p2p_messages_total{direction,protocol,kind}` em vez de criar métricas novas:
 - já emitidos (fases 0–2): `protocol="mdns", kind="discovered"|"expired"`; `protocol="identify", kind="received"|"chain_mismatch"`; `protocol="sync_unicast", kind="rate_limited"|"build_candidate_denied"`;
-- fase 3: `protocol="kad"`, mais os gauges/contadores próprios `qtreexo_p2p_kad_routing_table_peers`, `qtreexo_p2p_kad_queries_total{kind,result}` e `qtreexo_p2p_dial_attempts_total{result}`.
+- fase 3: `protocol="kad", kind="routing_updated"|"query_ok"|"query_err"` (entrada) e `kind="dial"|"dial_error"|"random_walk"` (saída), mais o gauge `qtreexo_p2p_kad_routing_table_peers`.
 
 Conexões recusadas por `connection_limits` ou pela allowlist são negadas dentro do libp2p (`IncomingConnectionError` / `ConnectionDenied`) e hoje só aparecem no log.
 
-## 3. Plano de testes (para a implementação)
+## 3. Plano de testes (cumprido nas fases 2–3; ver §5 e §6)
 1. **Convergência:** 15 nós em processo; cada um conhece só 1 bootstrap, em cadeia. Todos devem atingir pelo menos 4 peers e receber um bloco publicado em qualquer ponta.
 2. **Isolamento:** gossip e sync entre chain ids diferentes já são cobertos. Falta: dois grupos com chain ids diferentes, compartilhando um bootstrap, nunca trocam peers pelo Kademlia, e a conexão estrangeira é fechada após o identify.
 3. **Validador:** com kad desligado, não aparece na tabela de roteamento dos outros nós; conexão de entrada de PeerId fora da allowlist é fechada.
@@ -105,7 +106,7 @@ Conexões recusadas por `connection_limits` ou pela allowlist são negadas dentr
 | 0 ✅ | `--mdns` opt-in (`Toggle`); métricas `mdns` do Marco 3C só são emitidas com a flag | pequeno |
 | 1 ✅ | `--chain-id` e chain id em tópicos e protocolos (quebra a compatibilidade de rede: requer nova testnet) | pequeno a médio |
 | 2 ✅ | Endurecimento para peers desconhecidos (§1.1): `identify` com `protocol_version` escopado e desconexão de outra rede; `connection_limits`; allowlist de PeerIds nos validadores; `BuildCandidate` só para o comitê; limite de taxa no sync; explicit peers só para bootstraps/comitê | médio |
-| 3 | `kad` (server/client), `--p2p-external-addr`, bootstrap periódico, discagem até o alvo, pontuação de peers do gossipsub, métricas e testes 1–4 | médio a grande |
+| 3 ✅ | `kad` (server/client), `--p2p-external-addr`, bootstrap periódico, discagem até o alvo, pontuação de peers do gossipsub, métricas e testes 1–4 | médio a grande |
 | 4 | `autonat` (endereço externo automático) e seeds DNS (`dnsaddr`) | médio |
 
 As fases 0 e 1 foram feitas primeiro por serem baratas e corrigirem problemas reais já observados (mistura de redes). A fase 2 é pré-requisito de segurança para qualquer nó aceitar peers fora do comitê, com ou sem Kademlia: o `BuildCandidate` aberto e a falta de limite no sync já são exploráveis hoje por qualquer um que alcance a porta P2P do Bridge. A fase 3 vem quando houver full nodes públicos fora do comitê.
@@ -123,4 +124,28 @@ As fases 0 e 1 foram feitas primeiro por serem baratas e corrigirem problemas re
 
 Testes: `different_chain_ids_are_disconnected_and_never_exchange_blocks`, `allowlist_and_inbound_limit_reject_extra_peers`, `build_candidate_is_served_only_to_block_builder_clients` e o teste de unidade do limitador de taxa. A testnet Docker passa a gerar as identidades P2P de todos os nós (`gen-keys.sh`) e usa `--p2p-allow-peer` nos validadores e `--block-builder-client` no Bridge.
 
-Pendências conhecidas para a fase 3: conexões recusadas por limite/allowlist não têm métrica própria; um bootstrap de outra rede é rediscado a cada 15 s e desconectado de novo após o identify (inofensivo, mas gera ruído no log).
+Pendências conhecidas: conexões recusadas por limite/allowlist não têm métrica própria; um bootstrap de outra rede é rediscado a cada 15 s e desconectado de novo após o identify (inofensivo, mas gera ruído no log).
+
+## 6. Fase 3 implementada
+
+| Item | Implementação | Diferença em relação ao desenho |
+|---|---|---|
+| Kademlia | `Toggle<kad::Behaviour<MemoryStore>>` em `/qtreexo/<chain_id_hex>/kad/1.0.0` (`kad_protocol`), `--kad off\|client\|server\|auto` (env `QTREEXO_KAD`); padrão `auto` no Bridge e `off` nos validadores | `StoreInserts::FilterBoth`: registros enviados por outros peers nunca são guardados (o DHT só serve para descoberta) |
+| Endereço externo | `--p2p-external-addr` (repetível) → `swarm.add_external_address`; com endereço confirmado o modo `auto` vira server | — |
+| Alimentação da tabela | bootstraps com `/p2p/<PeerId>` na partida (seguido de `bootstrap()`); `listen_addrs` do identify de peers da mesma rede que anunciam o protocolo kad | — |
+| Filtro de endereços | `is_acceptable_peer_addr`: em WAN só IPs roteáveis ou DNS (descarta privados, loopback, link-local, CGNAT 100.64/10, documentação, ULA/link-local IPv6); `--p2p-allow-private-addrs` aceita todos (LAN, Docker, testes) | — |
+| Bootstrap periódico | `set_periodic_bootstrap_interval(5 min)` do próprio libp2p-kad | o desenho previa um timer próprio |
+| Discagem até o alvo | a cada 10 s (`discovery_interval`), disca peers da tabela até 8 de saída (`target_outbound_peers`), com no máximo um por prefixo IPv4 /16 em modo WAN; tabela insuficiente → `get_closest_peers(PeerId aleatório)` | — |
+| Bootstraps como âncoras | com kad ligado, todo bootstrap sem conexão de saída é rediscado, mesmo que o nó já tenha muitos peers | — |
+| Pontuação de peers do gossipsub | `with_peer_score` com os parâmetros padrão: penaliza mais de 10 peers no mesmo IP (Sybil barato) e promessas de gossip quebradas; loopback vai para a whitelist com `--p2p-allow-private-addrs` | **sem parâmetros por tópico**: P2–P4 dependem de o nó reportar a validação de cada mensagem (`validate_messages` + `report_message_validation_result`), o que o código ainda não faz |
+| Métricas | `protocol="kad"` no `qtreexo_p2p_messages_total` e o gauge `qtreexo_p2p_kad_routing_table_peers` | sem contadores dedicados de consultas/discagens |
+
+Testes (`tests/kad_discovery_tests.rs`):
+- 15 nós em cadeia, cada um conhecendo só o anterior, chegam a ≥4 peers cada, e um bloco do nó 0 chega ao nó 14. Com o kad desligado, o mesmo teste falha (1–2 peers por nó), o que confirma que a convergência vem do Kademlia.
+- Nós em modo client ou com kad desligado não entram na tabela de ninguém; os servers se encontram pelo DHT.
+- Um server de outra rede que entra por um nó desta rede é desconectado e nunca aparece nas tabelas.
+- Protocolo, parsing do `--kad` e filtro de endereços WAN/LAN.
+
+Próximos passos:
+- **Fase 4:** `autonat` (confirma o endereço externo sem `--p2p-external-addr`) e seeds `dnsaddr`.
+- **Pontuação por tópico:** validar as mensagens de gossip antes de repassá-las (`validate_messages`) e reportar o resultado, para ativar P2–P4 e punir quem propaga blocos/transações inválidos.

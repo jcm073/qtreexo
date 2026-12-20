@@ -11,7 +11,7 @@ use crate::domain::model::{
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, allow_block_list, connection_limits,
     futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt},
-    gossipsub, identify, identity, mdns,
+    gossipsub, identify, identity, kad, mdns,
     multiaddr::Protocol,
     noise,
     request_response::{self, OutboundRequestId, ProtocolSupport},
@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -55,6 +55,87 @@ pub fn sync_protocol(chain_id: u32) -> StreamProtocol {
 /// peers announcing anything else are disconnected right after the identify exchange.
 pub fn identify_protocol_version(chain_id: u32) -> String {
     format!("qtreexo/{chain_id:08x}/1.0.0")
+}
+
+/// Kademlia protocol name scoped by chain id: `/qtreexo/<chain_id_hex>/kad/1.0.0`. Nodes of
+/// another network never negotiate it, so they never enter the routing table.
+pub fn kad_protocol(chain_id: u32) -> StreamProtocol {
+    StreamProtocol::try_from_owned(format!("/qtreexo/{chain_id:08x}/kad/1.0.0"))
+        .expect("protocol name starts with '/'")
+}
+
+/// Kademlia participation of a node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KadMode {
+    /// No DHT at all (BFT validators: fixed committee list, not exposed to the public DHT).
+    #[default]
+    Off,
+    /// Queries the DHT to discover peers but never answers nor advertises itself.
+    Client,
+    /// Answers DHT queries and is advertised to others (reachable Bridge / full nodes).
+    Server,
+    /// Client until the node has a confirmed external address (`--p2p-external-addr`), then server.
+    Auto,
+}
+
+impl std::str::FromStr for KadMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "client" => Ok(Self::Client),
+            "server" => Ok(Self::Server),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "invalid kad mode '{other}' (off|client|server|auto)"
+            )),
+        }
+    }
+}
+
+/// Default number of outbound peers a Kademlia-enabled node dials up to.
+pub const DEFAULT_TARGET_OUTBOUND_PEERS: usize = 8;
+/// Default interval at which a Kademlia-enabled node tops up its outbound peers.
+pub const DEFAULT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(10);
+/// Interval of Kademlia's own periodic `bootstrap()` (random walk refreshing the table).
+const KAD_BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Whether `addr` may be stored in the routing table / dialed. In WAN mode only globally
+/// routable IPs (or DNS names) are accepted, so peers cannot poison the table with private,
+/// loopback or link-local addresses; `allow_private` (LAN, tests, Docker) accepts them too.
+pub fn is_acceptable_peer_addr(addr: &Multiaddr, allow_private: bool) -> bool {
+    match addr.iter().next() {
+        Some(Protocol::Ip4(ip)) => {
+            !ip.is_unspecified()
+                && !ip.is_broadcast()
+                && (allow_private
+                    || !(ip.is_private()
+                        || ip.is_loopback()
+                        || ip.is_link_local()
+                        || ip.is_documentation()
+                        || ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64))
+        }
+        Some(Protocol::Ip6(ip)) => {
+            let seg0 = ip.segments()[0];
+            !ip.is_unspecified()
+                && (allow_private
+                    || !(ip.is_loopback()
+                        || (seg0 & 0xfe00) == 0xfc00
+                        || (seg0 & 0xffc0) == 0xfe80))
+        }
+        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_)) => {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// IPv4 /16 prefix of a dialed address, used to spread outbound peers across networks.
+fn ipv4_slash16(addr: &Multiaddr) -> Option<[u8; 2]> {
+    match addr.iter().next() {
+        Some(Protocol::Ip4(ip)) => Some([ip.octets()[0], ip.octets()[1]]),
+        _ => None,
+    }
 }
 
 /// Default cap on established inbound connections.
@@ -327,7 +408,7 @@ mod behaviour {
     #![allow(unreachable_code)]
     use super::SyncCodec;
     use libp2p::{
-        allow_block_list, connection_limits, gossipsub, identify, mdns, request_response,
+        allow_block_list, connection_limits, gossipsub, identify, kad, mdns, request_response,
         swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
     };
 
@@ -339,6 +420,8 @@ mod behaviour {
         pub allowlist: Toggle<allow_block_list::Behaviour<allow_block_list::AllowedPeers>>,
         /// Chain-scoped `protocol_version` exchange; foreign-network peers are dropped.
         pub identify: identify::Behaviour,
+        /// Chain-scoped Kademlia DHT used only for peer discovery (`KadMode`).
+        pub kad: Toggle<kad::Behaviour<kad::store::MemoryStore>>,
         pub gossipsub: gossipsub::Behaviour,
         /// LAN-only multicast discovery; disabled unless `P2pConfig::enable_mdns` (`--mdns`).
         pub mdns: Toggle<mdns::tokio::Behaviour>,
@@ -443,6 +526,18 @@ pub struct P2pConfig {
     /// Sustained `GetBlocks`/`GetBlockTxs` requests served per peer per second
     /// (`0` = unlimited); excess requests get an empty answer.
     pub sync_rate_limit_per_sec: u32,
+    /// Kademlia peer discovery mode (`Off` by default).
+    pub kad_mode: KadMode,
+    /// Publicly reachable addresses of this node (`--p2p-external-addr`); confirmed external
+    /// addresses switch `KadMode::Auto` to server and are what peers learn via identify.
+    pub external_addrs: Vec<Multiaddr>,
+    /// Accept private / loopback / link-local peer addresses in the routing table and the IP
+    /// colocation score (LAN, Docker and tests). Off for WAN nodes.
+    pub allow_private_addrs: bool,
+    /// Outbound peers a Kademlia-enabled node dials up to.
+    pub target_outbound_peers: usize,
+    /// How often a Kademlia-enabled node tops up its outbound peers from the routing table.
+    pub discovery_interval: Duration,
 }
 
 /// Default interval between bootstrap re-dial attempts.
@@ -475,12 +570,18 @@ impl Default for P2pConfig {
             max_inbound_connections: DEFAULT_MAX_INBOUND_CONNECTIONS,
             max_connections_per_peer: DEFAULT_MAX_CONNECTIONS_PER_PEER,
             sync_rate_limit_per_sec: DEFAULT_SYNC_RATE_LIMIT_PER_SEC,
+            kad_mode: KadMode::Off,
+            external_addrs: Vec::new(),
+            allow_private_addrs: false,
+            target_outbound_peers: DEFAULT_TARGET_OUTBOUND_PEERS,
+            discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
         }
     }
 }
 
 enum P2pControl {
     Dial(Multiaddr),
+    KadPeers(oneshot::Sender<Vec<PeerId>>),
     RequestSync {
         from_height: u64,
         max_blocks: u32,
@@ -574,6 +675,15 @@ pub struct P2pHandle {
 impl P2pHandle {
     pub fn listen_addrs(&self) -> Vec<Multiaddr> {
         self.listen_addrs_rx.borrow().clone()
+    }
+
+    /// PeerIds currently in the Kademlia routing table (empty when kad is off).
+    pub async fn kad_routing_table(&self) -> Vec<PeerId> {
+        let (tx, rx) = oneshot::channel();
+        if self.ctrl_tx.send(P2pControl::KadPeers(tx)).await.is_err() {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
     }
 
     /// L2 chain id this handle scopes its topics and sync protocol with.
@@ -811,11 +921,26 @@ fn build_swarm_with_metrics(
                 .build()
                 .map_err(std::io::Error::other)?;
 
-            let gossipsub = gossipsub::Behaviour::new(
+            let mut gossipsub = gossipsub::Behaviour::new(
                 gossipsub::MessageAuthenticity::Signed(key.clone()),
                 gossipsub_config,
             )
             .map_err(std::io::Error::other)?;
+            // Peer scoring: penalises many peers behind one IP (cheap Sybil) and broken gossip
+            // promises. Explicit (trusted) peers bypass it. Loopback is whitelisted when private
+            // addresses are allowed, since every in-process / single-host node shares it.
+            let mut score_params = gossipsub::PeerScoreParams::default();
+            if config.allow_private_addrs {
+                score_params
+                    .ip_colocation_factor_whitelist
+                    .extend([std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST)]);
+                score_params
+                    .ip_colocation_factor_whitelist
+                    .extend([std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST)]);
+            }
+            gossipsub
+                .with_peer_score(score_params, gossipsub::PeerScoreThresholds::default())
+                .map_err(std::io::Error::other)?;
 
             let mdns = Toggle::from(
                 enable_mdns
@@ -850,6 +975,22 @@ fn build_swarm_with_metrics(
                 list
             }));
 
+            let kad = Toggle::from((config.kad_mode != KadMode::Off).then(|| {
+                let local = key.public().to_peer_id();
+                let mut cfg = kad::Config::new(kad_protocol(chain_id));
+                cfg.set_periodic_bootstrap_interval(Some(KAD_BOOTSTRAP_INTERVAL));
+                // Discovery only: never store records other peers push to us.
+                cfg.set_record_filtering(kad::StoreInserts::FilterBoth);
+                let mut behaviour =
+                    kad::Behaviour::with_config(local, kad::store::MemoryStore::new(local), cfg);
+                behaviour.set_mode(match config.kad_mode {
+                    KadMode::Client => Some(kad::Mode::Client),
+                    KadMode::Server => Some(kad::Mode::Server),
+                    KadMode::Auto | KadMode::Off => None,
+                });
+                behaviour
+            }));
+
             let identify = identify::Behaviour::new(
                 identify::Config::new(identify_protocol_version(chain_id), key.public())
                     .with_agent_version(format!("qtreexo/{}", env!("CARGO_PKG_VERSION"))),
@@ -859,6 +1000,7 @@ fn build_swarm_with_metrics(
                 limits,
                 allowlist,
                 identify,
+                kad,
                 gossipsub,
                 mdns,
                 sync,
@@ -939,6 +1081,34 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
     let local_sync_protocol = sync_protocol(chain_id);
     let local_identify_version = identify_protocol_version(chain_id);
     let mut sync_limiter = SyncRateLimiter::new(config.sync_rate_limit_per_sec);
+    let kad_enabled = config.kad_mode != KadMode::Off;
+    let local_kad_protocol = kad_protocol(chain_id);
+    let allow_private_addrs = config.allow_private_addrs;
+    let target_outbound_peers = config.target_outbound_peers;
+    for addr in &config.external_addrs {
+        swarm.add_external_address(addr.clone());
+    }
+    if let Some(kad) = swarm.behaviour_mut().kad.as_mut() {
+        let mut seeded = false;
+        for addr in &config.bootstrap_peers {
+            if let Some(Protocol::P2p(peer)) = addr.iter().last() {
+                kad.add_address(&peer, without_p2p_suffix(addr));
+                seeded = true;
+            }
+        }
+        if seeded {
+            let _ = kad.bootstrap();
+        }
+    }
+    let discovery_interval = config.discovery_interval.max(Duration::from_millis(100));
+    let mut discovery = kad_enabled.then(|| {
+        let mut iv = tokio::time::interval_at(
+            tokio::time::Instant::now() + discovery_interval,
+            discovery_interval,
+        );
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        iv
+    });
     for peer_addr in config.bootstrap_peers {
         let _ = swarm.dial(peer_addr);
     }
@@ -968,6 +1138,8 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         // Outbound connections by dialed address (sans `/p2p`), to know which bootstrap
         // entries are currently reachable.
         let mut outbound_addrs: HashMap<ConnectionId, Multiaddr> = HashMap::new();
+        // Outbound connections by remote peer, for the Kademlia outbound target.
+        let mut outbound_peers: HashMap<ConnectionId, PeerId> = HashMap::new();
         let mut pending_sync: HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)> =
             HashMap::new();
         // Outstanding `BuildCandidate` requests -> the caller's collector channel.
@@ -980,6 +1152,9 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
             clients: builder_clients,
         };
         metrics.set_p2p_transport_connections(0, 0);
+        if kad_enabled {
+            metrics.set_p2p_kad_routing_table_peers(0);
+        }
 
         loop {
             tokio::select! {
@@ -996,7 +1171,9 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    if connected_peers.len() < bootstrap_peers.len() {
+                    // With kad the peer count says nothing about the bootstraps, which stay
+                    // outbound trust anchors: re-dial any of them without an outbound link.
+                    if kad_enabled || connected_peers.len() < bootstrap_peers.len() {
                         for addr in &bootstrap_peers {
                             if !outbound_addrs.values().any(|a| a == addr) {
                                 tracing::debug!(%addr, "Re-dialing bootstrap peer");
@@ -1004,6 +1181,24 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                             }
                         }
                     }
+                }
+                _ = async {
+                    match discovery.as_mut() {
+                        Some(iv) => {
+                            iv.tick().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    top_up_outbound_peers(
+                        &mut swarm,
+                        &connected_peers,
+                        &outbound_peers,
+                        &outbound_addrs,
+                        target_outbound_peers,
+                        allow_private_addrs,
+                        &metrics,
+                    );
                 }
                 Some((channel, response)) = candidate_resp_rx.recv() => {
                     let resp_kind = sync_response_kind(&response);
@@ -1059,6 +1254,9 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                         }
                         P2pControl::Dial(addr) => {
                             let _ = swarm.dial(addr);
+                        }
+                        P2pControl::KadPeers(reply) => {
+                            let _ = reply.send(kad_table_peers(&mut swarm));
                         }
                         P2pControl::RequestSync {
                             from_height,
@@ -1190,6 +1388,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                     connection_id,
                                     without_p2p_suffix(endpoint.get_remote_address()),
                                 );
+                                outbound_peers.insert(connection_id, remote_peer);
                             }
                             record_transport_gauges(&active_connections, &metrics);
                             connected_peers.insert(remote_peer);
@@ -1218,6 +1417,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                             let transport =
                                 active_connections.remove(&connection_id).unwrap_or("unknown");
                             outbound_addrs.remove(&connection_id);
+                            outbound_peers.remove(&connection_id);
                             record_transport_gauges(&active_connections, &metrics);
                             if num_established == 0 {
                                 connected_peers.remove(&remote_peer);
@@ -1261,7 +1461,39 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                 let _ = swarm.disconnect_peer_id(peer_id);
                             } else {
                                 metrics.record_p2p_message("in", "identify", "received");
+                                // Only DHT servers of this network go into the routing table, and
+                                // only with addresses they listen on that pass the WAN filter.
+                                if info.protocols.contains(&local_kad_protocol)
+                                    && let Some(kad) = swarm.behaviour_mut().kad.as_mut()
+                                {
+                                    for addr in info.listen_addrs {
+                                        if is_acceptable_peer_addr(&addr, allow_private_addrs) {
+                                            kad.add_address(&peer_id, addr);
+                                        }
+                                    }
+                                }
                             }
+                        }
+                        SwarmEvent::Behaviour(BlockchainBehaviourEvent::Kad(event)) => {
+                            match event {
+                                kad::Event::RoutingUpdated { .. } => {
+                                    metrics.record_p2p_message("in", "kad", "routing_updated");
+                                }
+                                kad::Event::OutboundQueryProgressed { result, .. } => {
+                                    let kind = match result {
+                                        kad::QueryResult::Bootstrap(Ok(_))
+                                        | kad::QueryResult::GetClosestPeers(Ok(_)) => "query_ok",
+                                        _ => "query_err",
+                                    };
+                                    metrics.record_p2p_message("in", "kad", kind);
+                                }
+                                kad::Event::ModeChanged { new_mode } => {
+                                    tracing::info!(mode = %new_mode, "Kademlia mode changed");
+                                }
+                                _ => {}
+                            }
+                            let size = kad_table_peers(&mut swarm).len();
+                            metrics.set_p2p_kad_routing_table_peers(size as u64);
                         }
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
                             for (peer, addr) in peers {
@@ -1387,6 +1619,92 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         trace_propagation,
         chain_id,
     })
+}
+
+fn kad_table_peers(swarm: &mut Swarm<BlockchainBehaviour>) -> Vec<PeerId> {
+    match swarm.behaviour_mut().kad.as_mut() {
+        Some(kad) => kad
+            .kbuckets()
+            .flat_map(|bucket| {
+                bucket
+                    .iter()
+                    .map(|entry| *entry.node.key.preimage())
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Dials routing-table peers until this node has `target` outbound peers. Outbound peers are
+/// chosen by this node (an attacker cannot push itself into them) and, in WAN mode, spread
+/// across IPv4 /16 prefixes. When the table runs dry, a random-key lookup refills it.
+fn top_up_outbound_peers(
+    swarm: &mut Swarm<BlockchainBehaviour>,
+    connected: &HashSet<PeerId>,
+    outbound_peers: &HashMap<ConnectionId, PeerId>,
+    outbound_addrs: &HashMap<ConnectionId, Multiaddr>,
+    target: usize,
+    allow_private: bool,
+    metrics: &QtreexoMetrics,
+) {
+    let current: HashSet<PeerId> = outbound_peers.values().copied().collect();
+    let Some(deficit) = target.checked_sub(current.len()).filter(|d| *d > 0) else {
+        return;
+    };
+    let mut used_prefixes: HashSet<[u8; 2]> =
+        outbound_addrs.values().filter_map(ipv4_slash16).collect();
+    let local = *swarm.local_peer_id();
+    let Some(kad) = swarm.behaviour_mut().kad.as_mut() else {
+        return;
+    };
+    let mut picks: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
+    let mut table_size = 0usize;
+    for bucket in kad.kbuckets() {
+        table_size += bucket.num_entries();
+        for entry in bucket.iter() {
+            if picks.len() >= deficit {
+                break;
+            }
+            let peer = *entry.node.key.preimage();
+            if peer == local || connected.contains(&peer) {
+                continue;
+            }
+            let addrs: Vec<Multiaddr> = entry
+                .node
+                .value
+                .iter()
+                .filter(|a| is_acceptable_peer_addr(a, allow_private))
+                .cloned()
+                .collect();
+            let Some(first) = addrs.first() else {
+                continue;
+            };
+            if !allow_private
+                && let Some(prefix) = ipv4_slash16(first)
+                && !used_prefixes.insert(prefix)
+            {
+                continue;
+            }
+            picks.push((peer, addrs));
+        }
+    }
+    // An empty table has nobody to ask; the periodic bootstrap / identify refill it.
+    if picks.len() < deficit && table_size > 0 {
+        kad.get_closest_peers(PeerId::random());
+        metrics.record_p2p_message("out", "kad", "random_walk");
+    }
+    for (peer, addrs) in picks {
+        let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer)
+            .addresses(addrs)
+            .build();
+        let result = if swarm.dial(opts).is_ok() {
+            "dial"
+        } else {
+            "dial_error"
+        };
+        metrics.record_p2p_message("out", "kad", result);
+    }
 }
 
 fn encode_traced_payload<T: Serialize>(value: &T) -> Option<Vec<u8>> {

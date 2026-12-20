@@ -14,9 +14,10 @@ use blockchain::adapters::observability::{
     LogFormat, TelemetryConfig, init_telemetry, spawn_metrics_server,
 };
 use blockchain::adapters::p2p_network::{
-    DEFAULT_BOOTSTRAP_REDIAL_SECS, DEFAULT_MAX_CONNECTIONS_PER_PEER,
-    DEFAULT_MAX_INBOUND_CONNECTIONS, DEFAULT_SYNC_RATE_LIMIT_PER_SEC, P2pConfig,
-    load_or_generate_identity, multiaddr_transport_label, spawn_p2p,
+    DEFAULT_BOOTSTRAP_REDIAL_SECS, DEFAULT_DISCOVERY_INTERVAL, DEFAULT_MAX_CONNECTIONS_PER_PEER,
+    DEFAULT_MAX_INBOUND_CONNECTIONS, DEFAULT_SYNC_RATE_LIMIT_PER_SEC,
+    DEFAULT_TARGET_OUTBOUND_PEERS, KadMode, P2pConfig, load_or_generate_identity,
+    multiaddr_transport_label, spawn_p2p,
 };
 use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
@@ -200,6 +201,17 @@ struct StartArgs {
     /// bursts up to twice this value (0 = unlimited)
     #[arg(long, default_value_t = DEFAULT_SYNC_RATE_LIMIT_PER_SEC)]
     p2p_sync_rate_limit: u32,
+    /// Kademlia peer discovery: off | client | server | auto (server once an external address
+    /// is confirmed). Default: auto for --mode bridge, off for validators (fixed committee list)
+    #[arg(long, env = "QTREEXO_KAD")]
+    kad: Option<KadMode>,
+    /// Publicly reachable multiaddr of this node (repeatable), e.g. /ip4/203.0.113.7/tcp/9001.
+    /// Advertised via identify and switches `--kad auto` to server mode
+    #[arg(long)]
+    p2p_external_addr: Vec<String>,
+    /// Accept private/loopback peer addresses in Kademlia (LAN, Docker, local tests only)
+    #[arg(long, env = "QTREEXO_P2P_ALLOW_PRIVATE_ADDRS", default_value_t = false)]
+    p2p_allow_private_addrs: bool,
 }
 
 fn parse_peer_ids(values: &[String], flag: &str) -> Result<Vec<libp2p::PeerId>, String> {
@@ -678,6 +690,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 block_builder_client,
                 p2p_max_inbound,
                 p2p_sync_rate_limit,
+                kad,
+                p2p_external_addr,
+                p2p_allow_private_addrs,
             } = *args;
             if zk_epoch_blocks > MAX_ZK_EPOCH_BLOCKS as u64 {
                 return Err(format!(
@@ -864,6 +879,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if p2p_trace_propagation {
                     tracing::info!("P2P TCP/QUIC traceparent propagation enabled (opt-in)");
                 }
+                let kad_mode = kad.unwrap_or(match node_mode {
+                    NodeMode::Bridge => KadMode::Auto,
+                    NodeMode::Validator => KadMode::Off,
+                });
+                let external_addrs = p2p_external_addr
+                    .iter()
+                    .map(|s| s.parse::<libp2p::Multiaddr>())
+                    .collect::<Result<Vec<_>, _>>()?;
+                if kad_mode != KadMode::Off {
+                    tracing::info!(?kad_mode, "Kademlia peer discovery enabled");
+                }
                 if matches!(node_mode, NodeMode::Bridge) && block_builder_client.is_empty() {
                     tracing::warn!(
                         "no --block-builder-client: this Bridge will not build candidate blocks \
@@ -890,6 +916,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         max_inbound_connections: p2p_max_inbound,
                         max_connections_per_peer: DEFAULT_MAX_CONNECTIONS_PER_PEER,
                         sync_rate_limit_per_sec: p2p_sync_rate_limit,
+                        kad_mode,
+                        external_addrs,
+                        allow_private_addrs: p2p_allow_private_addrs,
+                        target_outbound_peers: DEFAULT_TARGET_OUTBOUND_PEERS,
+                        discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
                     },
                     handle.clone(),
                 )?;

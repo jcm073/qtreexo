@@ -230,6 +230,7 @@ pub struct QtreexoMetrics {
     api_request_duration_seconds: Histogram<f64>,
     api_rejected_total: Counter<u64>,
     p2p_peers_connected: Gauge<u64>,
+    p2p_kad_routing_table_peers: Gauge<u64>,
     p2p_connections_active: Gauge<u64>,
     p2p_messages_total: Counter<u64>,
     p2p_wire_bytes_total: Counter<u64>,
@@ -318,6 +319,10 @@ impl QtreexoMetrics {
             p2p_peers_connected: meter
                 .u64_gauge("qtreexo.p2p.peers.connected")
                 .with_description("Current number of connected P2P peers")
+                .build(),
+            p2p_kad_routing_table_peers: meter
+                .u64_gauge("qtreexo.p2p.kad.routing_table.peers")
+                .with_description("Peers in the Kademlia routing table (0 when kad is off)")
                 .build(),
             p2p_connections_active: meter
                 .u64_gauge("qtreexo.p2p.connections.active")
@@ -543,6 +548,10 @@ impl QtreexoMetrics {
 
     pub fn set_p2p_peers(&self, count: u64) {
         self.p2p_peers_connected.record(count, &[]);
+    }
+
+    pub fn set_p2p_kad_routing_table_peers(&self, count: u64) {
+        self.p2p_kad_routing_table_peers.record(count, &[]);
     }
 
     pub fn set_p2p_transport_connections(&self, tcp: u64, quic: u64) {
