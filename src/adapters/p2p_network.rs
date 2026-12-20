@@ -7,7 +7,7 @@ use crate::domain::bft::BftMessage;
 use crate::domain::crypto::{Hash256, PqKem, PqKemSecretKey, PqSealedEnvelope, hash};
 use crate::domain::error::DomainError;
 use crate::domain::model::{
-    BlockPackage, CompactBlock, DEFAULT_CHAIN_ID, MAX_TXS_PER_BLOCK, Transaction,
+    BlockPackage, CommitteeConfig, CompactBlock, DEFAULT_CHAIN_ID, MAX_TXS_PER_BLOCK, Transaction,
 };
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, allow_block_list, autonat,
@@ -272,6 +272,27 @@ fn domain_error_is_peer_fault(err: &DomainError) -> bool {
             | DomainError::MerkleRootMismatch { .. }
             | DomainError::SerializationError { .. }
     )
+}
+
+/// Committee check of a gossiped BFT message: proposer rotation and signature for proposals,
+/// signer index and signature for votes, both votes for equivocation evidence. Any failure is
+/// the sender's fault (the message is self-contained); an empty committee is ours.
+fn bft_validation_outcome(
+    msg: &BftMessage,
+    committee: &CommitteeConfig,
+) -> gossipsub::MessageAcceptance {
+    if committee.members.is_empty() {
+        return gossipsub::MessageAcceptance::Ignore;
+    }
+    let verified = match msg {
+        BftMessage::Proposal(p) => p.verify(committee),
+        BftMessage::Vote(v) => v.verify(committee),
+        BftMessage::Equivocation(e) => e.verify(committee),
+    };
+    match verified {
+        Ok(()) => gossipsub::MessageAcceptance::Accept,
+        Err(_) => gossipsub::MessageAcceptance::Reject,
+    }
 }
 
 fn validation_outcome<T>(result: &Result<T, NodeError>) -> gossipsub::MessageAcceptance {
@@ -676,6 +697,10 @@ pub struct P2pConfig {
     pub discovery_interval: Duration,
     /// Delay before the first AutoNAT probe; retries run every 6x this value.
     pub autonat_probe_delay: Duration,
+    /// BFT committee (`--committee-pk`). When set, gossiped proposals, votes and equivocation
+    /// evidence are signature-checked before relay, and forgeries penalise the sender (P4).
+    /// Without it BFT messages are relayed as soon as they decode.
+    pub bft_committee: Option<CommitteeConfig>,
 }
 
 /// Default interval between bootstrap re-dial attempts.
@@ -714,6 +739,7 @@ impl Default for P2pConfig {
             target_outbound_peers: DEFAULT_TARGET_OUTBOUND_PEERS,
             discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
             autonat_probe_delay: DEFAULT_AUTONAT_PROBE_DELAY,
+            bft_committee: None,
         }
     }
 }
@@ -1333,6 +1359,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
 
     let kem_secret = config.kem_secret;
     let trace_propagation = config.trace_propagation;
+    let bft_committee = config.bft_committee.clone();
     let bft_tx_loop = bft_tx.clone();
     let mut node_events = node_handle.subscribe_events();
 
@@ -1852,6 +1879,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                             remote_ctx,
                                             &mut pending_sync,
                                             &metrics,
+                                            bft_committee.as_ref(),
                                             topic,
                                             wire_msg,
                                         )
@@ -2428,6 +2456,7 @@ fn handle_wire_message<'a>(
     remote_ctx: Option<WireTraceContext>,
     pending_sync: &'a mut HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)>,
     metrics: &'a QtreexoMetrics,
+    bft_committee: Option<&'a CommitteeConfig>,
     topic: GossipTopic,
     msg: WireMessage,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = gossipsub::MessageAcceptance> + Send + 'a>>
@@ -2439,10 +2468,17 @@ fn handle_wire_message<'a>(
                 validation_outcome(&node_handle.submit_remote_tx(tx).await)
             }
             WireMessage::Bft(bft_msg) => {
-                // Signatures are verified by the BFT engine against the committee, off this
-                // loop; the gossip layer only checks that the message decodes.
-                let _ = bft_tx.send((*bft_msg, remote_ctx));
-                MessageAcceptance::Accept
+                // With a committee configured, forged or misattributed messages are dropped and
+                // penalise the sender before they reach the BFT engine (which re-verifies).
+                let acceptance = bft_committee.map_or(MessageAcceptance::Accept, |c| {
+                    bft_validation_outcome(&bft_msg, c)
+                });
+                if matches!(acceptance, MessageAcceptance::Accept) {
+                    let _ = bft_tx.send((*bft_msg, remote_ctx));
+                } else {
+                    tracing::warn!(peer = ?source_peer, "rejected BFT message with an invalid committee signature");
+                }
+                acceptance
             }
             WireMessage::CompactBlock(compact) => {
                 let result = node_handle.apply_compact_block(compact).await;
@@ -2560,6 +2596,7 @@ fn handle_wire_message<'a>(
                         remote_ctx,
                         pending_sync,
                         metrics,
+                        bft_committee,
                         topic,
                         inner_msg,
                     )

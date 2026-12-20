@@ -4,7 +4,8 @@
 #   2. all nodes agree on the block hash at TARGET_HEIGHT and report the expected chain id,
 #   3. (--crash) with validator-3 stopped (f = 1), the remaining 3/4 quorum keeps
 #      finalizing and every live node agrees again; validator-3 is then restarted
-#      and must catch up.
+#      and must catch up,
+#   4. every node validated its gossip before relay with zero rejections (/metrics).
 #
 #   ./smoke.sh [--crash]
 #
@@ -100,6 +101,34 @@ assert_chain_id() {
   printf '  chain id 0x%08x on %d nodes\n' "$EXPECTED_CHAIN_ID" "$#"
 }
 
+# metric_sum <metric> <label substring> <nodes...>: sums a Prometheus counter over all nodes.
+# Metrics live on the REST port at /metrics (bearer token) — /health carries no metrics.
+metric_sum() {
+  local metric="$1" label="$2"; shift 2
+  local total=0
+  for n in "$@"; do
+    local v; v="$(curl -fsS --max-time 3 "${auth[@]}" "$n/metrics" 2>/dev/null \
+      | awk -v m="$metric" -v l="$label" 'index($0, m) == 1 && index($0, l) { s += $NF } END { printf "%d", s }' || true)"
+    total=$(( total + ${v:-0} ))
+  done
+  echo "$total"
+}
+
+# assert_gossip_validation <nodes...>: every gossip message is validated before relay; an
+# honest testnet must accept them all. Zero accepts means the metrics were not read at all.
+assert_gossip_validation() {
+  local accepted rejected
+  accepted="$(metric_sum qtreexo_p2p_messages_total 'kind="validation_accept"' "$@")"
+  rejected="$(metric_sum qtreexo_p2p_messages_total 'kind="validation_reject"' "$@")"
+  if [[ "$accepted" -eq 0 ]]; then
+    echo "FAIL: no validation_accept in /metrics (wrong endpoint or token?)" >&2; return 1
+  fi
+  if [[ "$rejected" -ne 0 ]]; then
+    echo "FAIL: $rejected gossip messages rejected on an honest testnet" >&2; return 1
+  fi
+  echo "  gossip validation: $accepted accepted, 0 rejected"
+}
+
 max_height() {
   local m=0
   for n in "$@"; do local h; h="$(height_of "$n")"; [[ -n "$h" && "$h" -gt "$m" ]] && m="$h"; done
@@ -128,5 +157,6 @@ if $CRASH; then
 else
   echo "[2/2] crash-fault phase skipped (pass --crash to run it)"
 fi
+assert_gossip_validation "${ALL[@]}"
 
 echo "OK: testnet healthy"

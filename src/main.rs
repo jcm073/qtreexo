@@ -922,6 +922,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         target_outbound_peers: DEFAULT_TARGET_OUTBOUND_PEERS,
                         discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
                         autonat_probe_delay: DEFAULT_AUTONAT_PROBE_DELAY,
+                        bft_committee: committee_cfg.clone(),
                     },
                     handle.clone(),
                 )?;

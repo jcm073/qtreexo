@@ -229,6 +229,9 @@ cd deploy/testnet
 ./gen-keys.sh                 # 4 keystores ML-DSA-65 cifrados + .env (comitê, senhas, token API)
 docker compose up -d --wait   # REST: bridge 127.0.0.1:8080 · validadores 8081-8084 | gRPC 50051 | /metrics 9090
 ./smoke.sh --crash            # consenso nos 5 nós + derruba validator-3 (3/4 seguem) + catch-up ao reiniciar
+                              # + todo gossip validado antes do repasse, sem rejeições (/metrics)
+curl -s 127.0.0.1:8080/health # altura e chain id (aberto)
+curl -s -H "Authorization: Bearer $(sed -n 's/^QTREEXO_API_TOKEN=//p' .env)" 127.0.0.1:8081/metrics  # Prometheus
 docker compose down           # dados persistem em ./data; `rm -rf data keys .env` para resetar o comitê
 ```
 

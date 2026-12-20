@@ -5,6 +5,7 @@ use blockchain::adapters::p2p_network::{
     ZSTD_COMPRESSION_LEVEL, decode_wire_message, encode_wire_message, load_or_generate_identity,
     multiaddr_transport_label, scoped_topic, spawn_p2p, sync_protocol,
 };
+use blockchain::domain::bft::{BftMessage, BftVote, VoteKind};
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::model::{
     CommitteeConfig, CompactBlock, DEFAULT_CHAIN_ID, OutPoint, Transaction, TxOut, UtxoEntry,
@@ -356,135 +357,244 @@ async fn foreign_network_bootstrap_is_backed_off() {
     );
 }
 
+/// Three nodes in a line (attacker -> victim -> observer) for the gossip scoring tests;
+/// only the victim validates against `victim_committee`.
+struct ScoreLine {
+    _dbs: Vec<TempDb>,
+    _ids: Vec<TempDb>,
+    _meter_providers: Vec<SdkMeterProvider>,
+    attacker_id: libp2p::PeerId,
+    observer_id: libp2p::PeerId,
+    attacker: blockchain::adapters::p2p_network::P2pHandle,
+    victim: blockchain::adapters::p2p_network::P2pHandle,
+    _observer: blockchain::adapters::p2p_network::P2pHandle,
+    reg_victim: Registry,
+    reg_observer: Registry,
+}
+
+impl ScoreLine {
+    async fn start(name: &str, victim_committee: Option<CommitteeConfig>) -> Self {
+        let dbs: Vec<TempDb> = (0..3)
+            .map(|i| TempDb::new(&format!("{name}_{i}")))
+            .collect();
+        let ids: Vec<TempDb> = (0..3)
+            .map(|i| TempDb::new(&format!("{name}_id_{i}")))
+            .collect();
+        let peer_ids: Vec<_> = ids
+            .iter()
+            .map(|f| {
+                load_or_generate_identity(&f.path)
+                    .unwrap()
+                    .public()
+                    .to_peer_id()
+            })
+            .collect();
+        let nodes: Vec<_> = dbs
+            .iter()
+            .map(|db| spawn_node_actor(NodeConfig::validator(&db.path)).unwrap())
+            .collect();
+
+        let (reg_victim, mp_victim, metrics_victim) = isolated_prom_metrics();
+        let (reg_observer, mp_observer, metrics_observer) = isolated_prom_metrics();
+        let mut victim = spawn_p2p(
+            P2pConfig {
+                listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+                identity_path: Some(ids[1].path.clone()),
+                metrics: metrics_victim,
+                bft_committee: victim_committee,
+                ..P2pConfig::default()
+            },
+            nodes[1].clone(),
+        )
+        .unwrap();
+        let victim_addr =
+            tokio::time::timeout(Duration::from_secs(5), victim.wait_for_listen_addr())
+                .await
+                .unwrap()
+                .unwrap();
+        let observer = spawn_p2p(
+            P2pConfig {
+                listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+                identity_path: Some(ids[2].path.clone()),
+                bootstrap_peers: vec![victim_addr.clone()],
+                metrics: metrics_observer,
+                ..P2pConfig::default()
+            },
+            nodes[2].clone(),
+        )
+        .unwrap();
+        let attacker = spawn_p2p(
+            P2pConfig {
+                listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+                identity_path: Some(ids[0].path.clone()),
+                bootstrap_peers: vec![victim_addr],
+                ..P2pConfig::default()
+            },
+            nodes[0].clone(),
+        )
+        .unwrap();
+
+        // Wait until the victim knows both peers and their topic subscriptions have arrived.
+        let mut ready = false;
+        for _ in 0..50 {
+            if victim.gossip_peer_score(peer_ids[0]).await.is_some()
+                && victim.gossip_peer_score(peer_ids[2]).await.is_some()
+                && attacker.connected_peer_count() == 1
+                && observer.connected_peer_count() == 1
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "attacker and observer must connect to the victim");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let initial = victim.gossip_peer_score(peer_ids[0]).await.unwrap();
+        assert!(
+            initial >= 0.0,
+            "fresh peer score is non-negative: {initial}"
+        );
+
+        Self {
+            _dbs: dbs,
+            _ids: ids,
+            _meter_providers: vec![mp_victim, mp_observer],
+            attacker_id: peer_ids[0],
+            observer_id: peer_ids[2],
+            attacker,
+            victim,
+            _observer: observer,
+            reg_victim,
+            reg_observer,
+        }
+    }
+
+    async fn publish_from_attacker(&self, topic: &str, msg: WireMessage) {
+        self.attacker.publish_message(topic, &msg).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    /// Waits for the attacker to fall below the graylist threshold (-80) and checks that the
+    /// honest observer kept a non-negative score.
+    async fn assert_attacker_graylisted(&self) {
+        let mut score = 0.0;
+        for _ in 0..50 {
+            score = self
+                .victim
+                .gossip_peer_score(self.attacker_id)
+                .await
+                .unwrap_or(0.0);
+            if score < -80.0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            score < -80.0,
+            "three rejected messages must graylist the sender, score = {score}"
+        );
+        let observer_score = self
+            .victim
+            .gossip_peer_score(self.observer_id)
+            .await
+            .unwrap();
+        assert!(
+            observer_score >= 0.0,
+            "the honest observer is not penalised: {observer_score}"
+        );
+    }
+
+    fn victim_count(&self, kind: &str) -> f64 {
+        let prom = render_prometheus_metrics(&self.reg_victim).unwrap();
+        prom_metric_value(&prom, "qtreexo_p2p_messages_total", kind).unwrap_or(0.0)
+    }
+
+    /// Gossip messages of `kind` received by the observer (only via the victim).
+    async fn observer_count(&self, kind: &str) -> f64 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let prom = render_prometheus_metrics(&self.reg_observer).unwrap();
+        let kind = format!("kind=\"{kind}\"");
+        prom.lines()
+            .filter(|l| {
+                l.starts_with("qtreexo_p2p_messages_total")
+                    && l.contains("direction=\"in\"")
+                    && l.contains("protocol=\"gossipsub\"")
+                    && l.contains(&kind)
+            })
+            .filter_map(|l| l.split_whitespace().last()?.parse::<f64>().ok())
+            .sum()
+    }
+}
+
 /// Per-topic gossipsub scoring: messages are forwarded only after validation, and a peer
 /// whose messages are rejected (here: transactions published on the BFT topic) is penalised
-/// by P4 until it is graylisted. Topology: attacker -> victim -> observer.
+/// by P4 until it is graylisted.
 #[tokio::test]
 async fn rejected_gossip_is_not_forwarded_and_graylists_the_sender() {
-    let dbs: Vec<TempDb> = (0..3).map(|i| TempDb::new(&format!("score_{i}"))).collect();
-    let ids: Vec<TempDb> = (0..3)
-        .map(|i| TempDb::new(&format!("score_id_{i}")))
-        .collect();
-    let peer_ids: Vec<_> = ids
-        .iter()
-        .map(|f| {
-            load_or_generate_identity(&f.path)
-                .unwrap()
-                .public()
-                .to_peer_id()
-        })
-        .collect();
-    let nodes: Vec<_> = dbs
-        .iter()
-        .map(|db| spawn_node_actor(NodeConfig::validator(&db.path)).unwrap())
-        .collect();
-
-    let (reg_victim, _mp_victim, metrics_victim) = isolated_prom_metrics();
-    let (reg_observer, _mp_observer, metrics_observer) = isolated_prom_metrics();
-    let mut victim = spawn_p2p(
-        P2pConfig {
-            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
-            identity_path: Some(ids[1].path.clone()),
-            metrics: metrics_victim,
-            ..P2pConfig::default()
-        },
-        nodes[1].clone(),
-    )
-    .unwrap();
-    let victim_addr = tokio::time::timeout(Duration::from_secs(5), victim.wait_for_listen_addr())
-        .await
-        .unwrap()
-        .unwrap();
-    let observer = spawn_p2p(
-        P2pConfig {
-            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
-            identity_path: Some(ids[2].path.clone()),
-            bootstrap_peers: vec![victim_addr.clone()],
-            metrics: metrics_observer,
-            ..P2pConfig::default()
-        },
-        nodes[2].clone(),
-    )
-    .unwrap();
-    let attacker = spawn_p2p(
-        P2pConfig {
-            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
-            identity_path: Some(ids[0].path.clone()),
-            bootstrap_peers: vec![victim_addr],
-            ..P2pConfig::default()
-        },
-        nodes[0].clone(),
-    )
-    .unwrap();
-
-    // Wait until the victim knows both peers and their topic subscriptions have arrived.
-    let mut ready = false;
-    for _ in 0..50 {
-        if victim.gossip_peer_score(peer_ids[0]).await.is_some()
-            && victim.gossip_peer_score(peer_ids[2]).await.is_some()
-            && attacker.connected_peer_count() == 1
-            && observer.connected_peer_count() == 1
-        {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(ready, "attacker and observer must connect to the victim");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let initial = victim.gossip_peer_score(peer_ids[0]).await.unwrap();
-    assert!(
-        initial >= 0.0,
-        "fresh peer score is non-negative: {initial}"
-    );
+    let line = ScoreLine::start("score", None).await;
 
     // Distinct payloads: message ids are content hashes, duplicates would be dropped.
     for i in 0..3u64 {
         let tx = Transaction::coinbase(DEFAULT_CHAIN_ID, 1_000 + i, Vec::new());
-        attacker
-            .publish_message(TOPIC_BFT, &WireMessage::NewTransaction(tx))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        line.publish_from_attacker(TOPIC_BFT, WireMessage::NewTransaction(tx))
+            .await;
     }
 
-    let mut score = initial;
-    for _ in 0..50 {
-        score = victim.gossip_peer_score(peer_ids[0]).await.unwrap_or(0.0);
-        if score < -80.0 {
+    line.assert_attacker_graylisted().await;
+    let rejected = line.victim_count("validation_reject");
+    assert!(rejected >= 3.0, "victim rejected {rejected} messages");
+    assert_eq!(
+        line.observer_count("tx").await,
+        0.0,
+        "rejected messages are never relayed to the observer"
+    );
+}
+
+/// With `bft_committee` set, BFT messages are signature-checked before relay: a vote signed
+/// by a committee member is relayed, votes forged with a key outside the committee are
+/// dropped and graylist the sender.
+#[tokio::test]
+async fn forged_bft_votes_are_dropped_and_graylist_the_sender() {
+    let seeds: Vec<MlDsaSecretSeed> = (1..=4u8)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let committee = CommitteeConfig::bft(seeds.iter().map(|s| s.public_key()).collect()).unwrap();
+    let line = ScoreLine::start("bft_score", Some(committee)).await;
+
+    let valid = BftVote::sign(7, 0, VoteKind::Prevote, 1, None, &seeds[1]);
+    line.publish_from_attacker(
+        TOPIC_BFT,
+        WireMessage::Bft(Box::new(BftMessage::Vote(Box::new(valid)))),
+    )
+    .await;
+    let mut relayed = 0.0;
+    for _ in 0..30 {
+        relayed = line.observer_count("bft").await;
+        if relayed >= 1.0 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        score < -80.0,
-        "three rejected messages must graylist the sender, score = {score}"
-    );
-    let observer_score = victim.gossip_peer_score(peer_ids[2]).await.unwrap();
-    assert!(
-        observer_score >= 0.0,
-        "the honest observer is not penalised: {observer_score}"
-    );
+    assert_eq!(relayed, 1.0, "a correctly signed vote is relayed");
+    assert!(line.victim_count("validation_accept") >= 1.0);
 
-    let prom_victim = render_prometheus_metrics(&reg_victim).unwrap();
-    let rejected = prom_metric_value(
-        &prom_victim,
-        "qtreexo_p2p_messages_total",
-        "validation_reject",
-    )
-    .unwrap_or(0.0);
-    assert!(rejected >= 3.0, "victim rejected {rejected} messages");
-
-    // Rejected messages are never relayed to the observer.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let prom_observer = render_prometheus_metrics(&reg_observer).unwrap();
-    for kind in ["kind=\"tx\"", "validation_"] {
-        let seen = prom_metric_value(&prom_observer, "qtreexo_p2p_messages_total", kind);
-        assert!(
-            seen.is_none() || seen == Some(0.0),
-            "observer received forwarded gossip ({kind}): {seen:?}"
-        );
+    // Claims to be validator 2 but is signed with a key outside the committee.
+    let outsider = MlDsaSecretSeed::from_bytes(&[9; 32]).unwrap();
+    for height in 0..3u64 {
+        let forged = BftVote::sign(100 + height, 0, VoteKind::Prevote, 2, None, &outsider);
+        line.publish_from_attacker(
+            TOPIC_BFT,
+            WireMessage::Bft(Box::new(BftMessage::Vote(Box::new(forged)))),
+        )
+        .await;
     }
+
+    line.assert_attacker_graylisted().await;
+    assert!(line.victim_count("validation_reject") >= 3.0);
+    assert_eq!(
+        line.observer_count("bft").await,
+        1.0,
+        "forged votes are never relayed to the observer"
+    );
 }
 
 /// Only PeerIds listed in `block_builder_clients` can occupy the Bridge's single candidate

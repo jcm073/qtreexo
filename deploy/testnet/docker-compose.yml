@@ -9,7 +9,7 @@
 #   bridge      REST 8080 · gRPC 50051 · Prometheus 9090
 #   validator-N REST 808(1+N)  (/health, /metrics, /blocks/{h})
 #
-# Static IPs are used because libp2p is built without DNS multiaddr support;
+# Static IPs keep the PeerId-pinned bootstrap multiaddrs stable across restarts;
 # every node lists every other node as a bootstrap peer and keeps re-dialing
 # until connected, so start order does not matter.
 
