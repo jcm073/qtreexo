@@ -35,7 +35,6 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 /// (testnet vs mainnet) never exchange gossip even when they share a peer.
 pub const TOPIC_TX: &str = "tx/v1";
 pub const TOPIC_BLOCKS: &str = "blocks/v1";
-pub const TOPIC_SYNC: &str = "sync/v1";
 pub const TOPIC_BFT: &str = "bft/v1";
 
 /// Wire gossipsub topic for a logical topic (`TOPIC_*`) on `chain_id`.
@@ -76,22 +75,7 @@ pub enum WireMessage {
     NewTransaction(Transaction),
     /// Compact Block Relay: sends 8-byte short txids instead of repeating 5.2 KB/input ML-DSA witnesses.
     CompactBlock(CompactBlock),
-    GetBlockTxs {
-        block_hash: Hash256,
-        missing_indices: Vec<u32>,
-    },
-    BlockTxs {
-        block_hash: Hash256,
-        txs: Vec<(u32, Transaction)>,
-    },
     FullBlock(BlockPackage),
-    SyncRequest {
-        from_height: u64,
-        max_blocks: u32,
-    },
-    SyncResponse {
-        blocks: Vec<BlockPackage>,
-    },
     /// Distributed BFT consensus messages (`Propose`, `Prevote`, `Precommit`, `Equivocation`).
     Bft(Box<BftMessage>),
     /// Post-quantum encrypted application-layer envelope (ML-KEM-768 + ChaCha20-Poly1305)
@@ -137,11 +121,7 @@ fn wire_message_kind(msg: &WireMessage) -> &'static str {
     match msg {
         WireMessage::NewTransaction(_) => "tx",
         WireMessage::CompactBlock(_) => "compact_block",
-        WireMessage::GetBlockTxs { .. } => "get_block_txs",
-        WireMessage::BlockTxs { .. } => "block_txs",
         WireMessage::FullBlock(_) => "full_block",
-        WireMessage::SyncRequest { .. } => "sync_req",
-        WireMessage::SyncResponse { .. } => "sync_resp",
         WireMessage::Bft(_) => "bft",
         WireMessage::Sealed(_) => "sealed",
         WireMessage::Traced { .. } => "traced",
@@ -800,10 +780,9 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
 
     let tx_topic = gossipsub::IdentTopic::new(scoped_topic(chain_id, TOPIC_TX));
     let block_topic = gossipsub::IdentTopic::new(scoped_topic(chain_id, TOPIC_BLOCKS));
-    let sync_topic = gossipsub::IdentTopic::new(scoped_topic(chain_id, TOPIC_SYNC));
     let bft_topic = gossipsub::IdentTopic::new(scoped_topic(chain_id, TOPIC_BFT));
 
-    for topic in [&tx_topic, &block_topic, &sync_topic, &bft_topic] {
+    for topic in [&tx_topic, &block_topic, &bft_topic] {
         swarm
             .behaviour_mut()
             .gossipsub
@@ -979,33 +958,10 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                     &metrics,
                                 );
                             } else {
-                                let inner_req = WireMessage::SyncRequest {
+                                tracing::debug!(
                                     from_height,
-                                    max_blocks,
-                                };
-                                let kind = wire_message_kind(&inner_req);
-                                let wire_msg = wrap_traced_wire_if_enabled(
-                                    inner_req,
-                                    trace_propagation,
-                                    trace_ctx,
+                                    "sync request dropped: no connected peers"
                                 );
-                                if let Ok((compressed, raw_len)) = encode_zstd_with_stats(&wire_msg) {
-                                    let comp_len = compressed.len() as u64;
-                                    if swarm
-                                        .behaviour_mut()
-                                        .gossipsub
-                                        .publish(sync_topic.clone(), compressed)
-                                        .is_ok()
-                                    {
-                                        metrics.record_p2p_message("out", "gossipsub", kind);
-                                        metrics.record_p2p_wire_bytes(
-                                            "out",
-                                            "gossipsub",
-                                            comp_len,
-                                            raw_len as u64,
-                                        );
-                                    }
-                                }
                             }
                         }
                         P2pControl::PublishRaw {
@@ -1209,7 +1165,6 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                     }
                                     handle_wire_message(
                                         &mut swarm,
-                                        &sync_topic,
                                         &node_handle,
                                         &bft_tx_loop,
                                         &connected_peers,
@@ -1653,7 +1608,6 @@ fn pick_sync_peer(preferred: Option<PeerId>, connected: &HashSet<PeerId>) -> Opt
 #[allow(clippy::too_many_arguments)]
 fn handle_wire_message<'a>(
     swarm: &'a mut Swarm<BlockchainBehaviour>,
-    sync_topic: &'a gossipsub::IdentTopic,
     node_handle: &'a NodeHandle,
     bft_tx: &'a broadcast::Sender<BftBroadcastPayload>,
     connected_peers: &'a HashSet<PeerId>,
@@ -1699,14 +1653,6 @@ fn handle_wire_message<'a>(
                                 pending_sync,
                                 metrics,
                             );
-                        } else if let Ok(req) = encode_wire_message(&WireMessage::GetBlockTxs {
-                            block_hash,
-                            missing_indices,
-                        }) {
-                            let _ = swarm
-                                .behaviour_mut()
-                                .gossipsub
-                                .publish(sync_topic.clone(), req);
                         }
                     }
                     Err(NodeError::Domain(DomainError::InvalidHeight { expected, actual }))
@@ -1736,31 +1682,6 @@ fn handle_wire_message<'a>(
                     Err(_) => {}
                 }
             }
-            WireMessage::GetBlockTxs {
-                block_hash,
-                missing_indices,
-            } => {
-                if let Ok(Some(pkg)) = node_handle.get_block_by_hash(block_hash).await {
-                    let mut txs = Vec::with_capacity(missing_indices.len());
-                    for idx in missing_indices {
-                        if let Some(tx) = pkg.block.transactions.get(idx as usize) {
-                            txs.push((idx, tx.clone()));
-                        }
-                    }
-                    if !txs.is_empty()
-                        && let Ok(resp) =
-                            encode_wire_message(&WireMessage::BlockTxs { block_hash, txs })
-                    {
-                        let _ = swarm
-                            .behaviour_mut()
-                            .gossipsub
-                            .publish(sync_topic.clone(), resp);
-                    }
-                }
-            }
-            WireMessage::BlockTxs { block_hash, txs } => {
-                let _ = node_handle.complete_compact_block(block_hash, txs).await;
-            }
             WireMessage::FullBlock(pkg) => match node_handle.apply_remote_block(pkg).await {
                 Ok(()) => {}
                 Err(NodeError::Domain(DomainError::InvalidHeight { expected, actual }))
@@ -1789,27 +1710,6 @@ fn handle_wire_message<'a>(
                 }
                 Err(_) => {}
             },
-            WireMessage::SyncRequest {
-                from_height,
-                max_blocks,
-            } => {
-                let capped = max_blocks.min(64);
-                if let Ok(blocks) = node_handle.get_blocks_from(from_height, capped).await
-                    && !blocks.is_empty()
-                    && let Ok(resp) = encode_wire_message(&WireMessage::SyncResponse { blocks })
-                {
-                    let _ = swarm
-                        .behaviour_mut()
-                        .gossipsub
-                        .publish(sync_topic.clone(), resp);
-                }
-            }
-            WireMessage::SyncResponse { mut blocks } => {
-                blocks.sort_by_key(|p| p.block.header.height);
-                for pkg in blocks {
-                    let _ = node_handle.apply_remote_block(pkg).await;
-                }
-            }
             WireMessage::Sealed(envelope) => {
                 if let Some(dk) = kem_secret
                     && let Ok(inner_bytes) = PqKem::open_envelope(dk, P2P_SEALED_AAD, &envelope)
@@ -1821,7 +1721,6 @@ fn handle_wire_message<'a>(
                 {
                     handle_wire_message(
                         swarm,
-                        sync_topic,
                         node_handle,
                         bft_tx,
                         connected_peers,

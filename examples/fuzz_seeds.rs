@@ -144,34 +144,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("tx", WireMessage::NewTransaction(txs[1].clone())),
         ("coinbase", WireMessage::NewTransaction(txs[0].clone())),
         ("compact", WireMessage::CompactBlock(compact.clone())),
-        (
-            "get-block-txs",
-            WireMessage::GetBlockTxs {
-                block_hash,
-                missing_indices: vec![1, 2],
-            },
-        ),
-        (
-            "block-txs",
-            WireMessage::BlockTxs {
-                block_hash,
-                txs: vec![(1, txs[1].clone())],
-            },
-        ),
         ("full-block", WireMessage::FullBlock(pkg.clone())),
-        (
-            "sync-req",
-            WireMessage::SyncRequest {
-                from_height: 1,
-                max_blocks: 64,
-            },
-        ),
-        (
-            "sync-resp",
-            WireMessage::SyncResponse {
-                blocks: vec![pkg.clone()],
-            },
-        ),
         (
             "bft-proposal",
             WireMessage::Bft(Box::new(BftMessage::Proposal(Box::new(proposal)))),

@@ -90,7 +90,6 @@ Definidos em [src/adapters/p2p_network.rs](file:///home/jc/Projetos/Rust/blockch
 | `qtreexo/<chain_id>/tx/v1` | `NewTransaction(Transaction)`, `Sealed(PqSealedEnvelope)` | `postcard` → `zstd` (nível 3); descompressão em streaming com teto rígido de **4 MiB** anti-zip-bomb |
 | `qtreexo/<chain_id>/blocks/v1` | `CompactBlock(CompactBlock)`, `FullBlock(BlockPackage)` | `CompactBlock` envia apenas *short txids* de 8 bytes (evita retransmitir witnesses `ML-DSA-65` de 5.261 B/input, reduzindo banda em **>90%**) |
 | `qtreexo/<chain_id>/bft/v1` | `Bft(BftMessage)` (`Proposal`, `Vote`, `Equivocation`) | Consenso BFT em rede (`Propose -> Prevote -> Precommit`), rotação round-robin e detecção de equívoco |
-| `qtreexo/<chain_id>/sync/v1` | Fallback legado (`SyncRequest`, `SyncResponse`) | Deduplicação por `MessageId = BLAKE3(payload)` + `ValidationMode::Strict` assinado pelo `PeerId` |
 | `/qtreexo/<chain_id>/sync/1.0.0` (Unicast) | `SyncRequest::{GetBlocks, GetBlockTxs}` ↔ `SyncResponse` | `libp2p::request_response` ponto-a-ponto (`zstd` + `postcard` enquadrado com teto **4 MiB**), envelopado em `SyncRequest::Traced` (25B) se `--p2p-trace-propagation` estiver ativo |
 
 > **Telemetria TCP vs UDP e Proteção contra Trace Flooding:**

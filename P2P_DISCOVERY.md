@@ -13,7 +13,7 @@ Estado do `BlockchainBehaviour` (libp2p 0.57.1), após as fases 0–1:
 
 | Componente | Presente | Observação |
 |---|---|---|
-| `gossipsub` | sim | tópicos `qtreexo/<chain_id_hex>/{tx,blocks,sync,bft}/v1` |
+| `gossipsub` | sim | tópicos `qtreexo/<chain_id_hex>/{tx,blocks,bft}/v1` |
 | `request_response` | sim | `/qtreexo/<chain_id_hex>/sync/1.0.0` |
 | `mdns` | opt-in (`--mdns`, `Toggle`) | antes sempre ligado; causou interferência entre os nós de teste e a testnet Docker |
 | `identify` / `kad` / `autonat` | não | |
@@ -39,7 +39,7 @@ Um nó de outra rede não negocia o protocolo, então nunca entra na tabela de r
 
 **Lacunas encontradas (resolvidas na fase 1):**
 - `DEFAULT_CHAIN_ID` (`src/domain/model.rs:10`) era uma constante sem flag. Agora `--chain-id` (global, env `QTREEXO_CHAIN_ID`, hex `0x…` ou decimal) chega a `NodeConfig`, Esplora (Peg-In `QPI1` e âncoras), telemetria e `P2pConfig`. A testnet Docker usa `0x51545354`.
-- Tópicos gossipsub e protocolo de sync não incluíam o chain id. Agora: `qtreexo/<chain_id_hex>/{tx,blocks,sync,bft}/v1` (`scoped_topic`) e `/qtreexo/<chain_id_hex>/sync/1.0.0` (`sync_protocol`). O teste `different_chain_ids_share_a_connection_but_never_exchange_blocks` cobre o isolamento.
+- Tópicos gossipsub e protocolo de sync não incluíam o chain id. Agora: `qtreexo/<chain_id_hex>/{tx,blocks,bft}/v1` (`scoped_topic`) e `/qtreexo/<chain_id_hex>/sync/1.0.0` (`sync_protocol`). O teste `different_chain_ids_share_a_connection_but_never_exchange_blocks` cobre o isolamento.
 
 ### 2.3 Papéis
 
