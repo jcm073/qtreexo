@@ -1,4 +1,6 @@
-use blockchain::adapters::keystore::{EncryptedKeystore, KeystoreError};
+use blockchain::adapters::keystore::{
+    EncryptedKeystore, KEYSTORE_VERSION, KeystoreError, MIN_ARGON2_M_COST_KIB, MIN_ARGON2_T_COST,
+};
 use blockchain::adapters::mempool::MempoolSummary;
 use blockchain::adapters::node_actor::{BalanceInfo, NodeConfig, NodeStatus, spawn_node_actor};
 use blockchain::adapters::rest_api::{
@@ -119,17 +121,34 @@ fn argon2id_chacha20poly1305_keystore_security_and_aad_downgrade_protection() {
     let (dsa_seed, _) = MlDsaSecretSeed::generate().unwrap();
     let (kem_seed, _) = PqKemSecretKey::generate().unwrap();
 
-    // Use production-equivalent Argon2id flow (with fast test cost 4096 KiB for speed, plus one default check)
+    // Production Argon2id flow at the lowest accepted cost (19 MiB, t = 2) for test speed.
     let ks = EncryptedKeystore::seal_with_params(
         &dsa_seed,
         Some(&kem_seed),
         "super-strong-passphrase",
-        4096,
-        2,
+        MIN_ARGON2_M_COST_KIB,
+        MIN_ARGON2_T_COST,
         1,
     )
     .unwrap();
+    assert_eq!(ks.version, KEYSTORE_VERSION);
+    assert_eq!(
+        ks.address_hex,
+        hex::encode(dsa_seed.public_key().to_pubkey_hash())
+    );
     ks.save_to_file(&ks_file.path).unwrap();
+    // Overwriting an existing keystore goes through the same atomic temp-file + rename path.
+    ks.save_to_file(&ks_file.path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&ks_file.path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "keystore must be owner-only");
+    }
 
     // Plaintext seed hex must NEVER appear in the saved file
     let raw_file = std::fs::read_to_string(&ks_file.path).unwrap();
@@ -148,12 +167,53 @@ fn argon2id_chacha20poly1305_keystore_security_and_aad_downgrade_protection() {
         Err(KeystoreError::Decrypt)
     ));
 
-    // Parameter downgrade tampering (modifying m_cost_kib) fails because params are bound in AAD!
-    let mut downgraded = loaded;
-    downgraded.m_cost_kib = 2048;
+    let pwd = "super-strong-passphrase";
+
+    // Parameter tampering inside the accepted range fails because params are bound in AAD.
+    let mut tampered = loaded.clone();
+    tampered.m_cost_kib = MIN_ARGON2_M_COST_KIB + 1024;
+    assert!(matches!(tampered.open(pwd), Err(KeystoreError::Decrypt)));
+
+    // Out-of-range parameters are rejected before running the KDF (no huge allocation).
+    let mut tampered = loaded.clone();
+    tampered.m_cost_kib = u32::MAX;
     assert!(matches!(
-        downgraded.open("super-strong-passphrase"),
-        Err(KeystoreError::Decrypt)
+        tampered.open(pwd),
+        Err(KeystoreError::KdfParamsOutOfRange { .. })
+    ));
+    let mut tampered = loaded.clone();
+    tampered.m_cost_kib = 2048;
+    assert!(matches!(
+        tampered.open(pwd),
+        Err(KeystoreError::KdfParamsOutOfRange { .. })
+    ));
+
+    // Swapping the displayed address for an attacker's one is detected.
+    let mut tampered = loaded.clone();
+    tampered.address_hex = hex::encode([0xAA; 32]);
+    assert!(matches!(tampered.open(pwd), Err(KeystoreError::Decrypt)));
+
+    // has_kem, KDF name and version are authenticated / validated as well.
+    let mut tampered = loaded.clone();
+    tampered.has_kem = false;
+    assert!(matches!(tampered.open(pwd), Err(KeystoreError::Decrypt)));
+    let mut tampered = loaded.clone();
+    tampered.kdf = "scrypt".to_string();
+    assert!(matches!(
+        tampered.open(pwd),
+        Err(KeystoreError::UnsupportedKdf(_))
+    ));
+    let mut tampered = loaded;
+    tampered.version = 1;
+    assert!(matches!(
+        tampered.open(pwd),
+        Err(KeystoreError::UnsupportedVersion(1))
+    ));
+
+    // Weak parameters cannot be used to create a keystore either.
+    assert!(matches!(
+        EncryptedKeystore::seal_with_params(&dsa_seed, None, pwd, 4096, 2, 1),
+        Err(KeystoreError::KdfParamsOutOfRange { .. })
     ));
 }
 
