@@ -107,7 +107,7 @@ Conexões recusadas por `connection_limits` ou pela allowlist são negadas dentr
 | 1 ✅ | `--chain-id` e chain id em tópicos e protocolos (quebra a compatibilidade de rede: requer nova testnet) | pequeno a médio |
 | 2 ✅ | Endurecimento para peers desconhecidos (§1.1): `identify` com `protocol_version` escopado e desconexão de outra rede; `connection_limits`; allowlist de PeerIds nos validadores; `BuildCandidate` só para o comitê; limite de taxa no sync; explicit peers só para bootstraps/comitê | médio |
 | 3 ✅ | `kad` (server/client), `--p2p-external-addr`, bootstrap periódico, discagem até o alvo, pontuação de peers do gossipsub, métricas e testes 1–4 | médio a grande |
-| 4 | `autonat` (endereço externo automático) e seeds DNS (`dnsaddr`) | médio |
+| 4 | `autonat` (endereço externo automático), seeds DNS (`dnsaddr`), métricas de conexões recusadas e backoff para bootstraps de outra rede | médio |
 
 As fases 0 e 1 foram feitas primeiro por serem baratas e corrigirem problemas reais já observados (mistura de redes). A fase 2 é pré-requisito de segurança para qualquer nó aceitar peers fora do comitê, com ou sem Kademlia: o `BuildCandidate` aberto e a falta de limite no sync já são exploráveis hoje por qualquer um que alcance a porta P2P do Bridge. A fase 3 vem quando houver full nodes públicos fora do comitê.
 
