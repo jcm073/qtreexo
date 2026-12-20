@@ -138,4 +138,5 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
   - [x] Backoff exponencial (60 s até 1 h) no religamento de bootstraps de outra rede
   - [x] Testes: promoção a server só com dial-back confirmado, permanência como client sem servidor AutoNAT, bootstrap `/dns4`, contadores de recusa e backoff
   - [ ] `relay` + `dcutr` (hole punching) só se surgir demanda de operadores domésticos
-- [ ] Pontuação de peers por tópico no gossipsub: validar mensagens antes do repasse (`validate_messages` + `report_message_validation_result`) para punir quem propaga blocos/transações inválidos
+- [x] Pontuação de peers por tópico no gossipsub: mensagens só são repassadas depois de validadas (`validate_messages` + `report_message_validation_result`); erros que são culpa certa do remetente (decodificação, tópico errado, assinatura/estrutura inválida) penalizam via P4 e levam à graylist na 3ª rejeição, erros dependentes de estado são ignorados sem penalidade ([P2P_DISCOVERY.md](P2P_DISCOVERY.md) §8)
+- [ ] Verificar assinaturas BFT antes do repasse no gossip (hoje validadas só pelo motor BFT), para que votos/propostas forjados também penalizem o remetente

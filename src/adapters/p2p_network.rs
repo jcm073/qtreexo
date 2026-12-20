@@ -1,3 +1,4 @@
+use crate::adapters::mempool::MempoolError;
 use crate::adapters::node_actor::{
     CompactBlockOutcome, NodeError, NodeEvent, NodeHandle, NodeMode,
 };
@@ -176,6 +177,110 @@ const MAX_PENDING_INBOUND_CONNECTIONS: u32 = 16;
 pub const DEFAULT_SYNC_RATE_LIMIT_PER_SEC: u32 = 20;
 
 pub const P2P_SEALED_AAD: &[u8] = b"blockchain/p2p/sealed/v1";
+
+/// Gossipsub P4 (invalid message deliveries) weight per topic. The penalty is the square of
+/// the decaying counter, so 1-2 rejected messages are tolerated (-10, -40) and the 3rd
+/// (-90) pushes the peer below the graylist threshold (-80): its RPCs are then ignored.
+const INVALID_MESSAGE_DELIVERIES_WEIGHT: f64 = -10.0;
+/// Per-second decay of the invalid-delivery counter: half-life of about one minute.
+const INVALID_MESSAGE_DELIVERIES_DECAY: f64 = 0.9885;
+
+/// Logical gossipsub topic a message arrived on; each topic only carries certain kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GossipTopic {
+    Tx,
+    Blocks,
+    Bft,
+}
+
+impl GossipTopic {
+    /// Whether `msg` (already unwrapped from `Traced`) may be published on this topic.
+    /// `Sealed` envelopes are checked again after decryption against their inner message.
+    fn carries(self, msg: &WireMessage) -> bool {
+        matches!(
+            (self, msg),
+            (_, WireMessage::Sealed(_))
+                | (GossipTopic::Tx, WireMessage::NewTransaction(_))
+                | (
+                    GossipTopic::Blocks,
+                    WireMessage::CompactBlock(_) | WireMessage::FullBlock(_)
+                )
+                | (GossipTopic::Bft, WireMessage::Bft(_))
+        )
+    }
+}
+
+/// Per-topic gossipsub score: P4 punishes peers whose messages we reject; P1/P2 give a small,
+/// capped credit for mesh time and first deliveries. P3 (mesh delivery deficit) stays off: on
+/// a low-traffic network (sparse transactions, ~1 block/s) honest peers would miss any rate
+/// threshold and be pruned.
+fn topic_score_params() -> gossipsub::TopicScoreParams {
+    gossipsub::TopicScoreParams {
+        topic_weight: 1.0,
+        time_in_mesh_weight: 0.0027,
+        time_in_mesh_quantum: Duration::from_secs(1),
+        time_in_mesh_cap: 3600.0,
+        first_message_deliveries_weight: 0.5,
+        first_message_deliveries_decay: 0.9,
+        first_message_deliveries_cap: 20.0,
+        mesh_message_deliveries_weight: 0.0,
+        mesh_failure_penalty_weight: 0.0,
+        invalid_message_deliveries_weight: INVALID_MESSAGE_DELIVERIES_WEIGHT,
+        invalid_message_deliveries_decay: INVALID_MESSAGE_DELIVERIES_DECAY,
+        ..Default::default()
+    }
+}
+
+/// Whether a validation error is the sender's fault regardless of our local state (malformed
+/// or badly signed data, wrong chain), as opposed to errors that depend on what this node
+/// already has (unknown UTXO, stale or future height, duplicate, full mempool), which are
+/// ignored without penalty since an honest peer can trigger them in a race.
+fn is_peer_fault(err: &NodeError) -> bool {
+    match err {
+        NodeError::Domain(e) | NodeError::Mempool(MempoolError::Domain(e)) => {
+            domain_error_is_peer_fault(e)
+        }
+        NodeError::Mempool(MempoolError::Serialization(_)) => true,
+        _ => false,
+    }
+}
+
+fn domain_error_is_peer_fault(err: &DomainError) -> bool {
+    matches!(
+        err,
+        DomainError::InvalidPublicKeyLength { .. }
+            | DomainError::MalformedPublicKey
+            | DomainError::InvalidSignatureLength { .. }
+            | DomainError::MalformedSignature
+            | DomainError::UnsupportedVersion(_)
+            | DomainError::InvalidChainId { .. }
+            | DomainError::TooManyTransactionsInBlock { .. }
+            | DomainError::TooManyInputsInTx { .. }
+            | DomainError::TooManyOutputsInTx { .. }
+            | DomainError::TooManyInputsInBlock { .. }
+            | DomainError::TooManySignaturesInBlock { .. }
+            | DomainError::EmptyInputs { .. }
+            | DomainError::EmptyOutputs { .. }
+            | DomainError::WitnessCountMismatch { .. }
+            | DomainError::ZeroAmountNotAllowed { .. }
+            | DomainError::InputIndexOutOfBounds { .. }
+            | DomainError::PublicKeyHashMismatch { .. }
+            | DomainError::SignatureVerificationFailed { .. }
+            | DomainError::InvalidValidatorIndex { .. }
+            | DomainError::DuplicateValidatorVote { .. }
+            | DomainError::InvalidValidatorSignature { .. }
+            | DomainError::MerkleRootMismatch { .. }
+            | DomainError::SerializationError { .. }
+    )
+}
+
+fn validation_outcome<T>(result: &Result<T, NodeError>) -> gossipsub::MessageAcceptance {
+    match result {
+        Ok(_) => gossipsub::MessageAcceptance::Accept,
+        Err(e) if is_peer_fault(e) => gossipsub::MessageAcceptance::Reject,
+        Err(_) => gossipsub::MessageAcceptance::Ignore,
+    }
+}
 
 /// Hard upper bound on decompressed wire payload size (4 MiB) to mitigate zstd zip-bombs.
 pub const MAX_WIRE_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
@@ -617,6 +722,7 @@ enum P2pControl {
     Dial(Multiaddr),
     KadPeers(oneshot::Sender<Vec<PeerId>>),
     KadServerMode(oneshot::Sender<Option<bool>>),
+    GossipPeerScore(PeerId, oneshot::Sender<Option<f64>>),
     RequestSync {
         from_height: u64,
         max_blocks: u32,
@@ -728,6 +834,17 @@ impl P2pHandle {
         let (tx, rx) = oneshot::channel();
         self.ctrl_tx
             .send(P2pControl::KadServerMode(tx))
+            .await
+            .ok()?;
+        rx.await.ok().flatten()
+    }
+
+    /// Current gossipsub score of `peer` (negative after rejected messages; below -80 the
+    /// peer is graylisted), or `None` if the peer is unknown to gossipsub.
+    pub async fn gossip_peer_score(&self, peer: PeerId) -> Option<f64> {
+        let (tx, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(P2pControl::GossipPeerScore(peer, tx))
             .await
             .ok()?;
         rx.await.ok().flatten()
@@ -967,6 +1084,9 @@ fn build_swarm_with_metrics(
             let gossipsub_config = gossipsub::ConfigBuilder::default()
                 .heartbeat_interval(Duration::from_millis(200))
                 .validation_mode(gossipsub::ValidationMode::Strict)
+                // Messages are forwarded only after `handle_wire_message` validates them and
+                // reports Accept / Ignore / Reject (Reject feeds the P4 topic score).
+                .validate_messages()
                 .max_transmit_size(MAX_WIRE_DECOMPRESSED_BYTES)
                 .message_id_fn(message_id_fn)
                 .build()
@@ -981,6 +1101,12 @@ fn build_swarm_with_metrics(
             // promises. Explicit (trusted) peers bypass it. Loopback is whitelisted when private
             // addresses are allowed, since every in-process / single-host node shares it.
             let mut score_params = gossipsub::PeerScoreParams::default();
+            for logical in [TOPIC_TX, TOPIC_BLOCKS, TOPIC_BFT] {
+                score_params.topics.insert(
+                    gossipsub::IdentTopic::new(scoped_topic(chain_id, logical)).hash(),
+                    topic_score_params(),
+                );
+            }
             if config.allow_private_addrs {
                 score_params
                     .ip_colocation_factor_whitelist
@@ -1351,6 +1477,9 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                 .map(|k| k.mode() == kad::Mode::Server);
                             let _ = reply.send(mode);
                         }
+                        P2pControl::GossipPeerScore(peer, reply) => {
+                            let _ = reply.send(swarm.behaviour().gossipsub.peer_score(&peer));
+                        }
                         P2pControl::RequestSync {
                             from_height,
                             max_blocks,
@@ -1658,11 +1787,23 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                         }
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Gossipsub(gossipsub::Event::Message {
                             propagation_source,
+                            message_id,
                             message,
-                            ..
                         })) => {
                             let comp_len = message.data.len() as u64;
-                            match decode_zstd_with_stats::<WireMessage>(&message.data) {
+                            let topic = if message.topic == tx_topic.hash() {
+                                Some(GossipTopic::Tx)
+                            } else if message.topic == block_topic.hash() {
+                                Some(GossipTopic::Blocks)
+                            } else if message.topic == bft_topic.hash() {
+                                Some(GossipTopic::Bft)
+                            } else {
+                                None
+                            };
+                            let acceptance = match topic {
+                                // Only subscribed topics are delivered; be defensive anyway.
+                                None => gossipsub::MessageAcceptance::Ignore,
+                                Some(topic) => match decode_zstd_with_stats::<WireMessage>(&message.data) {
                                 Ok((decoded_msg, raw_len)) => {
                                     let (wire_msg, remote_ctx) =
                                         match unwrap_traced_wire_message(decoded_msg, trace_propagation) {
@@ -1670,6 +1811,13 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                             Err(err_kind) => {
                                                 metrics.record_p2p_message("in", "gossipsub", err_kind);
                                                 tracing::warn!(%propagation_source, err_kind, "rejected invalid WireMessage::Traced");
+                                                report_gossip_validation(
+                                                    &mut swarm,
+                                                    &metrics,
+                                                    &message_id,
+                                                    &propagation_source,
+                                                    gossipsub::MessageAcceptance::Reject,
+                                                );
                                                 continue;
                                             }
                                         };
@@ -1692,27 +1840,42 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                     {
                                         let _ = span.set_parent(otel_cx);
                                     }
-                                    handle_wire_message(
-                                        &mut swarm,
-                                        &node_handle,
-                                        &bft_tx_loop,
-                                        &connected_peers,
-                                        Some(source),
-                                        kem_secret.as_deref(),
-                                        trace_propagation,
-                                        remote_ctx,
-                                        &mut pending_sync,
-                                        &metrics,
-                                        wire_msg,
-                                    )
-                                    .instrument(span)
-                                    .await;
+                                    if topic.carries(&wire_msg) {
+                                        handle_wire_message(
+                                            &mut swarm,
+                                            &node_handle,
+                                            &bft_tx_loop,
+                                            &connected_peers,
+                                            Some(source),
+                                            kem_secret.as_deref(),
+                                            trace_propagation,
+                                            remote_ctx,
+                                            &mut pending_sync,
+                                            &metrics,
+                                            topic,
+                                            wire_msg,
+                                        )
+                                        .instrument(span)
+                                        .await
+                                    } else {
+                                        tracing::warn!(%propagation_source, kind, ?topic, "rejected gossip message published on the wrong topic");
+                                        gossipsub::MessageAcceptance::Reject
+                                    }
                                 }
                                 Err(err) => {
                                     metrics.record_p2p_message("in", "gossipsub", "decode_error");
                                     tracing::warn!(%propagation_source, error = %err, "rejected malformed or oversized gossipsub message");
+                                    gossipsub::MessageAcceptance::Reject
                                 }
-                            }
+                            },
+                            };
+                            report_gossip_validation(
+                                &mut swarm,
+                                &metrics,
+                                &message_id,
+                                &propagation_source,
+                                acceptance,
+                            );
                         }
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Sync(sync_ev)) => {
                             match sync_ev {
@@ -2265,18 +2428,26 @@ fn handle_wire_message<'a>(
     remote_ctx: Option<WireTraceContext>,
     pending_sync: &'a mut HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)>,
     metrics: &'a QtreexoMetrics,
+    topic: GossipTopic,
     msg: WireMessage,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = gossipsub::MessageAcceptance> + Send + 'a>>
+{
+    use gossipsub::MessageAcceptance;
     Box::pin(async move {
         match msg {
             WireMessage::NewTransaction(tx) => {
-                let _ = node_handle.submit_remote_tx(tx).await;
+                validation_outcome(&node_handle.submit_remote_tx(tx).await)
             }
             WireMessage::Bft(bft_msg) => {
+                // Signatures are verified by the BFT engine against the committee, off this
+                // loop; the gossip layer only checks that the message decodes.
                 let _ = bft_tx.send((*bft_msg, remote_ctx));
+                MessageAcceptance::Accept
             }
             WireMessage::CompactBlock(compact) => {
-                match node_handle.apply_compact_block(compact).await {
+                let result = node_handle.apply_compact_block(compact).await;
+                let acceptance = validation_outcome(&result);
+                match result {
                     Ok(CompactBlockOutcome::Applied) => {}
                     Ok(CompactBlockOutcome::NeedMissingTxs {
                         block_hash,
@@ -2329,44 +2500,55 @@ fn handle_wire_message<'a>(
                     }
                     Err(_) => {}
                 }
+                // A block missing transactions is still relayed (Accept): peers that already
+                // have them can apply it. A block from the future is ignored, not penalised.
+                acceptance
             }
-            WireMessage::FullBlock(pkg) => match node_handle.apply_remote_block(pkg).await {
-                Ok(()) => {}
-                Err(NodeError::Domain(DomainError::InvalidHeight { expected, actual }))
-                    if actual > expected =>
-                {
-                    if let Some(peer) = pick_sync_peer(source_peer, connected_peers) {
-                        let active_ctx = if trace_propagation {
-                            WireTraceContext::from_current_span()
-                        } else {
-                            None
-                        };
-                        dispatch_sync_request(
-                            swarm,
-                            &peer,
-                            SyncRequest::GetBlocks {
-                                from_height: expected,
-                                max_blocks: 64,
-                            },
-                            trace_propagation,
-                            active_ctx,
-                            tracing::Span::current(),
-                            pending_sync,
-                            metrics,
-                        );
+            WireMessage::FullBlock(pkg) => {
+                let result = node_handle.apply_remote_block(pkg).await;
+                let acceptance = validation_outcome(&result);
+                match result {
+                    Ok(()) => {}
+                    Err(NodeError::Domain(DomainError::InvalidHeight { expected, actual }))
+                        if actual > expected =>
+                    {
+                        if let Some(peer) = pick_sync_peer(source_peer, connected_peers) {
+                            let active_ctx = if trace_propagation {
+                                WireTraceContext::from_current_span()
+                            } else {
+                                None
+                            };
+                            dispatch_sync_request(
+                                swarm,
+                                &peer,
+                                SyncRequest::GetBlocks {
+                                    from_height: expected,
+                                    max_blocks: 64,
+                                },
+                                trace_propagation,
+                                active_ctx,
+                                tracing::Span::current(),
+                                pending_sync,
+                                metrics,
+                            );
+                        }
                     }
+                    Err(_) => {}
                 }
-                Err(_) => {}
-            },
+                acceptance
+            }
             WireMessage::Sealed(envelope) => {
                 if let Some(dk) = kem_secret
                     && let Ok(inner_bytes) = PqKem::open_envelope(dk, P2P_SEALED_AAD, &envelope)
                     && let Ok(inner_msg) = postcard::from_bytes::<WireMessage>(&inner_bytes)
-                    && !matches!(
+                {
+                    if matches!(
                         inner_msg,
                         WireMessage::Sealed(_) | WireMessage::Traced { .. }
-                    )
-                {
+                    ) || !topic.carries(&inner_msg)
+                    {
+                        return MessageAcceptance::Reject;
+                    }
                     handle_wire_message(
                         swarm,
                         node_handle,
@@ -2378,16 +2560,42 @@ fn handle_wire_message<'a>(
                         remote_ctx,
                         pending_sync,
                         metrics,
+                        topic,
                         inner_msg,
                     )
-                    .await;
+                    .await
+                } else {
+                    // Without our KEM key (or addressed to a different one) we cannot judge it.
+                    MessageAcceptance::Ignore
                 }
             }
             WireMessage::Traced { .. } => {
                 // Top-level Traced envelopes are unwrapped before dispatch; reject unexpected nested forms.
+                MessageAcceptance::Reject
             }
         }
     })
+}
+
+/// Reports the validation verdict so gossipsub forwards (Accept), drops (Ignore) or drops and
+/// penalises the propagation source (Reject, P4 topic score).
+fn report_gossip_validation(
+    swarm: &mut Swarm<BlockchainBehaviour>,
+    metrics: &QtreexoMetrics,
+    message_id: &gossipsub::MessageId,
+    propagation_source: &PeerId,
+    acceptance: gossipsub::MessageAcceptance,
+) {
+    let kind = match acceptance {
+        gossipsub::MessageAcceptance::Accept => "validation_accept",
+        gossipsub::MessageAcceptance::Ignore => "validation_ignore",
+        gossipsub::MessageAcceptance::Reject => "validation_reject",
+    };
+    metrics.record_p2p_message("in", "gossipsub", kind);
+    swarm
+        .behaviour_mut()
+        .gossipsub
+        .report_message_validation_result(message_id, propagation_source, acceptance);
 }
 
 #[cfg(test)]

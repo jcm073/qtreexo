@@ -1,6 +1,6 @@
 # Estudo: descoberta de peers em WAN (Kademlia)
 
-Status: **fases 0–4 implementadas** (mDNS opt-in, `--chain-id` nos nomes P2P, endurecimento para peers desconhecidos §5, descoberta via Kademlia §6, AutoNAT e bootstraps DNS §7); `relay`/`dcutr` ficam para quando houver demanda. Desenho revisado revisada contra o código atual e a API do libp2p 0.57.1 (`libp2p-identify` 0.48, `libp2p-kad` 0.49). Corresponde ao item "Descoberta de peers em WAN" da Etapa 7 do [ROADMAP](ROADMAP.MD).
+Status: **fases 0–4 implementadas** (mDNS opt-in, `--chain-id` nos nomes P2P, endurecimento para peers desconhecidos §5, descoberta via Kademlia §6, AutoNAT e bootstraps DNS §7), mais a pontuação de peers por tópico no gossipsub §8; `relay`/`dcutr` ficam para quando houver demanda. Desenho revisado contra o código atual e a API do libp2p 0.57.1 (`libp2p-identify` 0.48, `libp2p-kad` 0.49). Corresponde ao item "Descoberta de peers em WAN" da Etapa 7 do [ROADMAP](ROADMAP.MD).
 
 ## 1. Problema
 
@@ -138,7 +138,7 @@ As duas pendências registradas aqui (métrica de conexões recusadas e religame
 | Bootstrap periódico | `set_periodic_bootstrap_interval(5 min)` do próprio libp2p-kad | o desenho previa um timer próprio |
 | Discagem até o alvo | a cada 10 s (`discovery_interval`), disca peers da tabela até 8 de saída (`target_outbound_peers`), com no máximo um por prefixo IPv4 /16 em modo WAN; tabela insuficiente → `get_closest_peers(PeerId aleatório)` | — |
 | Bootstraps como âncoras | com kad ligado, todo bootstrap sem conexão de saída é rediscado, mesmo que o nó já tenha muitos peers | — |
-| Pontuação de peers do gossipsub | `with_peer_score` com os parâmetros padrão: penaliza mais de 10 peers no mesmo IP (Sybil barato) e promessas de gossip quebradas; loopback vai para a whitelist com `--p2p-allow-private-addrs` | **sem parâmetros por tópico**: P2–P4 dependem de o nó reportar a validação de cada mensagem (`validate_messages` + `report_message_validation_result`), o que o código ainda não faz |
+| Pontuação de peers do gossipsub | `with_peer_score` com os parâmetros padrão: penaliza mais de 10 peers no mesmo IP (Sybil barato) e promessas de gossip quebradas; loopback vai para a whitelist com `--p2p-allow-private-addrs` | parâmetros por tópico adicionados depois da fase 4 (§8) |
 | Métricas | `protocol="kad"` no `qtreexo_p2p_messages_total` e o gauge `qtreexo_p2p_kad_routing_table_peers` | sem contadores dedicados de consultas/discagens |
 
 Testes (`tests/kad_discovery_tests.rs`):
@@ -148,7 +148,6 @@ Testes (`tests/kad_discovery_tests.rs`):
 - Protocolo, parsing do `--kad` e filtro de endereços WAN/LAN.
 
 Próximos passos:
-- **Pontuação por tópico:** validar as mensagens de gossip antes de repassá-las (`validate_messages`) e reportar o resultado, para ativar P2–P4 e punir quem propaga blocos/transações inválidos.
 
 ## 7. Fase 4 implementada
 
@@ -163,4 +162,25 @@ Próximos passos:
 
 Testes: `autonat_moves_auto_mode_to_server_only_when_reachability_is_confirmed` (promoção com servidor AutoNAT e permanência como client sem ele), `dns_bootstrap_address_is_resolved_and_dialed`, `foreign_network_bootstrap_is_backed_off` (sem o backoff, o teste vê 5 rediscagens em 5 s em vez de 1) e as métricas de recusa no teste de allowlist/limite. `P2pHandle::kad_server_mode()` expõe o modo atual do kad para diagnóstico.
 
-Próximo passo: pontuação de peers por tópico no gossipsub (validar as mensagens antes de repassá-las e reportar o resultado, ativando P2–P4).
+## 8. Pontuação de peers por tópico
+
+O gossipsub roda com `validate_messages()`: nenhuma mensagem é repassada antes de o nó validá-la e reportar o veredito com `report_message_validation_result`.
+
+| Veredito | Quando | Efeito |
+|---|---|---|
+| `Accept` | transação aceita na mempool, bloco aplicado, bloco compacto aguardando transações (quem já as tem consegue aplicá-lo), mensagens BFT que decodificam | repassada |
+| `Ignore` | erro que depende do estado local: UTXO desconhecido, altura futura ou antiga, duplicata, mempool cheia, envelope `Sealed` que não abrimos | descartada, sem penalidade |
+| `Reject` | culpa certa de quem enviou: zstd/postcard inválido, `Traced` aninhado, tipo de mensagem no tópico errado (ex.: transação em `bft/v1`), assinatura ML-DSA inválida, chave ou assinatura malformada, chain id errado, limites estruturais, raiz Merkle errada, voto de validador inválido ou duplicado | descartada e penaliza o peer que a repassou (P4) |
+
+Parâmetros por tópico (iguais em `tx`, `blocks` e `bft`):
+- **P4:** peso -10 sobre o quadrado do contador, com meia-vida de cerca de 1 min. Uma ou duas rejeições são toleradas (-10, -40); a terceira (-90) passa do limite de graylist (-80), e a partir daí o nó ignora as RPCs do peer até a pontuação se recuperar.
+- **P1/P2:** pequeno crédito por tempo na malha e por primeiras entregas, limitado a cerca de +10 cada. Não dá para um peer acumular crédito suficiente para absorver rejeições.
+- **P3/P3b** (déficit de entregas na malha): desligados. Com tráfego baixo (poucas transações, cerca de 1 bloco/s), qualquer limiar de taxa penalizaria peers honestos.
+
+A graylist também vale para *explicit peers* (bootstraps, allowlist): um validador com versão incompatível que gere rejeições fica visível em `qtreexo_p2p_messages_total{kind="validation_reject"}`.
+
+Métricas: `protocol="gossipsub", kind="validation_accept"|"validation_ignore"|"validation_reject"`. `P2pHandle::gossip_peer_score(peer)` expõe a pontuação atual para diagnóstico.
+
+Teste: `rejected_gossip_is_not_forwarded_and_graylists_the_sender` (atacante → vítima → observador). Três transações publicadas no tópico BFT levam a pontuação do atacante abaixo de -80, o observador honesto não é penalizado e nada chega a ele. Trocando o `Reject` por `Accept`, o teste falha.
+
+Limitação conhecida: mensagens BFT são aceitas assim que decodificam, porque a assinatura é verificada pelo motor BFT contra o comitê, fora do loop de rede. Uma mensagem BFT com assinatura inválida ainda é repassada (como antes) e não penaliza quem a enviou.
