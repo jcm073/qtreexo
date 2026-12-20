@@ -676,3 +676,255 @@ async fn live_four_node_bft_consensus_over_quic_v1() {
         n.shutdown().await;
     }
 }
+
+/// Stateless validators hold no UTXO set or mempool, so on their own they can only propose
+/// coinbase-only blocks. A non-voting Bridge acting as block builder must get a matured L1
+/// Peg-In into a block *proposed by a validator* (via `SyncRequest::BuildCandidate`).
+#[tokio::test]
+async fn stateless_proposers_include_bridge_built_pegin() {
+    use blockchain::adapters::l1_settlement::StaticL1Settlement;
+    use blockchain::domain::model::BitcoinL1Origin;
+    use blockchain::ports::settlement::ObservedL1PegIn;
+    use std::sync::Arc;
+
+    let seeds: Vec<MlDsaSecretSeed> = (40u8..44)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
+    let committee = CommitteeConfig::bft(pks.clone()).unwrap();
+
+    // Deposit confirmed at L1 height 100 matures at 106: not yet mature at the initial tip.
+    let recipient = [0xAB; 32];
+    let pegin = ObservedL1PegIn {
+        origin: BitcoinL1Origin {
+            l1_txid: [0x77; 32],
+            l1_vout: 1,
+            l1_block_height: 100,
+        },
+        amount_sats: 50_000,
+        recipient_pk_hash: recipient,
+    };
+
+    // Node 0: non-voting Bridge; nodes 1..=4: stateless validators 0..=3.
+    let dbs: Vec<TempPath> = (0..5)
+        .map(|i| TempPath::new(&format!("builder_{i}"), "redb"))
+        .collect();
+    let mut nodes = Vec::new();
+    let mut l1s = Vec::new();
+    for (i, db) in dbs.iter().enumerate() {
+        let mut cfg = if i == 0 {
+            NodeConfig::bridge(&db.path)
+        } else {
+            NodeConfig::validator(&db.path)
+        };
+        cfg.committee = Some(committee.clone());
+        let l1 = Arc::new(StaticL1Settlement::new(100));
+        l1.register_pegin(pegin.clone());
+        cfg.l1_settlement = l1.clone();
+        l1s.push(l1);
+        nodes.push(spawn_node_actor(cfg).unwrap());
+    }
+
+    let mut p2ps = Vec::new();
+    let mut addrs = Vec::new();
+    for node in &nodes {
+        let mut p2p = spawn_p2p(
+            P2pConfig {
+                listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+                bootstrap_peers: addrs.clone(),
+                ..P2pConfig::default()
+            },
+            node.clone(),
+        )
+        .unwrap();
+        let addr = tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_listen_addr())
+            .await
+            .unwrap()
+            .unwrap();
+        addrs.push(addr);
+        p2ps.push(p2p);
+    }
+    for p2p in &mut p2ps {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_peers(4))
+                .await
+                .unwrap(),
+            "all 5 nodes must mesh"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut drivers = Vec::new();
+    for v in 0..4usize {
+        let mut bft_cfg =
+            BftDriverConfig::new(committee.clone(), Some((v as u16, seeds[v].clone())));
+        bft_cfg.reward_to = Some(pks[v].to_pubkey_hash());
+        bft_cfg.propose_interval_ms = 150;
+        bft_cfg.base_timeout_ms = 1_500;
+        bft_cfg.max_timeout_ms = 6_000;
+        bft_cfg.block_builder_timeout_ms = 800;
+        bft_cfg.block_builders = vec![p2ps[0].peer_id];
+        drivers.push(
+            spawn_bft_driver(bft_cfg, nodes[v + 1].clone(), p2ps[v + 1].clone())
+                .await
+                .unwrap(),
+        );
+    }
+
+    async fn min_height(nodes: &[blockchain::adapters::node_actor::NodeHandle]) -> u64 {
+        let mut m = u64::MAX;
+        for n in nodes {
+            m = m.min(n.status().await.unwrap().height);
+        }
+        m
+    }
+
+    // Phase A: the chain advances before the deposit matures.
+    let mut ok = false;
+    for _ in 0..150 {
+        if min_height(&nodes).await >= 2 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        ok,
+        "BFT network with a non-voting Bridge must finalize blocks"
+    );
+    assert_eq!(nodes[0].get_balance(recipient).await.unwrap().balance, 0);
+
+    // Phase B: L1 advances past maturity on every node; the next block must mint the Peg-In.
+    for l1 in &l1s {
+        l1.set_height(110);
+    }
+    let mut minted = false;
+    for _ in 0..200 {
+        if nodes[0].get_balance(recipient).await.unwrap().balance == 50_000 {
+            minted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        minted,
+        "a matured Peg-In must be minted in a block proposed by a stateless validator"
+    );
+
+    // The Peg-In block was proposed by a validator (votes from the committee) and every
+    // node agrees on it; validators still store zero UTXOs.
+    let tip = nodes[0].status().await.unwrap().height;
+    let mut pegin_height = None;
+    for h in 1..=tip {
+        let pkg = nodes[0].get_block_package(h).await.unwrap().unwrap();
+        if pkg.block.transactions.iter().any(|tx| tx.is_pegin()) {
+            assert!(pkg.block.committee_votes.len() >= 3);
+            pegin_height = Some(h);
+            break;
+        }
+    }
+    let pegin_height = pegin_height.expect("Peg-In transaction must be on chain");
+    let mut agreed = false;
+    for _ in 0..100 {
+        if min_height(&nodes).await >= pegin_height {
+            agreed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(agreed, "all nodes must reach the Peg-In block");
+    let reference = nodes[0]
+        .get_block_package(pegin_height)
+        .await
+        .unwrap()
+        .unwrap()
+        .block
+        .hash();
+    for n in &nodes[1..] {
+        let got = n.get_block_package(pegin_height).await.unwrap().unwrap();
+        assert_eq!(got.block.hash(), reference);
+        assert_eq!(n.status().await.unwrap().utxo_count, 0);
+    }
+
+    for d in drivers {
+        d.shutdown();
+    }
+    for p in p2ps {
+        p.shutdown();
+    }
+    for n in nodes {
+        n.shutdown().await;
+    }
+}
+
+/// Anti-censorship guards on the stateless proposer side:
+/// - a candidate that advances the L1 window but omits a matured Peg-In is flagged,
+/// - the proposer's own fallback block never advances the L1 window, so a deposit missed
+///   while no builder answered stays mintable in a later block.
+#[tokio::test]
+async fn proposer_flags_censored_pegins_and_fallback_keeps_l1_window() {
+    use blockchain::adapters::l1_settlement::StaticL1Settlement;
+    use blockchain::domain::model::BitcoinL1Origin;
+    use blockchain::ports::settlement::ObservedL1PegIn;
+    use std::sync::Arc;
+
+    let origin = BitcoinL1Origin {
+        l1_txid: [0x55; 32],
+        l1_vout: 0,
+        l1_block_height: 100,
+    };
+    let l1 = Arc::new(StaticL1Settlement::new(110)); // deposit matured at 106
+    l1.register_pegin(ObservedL1PegIn {
+        origin: origin.clone(),
+        amount_sats: 21_000,
+        recipient_pk_hash: [0xCD; 32],
+    });
+    let db = TempPath::new("censor", "redb");
+    let mut cfg = NodeConfig::validator(&db.path);
+    cfg.l1_settlement = l1;
+    let node = spawn_node_actor(cfg).unwrap();
+
+    // Builder-style candidate claiming L1 height 110 without the Peg-In: censored.
+    let seed = MlDsaSecretSeed::from_bytes(&[9; 32]).unwrap();
+    let cb = Transaction::coinbase(
+        DEFAULT_CHAIN_ID,
+        1,
+        vec![TxOut::standard(5_000, seed.public_key().to_pubkey_hash())],
+    );
+    let block = StumpValidator::build_candidate_block(
+        &Stump::new(),
+        &ChainTip::default(),
+        DEFAULT_CHAIN_ID,
+        110,
+        vec![cb],
+        &[],
+        &Proof::default(),
+        [0u8; 32],
+        1_000,
+    )
+    .unwrap();
+    let censored = BlockPackage {
+        block,
+        spent_utxos: Vec::new(),
+        proof_bytes: Vec::new(),
+    };
+    assert_eq!(
+        node.missing_matured_pegins(censored).await.unwrap(),
+        Some(vec![origin]),
+        "a candidate omitting a matured Peg-In in its L1 window must be flagged"
+    );
+
+    // The stateless fallback block keeps the parent's L1 height (genesis: 0) and so
+    // leaves the deposit's window open; it also omits nothing within that window.
+    let own = node
+        .build_candidate_package(Some([0xEE; 32]), [0u8; 32], 100)
+        .await
+        .unwrap();
+    assert_eq!(own.block.header.l1_anchor_height, 0);
+    assert_eq!(
+        node.missing_matured_pegins(own).await.unwrap(),
+        Some(Vec::new())
+    );
+
+    node.shutdown().await;
+}

@@ -1,9 +1,11 @@
-use crate::adapters::node_actor::{CompactBlockOutcome, NodeError, NodeEvent, NodeHandle};
+use crate::adapters::node_actor::{
+    CompactBlockOutcome, NodeError, NodeEvent, NodeHandle, NodeMode,
+};
 use crate::adapters::observability::{QtreexoMetrics, WireTraceContext};
 use crate::domain::bft::BftMessage;
 use crate::domain::crypto::{Hash256, PqKem, PqKemSecretKey, PqSealedEnvelope, hash};
 use crate::domain::error::DomainError;
-use crate::domain::model::{BlockPackage, CompactBlock, Transaction};
+use crate::domain::model::{BlockPackage, CompactBlock, MAX_TXS_PER_BLOCK, Transaction};
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
     futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt},
@@ -19,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -102,6 +105,16 @@ pub enum SyncRequest {
         ctx: WireTraceContext,
         payload: Vec<u8>,
     },
+    /// Asks a block builder (a Bridge: full UTXO set, mempool and L1 Peg-In observer) for a
+    /// candidate block on top of `parent_hash`, so a stateless BFT proposer can include user
+    /// transactions and matured Peg-Ins. Non-builders, or a builder on a different tip, answer
+    /// `SyncResponse::Candidate(None)`. The proposer fully re-validates whatever it receives.
+    BuildCandidate {
+        parent_hash: Hash256,
+        reward_to: Option<Hash256>,
+        anchor_txid: Hash256,
+        max_txs: u32,
+    },
 }
 
 fn wire_message_kind(msg: &WireMessage) -> &'static str {
@@ -124,6 +137,15 @@ fn sync_request_kind(req: &SyncRequest) -> &'static str {
         SyncRequest::GetBlocks { .. } => "get_blocks",
         SyncRequest::GetBlockTxs { .. } => "get_block_txs",
         SyncRequest::Traced { .. } => "traced",
+        SyncRequest::BuildCandidate { .. } => "build_candidate",
+    }
+}
+
+fn sync_response_kind(resp: &SyncResponse) -> &'static str {
+    match resp {
+        SyncResponse::Blocks(_) => "blocks_resp",
+        SyncResponse::BlockTxs { .. } => "block_txs_resp",
+        SyncResponse::Candidate(_) => "candidate_resp",
     }
 }
 
@@ -135,6 +157,8 @@ pub enum SyncResponse {
         block_hash: Hash256,
         txs: Vec<(u32, Transaction)>,
     },
+    /// Answer to `SyncRequest::BuildCandidate`.
+    Candidate(Option<BlockPackage>),
 }
 
 fn encode_zstd_with_stats<T: Serialize>(value: &T) -> Result<(Vec<u8>, usize), NetworkError> {
@@ -421,6 +445,31 @@ enum P2pControl {
         compressed: Vec<u8>,
         raw_len: usize,
     },
+    RequestCandidates {
+        builders: Vec<PeerId>,
+        parent_hash: Hash256,
+        reward_to: Option<Hash256>,
+        anchor_txid: Hash256,
+        max_txs: u32,
+        reply: mpsc::Sender<BlockPackage>,
+        span: tracing::Span,
+    },
+}
+
+/// How long a Bridge holds a `BuildCandidate` request waiting to apply the requested parent.
+const CANDIDATE_PARENT_WAIT: Duration = Duration::from_secs(1);
+
+/// Maximum candidate packages collected per `request_block_candidates` call.
+const MAX_CANDIDATES_PER_REQUEST: usize = 8;
+
+/// Inbound `BuildCandidate` requests are served off the swarm loop (building a block may wait
+/// on Bitcoin L1 Esplora I/O); at most one build runs at a time, extra requests get `None`.
+struct CandidateServer {
+    responses_tx: mpsc::Sender<(
+        request_response::ResponseChannel<SyncResponse>,
+        SyncResponse,
+    )>,
+    in_flight: Arc<AtomicBool>,
 }
 
 type BftBroadcastPayload = (BftMessage, Option<WireTraceContext>);
@@ -529,6 +578,49 @@ impl P2pHandle {
             })
             .await
             .map_err(|_| NetworkError::ChannelClosed)
+    }
+
+    /// Asks the connected, explicitly trusted `builders` for a candidate block on top of
+    /// `parent_hash` (`SyncRequest::BuildCandidate`) and returns the packages offered before
+    /// `timeout` (early once every builder has answered). Only these peers are ever asked, so
+    /// an arbitrary peer cannot feed this proposer blocks; offers are still validated by the
+    /// caller before use.
+    pub async fn request_block_candidates(
+        &self,
+        builders: &[PeerId],
+        parent_hash: Hash256,
+        reward_to: Option<Hash256>,
+        anchor_txid: Hash256,
+        max_txs: u32,
+        timeout: Duration,
+    ) -> Vec<BlockPackage> {
+        let (reply, mut rx) = mpsc::channel(MAX_CANDIDATES_PER_REQUEST);
+        if self
+            .ctrl_tx
+            .send(P2pControl::RequestCandidates {
+                builders: builders.to_vec(),
+                parent_hash,
+                reward_to,
+                anchor_txid,
+                max_txs,
+                reply,
+                span: tracing::Span::current(),
+            })
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        while out.len() < MAX_CANDIDATES_PER_REQUEST {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(pkg)) => out.push(pkg),
+                // All peers answered (senders dropped) or the deadline passed.
+                Ok(None) | Err(_) => break,
+            }
+        }
+        out
     }
 
     pub async fn publish_message(
@@ -723,6 +815,14 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         let mut outbound_addrs: HashMap<ConnectionId, Multiaddr> = HashMap::new();
         let mut pending_sync: HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)> =
             HashMap::new();
+        // Outstanding `BuildCandidate` requests -> the caller's collector channel.
+        let mut pending_candidates: HashMap<OutboundRequestId, mpsc::Sender<BlockPackage>> =
+            HashMap::new();
+        let (candidate_resp_tx, mut candidate_resp_rx) = mpsc::channel(16);
+        let candidate_server = CandidateServer {
+            responses_tx: candidate_resp_tx,
+            in_flight: Arc::new(AtomicBool::new(false)),
+        };
         metrics.set_p2p_transport_connections(0, 0);
 
         loop {
@@ -749,8 +849,58 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                         }
                     }
                 }
+                Some((channel, response)) = candidate_resp_rx.recv() => {
+                    let resp_kind = sync_response_kind(&response);
+                    if swarm
+                        .behaviour_mut()
+                        .sync
+                        .send_response(channel, response)
+                        .is_ok()
+                    {
+                        metrics.record_p2p_message("out", "sync_unicast", resp_kind);
+                    }
+                }
                 Some(ctrl) = ctrl_rx.recv() => {
                     match ctrl {
+                        P2pControl::RequestCandidates {
+                            builders,
+                            parent_hash,
+                            reward_to,
+                            anchor_txid,
+                            max_txs,
+                            reply,
+                            span,
+                        } => {
+                            if pending_candidates.len() >= 128 {
+                                pending_candidates.retain(|id, _| pending_sync.contains_key(id));
+                            }
+                            let trace_ctx = if trace_propagation {
+                                span.in_scope(WireTraceContext::from_current_span)
+                            } else {
+                                None
+                            };
+                            for peer in builders.iter().filter(|p| connected_peers.contains(p)) {
+                                let req = SyncRequest::BuildCandidate {
+                                    parent_hash,
+                                    reward_to,
+                                    anchor_txid,
+                                    max_txs,
+                                };
+                                let req_id = dispatch_sync_request(
+                                    &mut swarm,
+                                    peer,
+                                    req,
+                                    trace_propagation,
+                                    trace_ctx,
+                                    span.clone(),
+                                    &mut pending_sync,
+                                    &metrics,
+                                );
+                                pending_candidates.insert(req_id, reply.clone());
+                            }
+                            // `reply` drops here: the caller's channel closes once every
+                            // per-peer clone is resolved (answer, failure or timeout).
+                        }
                         P2pControl::Dial(addr) => {
                             let _ = swarm.dial(addr);
                         }
@@ -1037,6 +1187,8 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                         message,
                                         trace_propagation,
                                         &mut pending_sync,
+                                        &mut pending_candidates,
+                                        &candidate_server,
                                         &metrics,
                                     )
                                     .await;
@@ -1047,6 +1199,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                     error,
                                     ..
                                 } => {
+                                    pending_candidates.remove(&request_id);
                                     if let Some((_, kind, _)) = pending_sync.remove(&request_id) {
                                         metrics.record_p2p_message("in", "sync_unicast", "failure");
                                         tracing::warn!(%peer, kind, error = %error, "unicast sync request failed");
@@ -1115,7 +1268,9 @@ fn unwrap_traced_payload<T: for<'de> Deserialize<'de>>(
 
 /// Strips at most one non-recursive `WireMessage::Traced` layer, rejecting nested `Traced` payloads,
 /// and retains the remote `WireTraceContext` only when `trace_propagation == true`.
-fn unwrap_traced_wire_message(
+///
+/// Applied by the gossip handler to every decoded inbound message (public for fuzzing).
+pub fn unwrap_traced_wire_message(
     msg: WireMessage,
     trace_propagation: bool,
 ) -> Result<(WireMessage, Option<WireTraceContext>), &'static str> {
@@ -1129,7 +1284,9 @@ fn unwrap_traced_wire_message(
     }
 }
 
-fn unwrap_traced_sync_request(
+/// `SyncRequest` counterpart of [`unwrap_traced_wire_message`], applied to every inbound unicast
+/// sync request (public for fuzzing).
+pub fn unwrap_traced_sync_request(
     req: SyncRequest,
     trace_propagation: bool,
 ) -> Result<(SyncRequest, Option<WireTraceContext>), &'static str> {
@@ -1153,7 +1310,7 @@ fn dispatch_sync_request(
     span: tracing::Span,
     pending_sync: &mut HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)>,
     metrics: &QtreexoMetrics,
-) {
+) -> OutboundRequestId {
     let kind = sync_request_kind(&req);
     let wire_req = if trace_propagation
         && let Some(ctx) = trace_ctx
@@ -1170,8 +1327,10 @@ fn dispatch_sync_request(
     let req_id = swarm.behaviour_mut().sync.send_request(peer, wire_req);
     pending_sync.insert(req_id, (Instant::now(), kind, span));
     metrics.record_p2p_message("out", "sync_unicast", kind);
+    req_id
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_sync_event(
     swarm: &mut Swarm<BlockchainBehaviour>,
     node_handle: &NodeHandle,
@@ -1179,6 +1338,8 @@ async fn handle_sync_event(
     message: request_response::Message<SyncRequest, SyncResponse>,
     trace_propagation: bool,
     pending_sync: &mut HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)>,
+    pending_candidates: &mut HashMap<OutboundRequestId, mpsc::Sender<BlockPackage>>,
+    candidate_server: &CandidateServer,
     metrics: &QtreexoMetrics,
 ) {
     match message {
@@ -1202,6 +1363,26 @@ async fn handle_sync_event(
                 && let Some(otel_cx) = ctx.to_remote_context()
             {
                 let _ = span.set_parent(otel_cx);
+            }
+
+            if let SyncRequest::BuildCandidate {
+                parent_hash,
+                reward_to,
+                anchor_txid,
+                max_txs,
+            } = inner_req
+            {
+                serve_build_candidate(
+                    node_handle,
+                    candidate_server,
+                    channel,
+                    parent_hash,
+                    reward_to,
+                    anchor_txid,
+                    max_txs,
+                    span,
+                );
+                return;
             }
 
             let response = async {
@@ -1241,15 +1422,14 @@ async fn handle_sync_event(
                         SyncResponse::BlockTxs { block_hash, txs }
                     }
                     SyncRequest::Traced { .. } => SyncResponse::Blocks(Vec::new()),
+                    // Intercepted above and served off the swarm loop.
+                    SyncRequest::BuildCandidate { .. } => SyncResponse::Candidate(None),
                 }
             }
             .instrument(span)
             .await;
 
-            let resp_kind = match &response {
-                SyncResponse::Blocks(_) => "blocks_resp",
-                SyncResponse::BlockTxs { .. } => "block_txs_resp",
-            };
+            let resp_kind = sync_response_kind(&response);
             if swarm
                 .behaviour_mut()
                 .sync
@@ -1271,11 +1451,18 @@ async fn handle_sync_event(
                 tracing::Span::none()
             };
 
-            let resp_kind = match &response {
-                SyncResponse::Blocks(_) => "blocks_resp",
-                SyncResponse::BlockTxs { .. } => "block_txs_resp",
-            };
+            let resp_kind = sync_response_kind(&response);
             metrics.record_p2p_message("in", "sync_unicast", resp_kind);
+
+            if let SyncResponse::Candidate(offer) = response {
+                // Dropping the collector clone (answered) lets the caller stop waiting early.
+                if let Some(collector) = pending_candidates.remove(&request_id)
+                    && let Some(pkg) = offer
+                {
+                    let _ = collector.try_send(pkg);
+                }
+                return;
+            }
 
             async {
                 match response {
@@ -1296,10 +1483,106 @@ async fn handle_sync_event(
                         );
                         let _ = node_handle.complete_compact_block(block_hash, txs).await;
                     }
+                    SyncResponse::Candidate(_) => {}
                 }
             }
             .instrument(caller_span)
             .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_build_candidate(
+    node_handle: &NodeHandle,
+    server: &CandidateServer,
+    channel: request_response::ResponseChannel<SyncResponse>,
+    parent_hash: Hash256,
+    reward_to: Option<Hash256>,
+    anchor_txid: Hash256,
+    max_txs: u32,
+    span: tracing::Span,
+) {
+    let responses_tx = server.responses_tx.clone();
+    if server.in_flight.swap(true, Ordering::AcqRel) {
+        // A build is already running: decline instead of queueing work for any peer.
+        let _ = responses_tx.try_send((channel, SyncResponse::Candidate(None)));
+        return;
+    }
+    let in_flight = Arc::clone(&server.in_flight);
+    let node_handle = node_handle.clone();
+    tokio::spawn(
+        async move {
+            let offer = build_candidate_for_peer(
+                &node_handle,
+                parent_hash,
+                reward_to,
+                anchor_txid,
+                max_txs,
+            )
+            .await;
+            in_flight.store(false, Ordering::Release);
+            let _ = responses_tx
+                .send((channel, SyncResponse::Candidate(offer)))
+                .await;
+        }
+        .instrument(span),
+    );
+}
+
+/// Builds a candidate for a remote BFT proposer, only on a Bridge whose tip is `parent_hash`.
+async fn build_candidate_for_peer(
+    node_handle: &NodeHandle,
+    parent_hash: Hash256,
+    reward_to: Option<Hash256>,
+    anchor_txid: Hash256,
+    max_txs: u32,
+) -> Option<BlockPackage> {
+    // Subscribe before reading the tip so a commit landing in between is not missed.
+    let mut events = node_handle.subscribe_events();
+    let status = node_handle.status().await.ok()?;
+    if status.mode != NodeMode::Bridge {
+        return None;
+    }
+    if status.tip_hash != hex::encode(parent_hash) {
+        // Long-poll: the proposer usually asks right after the parent was finalized, possibly
+        // before this Bridge applied it. Answer as soon as it does instead of making the
+        // proposer poll.
+        let wait = async {
+            loop {
+                match events.recv().await {
+                    Ok(NodeEvent::BlockCommitted { tip_hash, .. }) if tip_hash == parent_hash => {
+                        return true;
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return false,
+                }
+            }
+        };
+        if !matches!(
+            tokio::time::timeout(CANDIDATE_PARENT_WAIT, wait).await,
+            Ok(true)
+        ) {
+            return None;
+        }
+    }
+    let max_txs = (max_txs as usize).min(MAX_TXS_PER_BLOCK);
+    match node_handle
+        .build_candidate_package(reward_to, anchor_txid, max_txs)
+        .await
+    {
+        Ok(pkg) if pkg.block.header.prev_block_hash == parent_hash => {
+            tracing::debug!(
+                height = pkg.block.header.height,
+                tx_count = pkg.block.transactions.len(),
+                "built candidate block for remote BFT proposer"
+            );
+            Some(pkg)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not build candidate block for remote proposer");
+            None
         }
     }
 }

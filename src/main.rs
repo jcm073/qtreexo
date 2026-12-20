@@ -14,7 +14,8 @@ use blockchain::adapters::observability::{
     LogFormat, TelemetryConfig, init_telemetry, spawn_metrics_server,
 };
 use blockchain::adapters::p2p_network::{
-    DEFAULT_BOOTSTRAP_REDIAL_SECS, P2pConfig, multiaddr_transport_label, spawn_p2p,
+    DEFAULT_BOOTSTRAP_REDIAL_SECS, P2pConfig, load_or_generate_identity, multiaddr_transport_label,
+    spawn_p2p,
 };
 use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
@@ -100,29 +101,43 @@ struct StartArgs {
     /// Base BFT step timeout (ms) before view-change
     #[arg(long, default_value_t = 3000)]
     bft_timeout_ms: u64,
+    /// As a stateless BFT proposer, extra time (ms, beyond `--block-interval-ms`) to wait for a
+    /// candidate block (user transactions + matured L1 Peg-Ins) from a `--block-builder-peer`;
+    /// the search starts with the round and is cut at 3/4 of the step timeout (0 = off)
+    #[arg(long, default_value_t = 800)]
+    block_builder_timeout_ms: u64,
+    /// PeerId of a trusted block builder (Bridge) asked for candidate blocks; repeatable.
+    /// Without one, stateless proposers only build coinbase-only blocks
+    #[arg(long)]
+    block_builder_peer: Vec<String>,
     /// Optional coinbase recipient PK hash (hex) when proposing blocks
     #[arg(long)]
     reward_to: Option<String>,
     /// Optional Bitcoin L1 Esplora HTTP API URL for real Peg-In observation & Taproot anchoring
-    #[arg(long)]
+    #[arg(long, env = "QTREEXO_ESPLORA_URL")]
     esplora_url: Option<String>,
     /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
-    #[arg(long, default_value = "signet")]
+    #[arg(long, env = "QTREEXO_BTC_NETWORK", default_value = "signet")]
     btc_network: String,
     /// Optional Bitcoin L1 Taproot vault address monitored for Peg-In deposits
-    #[arg(long)]
+    #[arg(long, env = "QTREEXO_L1_VAULT_ADDRESS")]
     l1_vault_address: Option<String>,
     /// Optional 32-byte hex secp256k1 keypair used to sign Bitcoin L1 Taproot anchor txs
-    #[arg(long)]
+    /// (prefer the environment variable: command lines are visible to other local users)
+    #[arg(long, env = "QTREEXO_L1_ANCHOR_SK", hide_env_values = true)]
     l1_anchor_sk: Option<String>,
     /// Automatically publish an L1 Taproot anchor every N committed L2 blocks (0 = disabled)
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, env = "QTREEXO_L1_ANCHOR_INTERVAL", default_value_t = 0)]
     l1_anchor_interval: u64,
+    /// With `--zk-prover`, how long an auto-anchor at an epoch boundary waits for the epoch
+    /// proof (so it can be promoted to `QTRZ`) before falling back to a plain `QTRX` anchor
+    #[arg(long, env = "QTREEXO_L1_ANCHOR_ZK_WAIT_SECS", default_value_t = 120)]
+    l1_anchor_zk_wait_secs: u64,
     /// Background Esplora L1 tip polling interval in seconds
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, env = "QTREEXO_L1_POLL_SECS", default_value_t = 15)]
     l1_poll_secs: u64,
     /// Bitcoin L1 anchor output locking mode (`p2tr` BIP-341 or `p2mr` BIP-360)
-    #[arg(long, default_value = "p2tr")]
+    #[arg(long, env = "QTREEXO_L1_OUTPUT_MODE", default_value = "p2tr")]
     l1_output_mode: String,
     /// Optional OpenTelemetry OTLP gRPC endpoint (e.g. http://127.0.0.1:4317; also reads OTEL_EXPORTER_OTLP_ENDPOINT)
     #[arg(long)]
@@ -149,10 +164,10 @@ struct StartArgs {
     #[arg(long, default_value_t = false)]
     p2p_trace_propagation: bool,
     /// Enable background Plonky3 ZK-STARK proving for committed blocks (default: false)
-    #[arg(long, default_value_t = false)]
+    #[arg(long, env = "QTREEXO_ZK_PROVER", default_value_t = false)]
     zk_prover: bool,
     /// Number of blocks aggregated per automatic Plonky3 ZK-STARK epoch proof when `--zk-prover` is active (1..=64, 0 = disabled)
-    #[arg(long, default_value_t = DEFAULT_ZK_EPOCH_BLOCKS)]
+    #[arg(long, env = "QTREEXO_ZK_EPOCH_BLOCKS", default_value_t = DEFAULT_ZK_EPOCH_BLOCKS)]
     zk_epoch_blocks: u64,
 }
 
@@ -167,6 +182,20 @@ enum Commands {
         /// Connect/read timeout in seconds
         #[arg(long, default_value_t = 3)]
         timeout_secs: u64,
+    },
+    /// Print the libp2p PeerId of a `--p2p-key` file, generating the key (0600) if it is
+    /// missing (lets operators pre-share a Bridge's PeerId for `--block-builder-peer`)
+    P2pPeerId {
+        /// Path of the Ed25519 identity file
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// Generate a secp256k1 Bitcoin L1 key (for `--l1-anchor-sk` or a vault) and print it with
+    /// its BIP-341 key-path P2TR address as JSON
+    L1Keygen {
+        /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
+        #[arg(long, default_value = "signet")]
+        btc_network: String,
     },
     /// Generate a post-quantum ML-DSA-65 keypair (optionally encrypted to wallet.key with Argon2id)
     Keygen {
@@ -433,6 +462,37 @@ fn build_esplora_settlement(
     Ok(settlement)
 }
 
+/// When `height` closes a ZK epoch of `epoch_len` blocks, waits (up to `max_wait`) until the
+/// background prover has persisted that epoch proof, so the L1 anchor can embed it (`QTRZ`).
+/// Returns immediately for non-boundary heights or when ZK proving is disabled (`epoch_len == 0`).
+async fn wait_for_epoch_proof(
+    handle: &blockchain::adapters::node_actor::NodeHandle,
+    height: u64,
+    epoch_len: u64,
+    max_wait: Duration,
+) {
+    if epoch_len == 0 || height < epoch_len || !height.is_multiple_of(epoch_len) {
+        return;
+    }
+    let start = height - epoch_len + 1;
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        if let Ok(Some(_)) = handle.get_zk_epoch_proof(start, height).await {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                start_height = start,
+                end_height = height,
+                waited_secs = max_wait.as_secs(),
+                "epoch proof not ready; anchoring without ZK extension (QTRX)"
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 /// Resolves on Ctrl+C (SIGINT) or, on Unix, SIGTERM — the signal sent by `docker stop`
 /// and `systemctl stop` — so supervised nodes also take the graceful shutdown path.
 async fn wait_for_shutdown_signal() -> std::io::Result<()> {
@@ -464,6 +524,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(format!("healthcheck {url}: HTTP {status}").into());
             }
             println!("healthy: {url} HTTP {status}");
+        }
+        Commands::P2pPeerId { key } => {
+            let keypair = load_or_generate_identity(&key)?;
+            println!("{}", keypair.public().to_peer_id());
+        }
+        Commands::L1Keygen { btc_network } => {
+            let network = BitcoinNetwork::from_str(&btc_network)?;
+            let kp = TaprootKeypair::generate()?;
+            let out = serde_json::json!({
+                "network": btc_network,
+                "secret_key_hex": kp.secret_hex().as_str(),
+                "x_only_pubkey_hex": kp.x_only_public_key()?.to_string(),
+                "p2tr_address": kp.p2tr_address(network)?.to_string(),
+            });
+            println!("{out}");
         }
         Commands::Keygen { kem, out, password } => {
             let (dsa_seed, dsa_pk) = MlDsaSecretSeed::generate()?;
@@ -524,12 +599,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 validator_sk,
                 block_interval_ms,
                 bft_timeout_ms,
+                block_builder_timeout_ms,
+                block_builder_peer,
                 reward_to,
                 esplora_url,
                 btc_network,
                 l1_vault_address,
                 l1_anchor_sk,
                 l1_anchor_interval,
+                l1_anchor_zk_wait_secs,
                 l1_poll_secs,
                 l1_output_mode,
                 otlp_endpoint,
@@ -660,6 +738,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if esplora_enabled && l1_anchor_interval > 0 {
                 let mut events_rx = handle.subscribe_events();
                 let anchor_handle = handle.clone();
+                let zk_epoch_len = if zk_prover { zk_epoch_blocks } else { 0 };
+                let zk_wait = Duration::from_secs(l1_anchor_zk_wait_secs);
                 let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
                 tokio::spawn(async move {
                     loop {
@@ -674,6 +754,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     Ok(NodeEvent::BlockCommitted { height, .. })
                                         if height > 0 && height.is_multiple_of(l1_anchor_interval) =>
                                     {
+                                        // The ZK worker starts proving the epoch on this same event;
+                                        // anchoring right away would always miss the proof (QTRX).
+                                        wait_for_epoch_proof(&anchor_handle, height, zk_epoch_len, zk_wait)
+                                            .await;
                                         match anchor_handle.publish_l1_anchor(Some(height)).await {
                                             Ok(rec) => tracing::info!(
                                                 l2_height = height,
@@ -768,6 +852,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut bft_cfg = BftDriverConfig::new(committee, Some((val_idx, seed)));
                 bft_cfg.propose_interval_ms = block_interval_ms;
                 bft_cfg.base_timeout_ms = bft_timeout_ms;
+                bft_cfg.block_builder_timeout_ms = block_builder_timeout_ms;
+                bft_cfg.block_builders = block_builder_peer
+                    .iter()
+                    .map(|s| {
+                        s.parse::<libp2p::PeerId>()
+                            .map_err(|e| format!("invalid --block-builder-peer '{s}': {e}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 bft_cfg.reward_to = match reward_to {
                     Some(r) => Some(parse_hash32(&r, "reward_to")?),
                     None => None,

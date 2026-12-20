@@ -18,9 +18,9 @@ use crate::domain::l1::{
     compute_pegout_merkle_root,
 };
 use crate::domain::model::{
-    Block, BlockPackage, ChainTip, CommitteeConfig, CompactBlock, DEFAULT_CHAIN_ID,
-    MAX_L1_SCRIPT_PUBKEY_LEN, MAX_OUTPUTS_PER_TX, MIN_L1_SCRIPT_PUBKEY_LEN, MIN_PEGOUT_SATS,
-    OutPoint, Transaction, TxOut, UndoData, UtxoEntry, block_subsidy,
+    BitcoinL1Origin, Block, BlockPackage, ChainTip, CommitteeConfig, CompactBlock,
+    DEFAULT_CHAIN_ID, MAX_L1_SCRIPT_PUBKEY_LEN, MAX_OUTPUTS_PER_TX, MIN_L1_SCRIPT_PUBKEY_LEN,
+    MIN_PEGOUT_SATS, OutPoint, Transaction, TxOut, UndoData, UtxoEntry, block_subsidy,
 };
 use crate::domain::state::StumpValidator;
 use crate::ports::proof_provider::{ProofService, ProofServiceError};
@@ -269,6 +269,10 @@ enum NodeCommand {
         package: BlockPackage,
         reply: oneshot::Sender<Result<Hash256, NodeError>>,
     },
+    MissingMaturedPegins {
+        package: BlockPackage,
+        reply: oneshot::Sender<Option<Vec<BitcoinL1Origin>>>,
+    },
     CommitBftBlock {
         package: BlockPackage,
         reply: oneshot::Sender<Result<(), NodeError>>,
@@ -332,6 +336,7 @@ impl NodeCommand {
             Self::ProduceBlock { .. } => "produce_block",
             Self::BuildCandidatePackage { .. } => "build_candidate_package",
             Self::ValidateCandidatePackage { .. } => "validate_candidate_package",
+            Self::MissingMaturedPegins { .. } => "missing_matured_pegins",
             Self::CommitBftBlock { .. } => "commit_bft_block",
             Self::RollbackTip { .. } => "rollback_tip",
             Self::GetZkProof { .. } => "get_zk_proof",
@@ -669,6 +674,21 @@ impl NodeHandle {
         self.send_cmd(NodeCommand::ValidateCandidatePackage { package, reply })
             .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    /// Matured L1 Peg-Ins (per this node's own L1 view) inside the window `package` claims
+    /// (`(tip.l1_anchor_height, header.l1_anchor_height]`) that it does *not* mint. A non-empty
+    /// result means the block censors deposits. Answered from the background L1 snapshot (no
+    /// I/O); `None` when that view is unavailable or stale. Validator policy, not consensus:
+    /// L1 views may differ slightly between nodes.
+    pub async fn missing_matured_pegins(
+        &self,
+        package: BlockPackage,
+    ) -> Result<Option<Vec<BitcoinL1Origin>>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::MissingMaturedPegins { package, reply })
+            .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)
     }
 
     pub async fn commit_bft_block(&self, package: BlockPackage) -> Result<(), NodeError> {
@@ -1247,6 +1267,10 @@ impl NodeActor {
                 let res = self.validate_candidate_package(&package);
                 let _ = reply.send(res);
             }
+            NodeCommand::MissingMaturedPegins { package, reply } => {
+                let res = self.missing_matured_pegins(&package.block);
+                let _ = reply.send(res);
+            }
             NodeCommand::CommitBftBlock { package, reply } => {
                 let res = if package.block.header.height <= self.tip.height {
                     Ok(())
@@ -1819,7 +1843,7 @@ impl NodeActor {
         };
 
         self.verify_block_pegin_outputs(&package.block)?;
-        let current_l1_height = self.l1_settlement.current_l1_height();
+        let current_l1_height = self.observed_l1_height_for(package.block.header.l1_anchor_height);
 
         // 100% pure stateless validation with parallel rayon ML-DSA-65 verification!
         let transition = StumpValidator::validate_block_stateless(
@@ -2097,11 +2121,19 @@ impl NodeActor {
                 }
             }
             let proof = Proof::default();
+            // A stateless block mints no Peg-Ins, so it must not advance the L1 window: deposits
+            // maturing in `(prev, new]` could never be minted later (`StaleOrReplayedPegInOrigin`)
+            // and would stay locked in the vault. Keep the parent's L1 height instead.
+            let l1_anchor_height = if self.tip.height == 0 {
+                0
+            } else {
+                self.tip.l1_anchor_height
+            };
             let block = StumpValidator::build_candidate_block(
                 &self.stump,
                 &self.tip,
                 self.chain_id,
-                current_l1_height,
+                l1_anchor_height,
                 txs,
                 &[],
                 &proof,
@@ -2116,6 +2148,44 @@ impl NodeActor {
         }
     }
 
+    /// L1 tip to validate a block claiming L1 height `claimed` against: the cached poller value,
+    /// or a fresh on-demand query when the block is ahead of it (the block builder's poller may
+    /// simply have run more recently than ours, which must not reject an honest block).
+    fn observed_l1_height_for(&self, claimed: u64) -> u64 {
+        let cached = self.l1_settlement.current_l1_height();
+        if claimed <= cached {
+            cached
+        } else {
+            self.l1_settlement.refresh_l1_height().max(cached)
+        }
+    }
+
+    fn missing_matured_pegins(&self, block: &Block) -> Option<Vec<BitcoinL1Origin>> {
+        let prev_anchor = if self.tip.height == 0 {
+            0
+        } else {
+            self.tip.l1_anchor_height
+        };
+        let expected = self
+            .l1_settlement
+            .cached_matured_pegins(prev_anchor, block.header.l1_anchor_height)?;
+        let minted: std::collections::HashSet<(Hash256, u32)> = block
+            .transactions
+            .iter()
+            .filter(|tx| tx.is_pegin())
+            .flat_map(|tx| tx.body.outputs.iter())
+            .filter_map(|o| o.origin_l1.as_ref())
+            .map(|o| (o.l1_txid, o.l1_vout))
+            .collect();
+        Some(
+            expected
+                .into_iter()
+                .map(|p| p.origin)
+                .filter(|o| !minted.contains(&(o.l1_txid, o.l1_vout)))
+                .collect(),
+        )
+    }
+
     fn validate_candidate_package(&self, package: &BlockPackage) -> Result<Hash256, NodeError> {
         let proof = if package.proof_bytes.is_empty() {
             Proof::default()
@@ -2124,7 +2194,7 @@ impl NodeActor {
                 .map_err(|e| DomainError::InvalidUtreexoProof(format!("{e:?}")))?
         };
         self.verify_block_pegin_outputs(&package.block)?;
-        let current_l1_height = self.l1_settlement.current_l1_height();
+        let current_l1_height = self.observed_l1_height_for(package.block.header.l1_anchor_height);
         let _ = StumpValidator::validate_block_stateless(
             &self.stump,
             &self.tip,

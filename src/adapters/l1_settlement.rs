@@ -9,11 +9,49 @@ use crate::ports::settlement::{L1Settlement, ObservedL1PegIn, SettlementError};
 use bitcoin::hashes::Hash;
 use bitcoin::{Address, ScriptBuf, Txid};
 use esplora_client::{BlockingClient, EsploraTx};
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+/// Whether a deposit confirmed at `block_height` matures inside the L2 Peg-In window
+/// `(prev_l1_anchor, current_l1_height]` (`prev_l1_anchor == 0`: everything matured so far).
+fn pegin_in_window(block_height: u64, prev_l1_anchor: u64, current_l1_height: u64) -> bool {
+    let Some(matured_at) = block_height.checked_add(MIN_L1_CONFIRMATIONS) else {
+        return false;
+    };
+    if prev_l1_anchor == 0 {
+        matured_at <= current_l1_height
+    } else {
+        matured_at > prev_l1_anchor && matured_at <= current_l1_height
+    }
+}
+
+fn sort_pegins(pegins: &mut [ObservedL1PegIn]) {
+    pegins.sort_by(|a, b| {
+        (a.origin.l1_block_height, a.origin.l1_txid, a.origin.l1_vout).cmp(&(
+            b.origin.l1_block_height,
+            b.origin.l1_txid,
+            b.origin.l1_vout,
+        ))
+    });
+}
+
+/// Timeout for latency-critical L1 queries made while validating a block (BFT round budget).
+pub const FAST_L1_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
+/// After a failed fast query, skip further ones for this long (a down Esplora must not
+/// cost every block validation another `FAST_L1_QUERY_TIMEOUT`).
+const FAST_L1_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+/// Bound on the confirmed-transaction -> QPI1 recipient cache.
+const MAX_RECIPIENT_CACHE: usize = 10_000;
+
+/// Confirmed vault deposits carrying a valid QPI1 commitment, refreshed by the poller.
+struct PeginSnapshot {
+    taken_at: Instant,
+    pegins: Vec<ObservedL1PegIn>,
+}
 
 /// Deterministic in-memory Bitcoin L1 settlement observer (for local dev/tests).
 pub struct StaticL1Settlement {
@@ -122,25 +160,11 @@ impl L1Settlement for StaticL1Settlement {
         let mut out: Vec<ObservedL1PegIn> = guard
             .iter()
             .filter(|p| {
-                let Some(matured_at) = p.origin.l1_block_height.checked_add(MIN_L1_CONFIRMATIONS)
-                else {
-                    return false;
-                };
-                if prev_l1_anchor == 0 {
-                    matured_at <= current_l1_height
-                } else {
-                    matured_at > prev_l1_anchor && matured_at <= current_l1_height
-                }
+                pegin_in_window(p.origin.l1_block_height, prev_l1_anchor, current_l1_height)
             })
             .cloned()
             .collect();
-        out.sort_by(|a, b| {
-            (a.origin.l1_block_height, a.origin.l1_txid, a.origin.l1_vout).cmp(&(
-                b.origin.l1_block_height,
-                b.origin.l1_txid,
-                b.origin.l1_vout,
-            ))
-        });
+        sort_pegins(&mut out);
         Ok(out)
     }
 }
@@ -178,6 +202,14 @@ impl EsploraConfig {
 /// Concrete `L1Settlement` adapter backed by `esplora-client` + `rust-bitcoin` BIP-341 Taproot / BIP-360 P2MR.
 pub struct BitcoinEsploraSettlement {
     client: BlockingClient,
+    /// Same endpoint with `FAST_L1_QUERY_TIMEOUT`, for queries on the block-validation path.
+    fast_client: BlockingClient,
+    last_fast_failure: Mutex<Option<Instant>>,
+    pegin_snapshot: RwLock<Option<PeginSnapshot>>,
+    /// Snapshot older than this is not trusted (milliseconds; set by `spawn_poller`).
+    snapshot_max_age_ms: AtomicU64,
+    /// Confirmed txid -> QPI1 recipient (`None`: no valid commitment). Immutable per txid.
+    recipient_cache: Mutex<HashMap<Txid, Option<Hash256>>>,
     network: BitcoinNetwork,
     output_mode: L1OutputMode,
     chain_id: u32,
@@ -220,9 +252,17 @@ impl BitcoinEsploraSettlement {
         let client = esplora_client::Builder::new(&config.esplora_url)
             .timeout(Duration::from_secs(config.timeout_secs.max(1)))
             .build_blocking();
+        let fast_client = esplora_client::Builder::new(&config.esplora_url)
+            .timeout(FAST_L1_QUERY_TIMEOUT)
+            .build_blocking();
 
         Ok(Self {
             client,
+            fast_client,
+            last_fast_failure: Mutex::new(None),
+            pegin_snapshot: RwLock::new(None),
+            snapshot_max_age_ms: AtomicU64::new(30_000),
+            recipient_cache: Mutex::new(HashMap::new()),
             network: config.network,
             output_mode: config.output_mode,
             chain_id: config.chain_id,
@@ -246,15 +286,136 @@ impl BitcoinEsploraSettlement {
         Ok(tip)
     }
 
-    /// Spawns a non-blocking background poller keeping `cached_tip_height` updated
-    /// via `tokio::task::spawn_blocking` so `NodeActor` never blocks on HTTP I/O.
+    /// Tip query bounded by `FAST_L1_QUERY_TIMEOUT`, skipped for `FAST_L1_FAILURE_BACKOFF`
+    /// after a failure; falls back to the cached tip.
+    fn fast_refresh_tip_height(&self) -> u64 {
+        let cached = self.cached_tip_height.load(Ordering::Relaxed);
+        if let Ok(guard) = self.last_fast_failure.lock()
+            && guard.is_some_and(|t| t.elapsed() < FAST_L1_FAILURE_BACKOFF)
+        {
+            return cached;
+        }
+        match self.fast_client.get_height() {
+            Ok(h) => {
+                let tip = u64::from(h).max(cached);
+                self.cached_tip_height.store(tip, Ordering::Relaxed);
+                tip
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "fast L1 tip query failed; using cached tip");
+                if let Ok(mut guard) = self.last_fast_failure.lock() {
+                    *guard = Some(Instant::now());
+                }
+                cached
+            }
+        }
+    }
+
+    /// QPI1 recipient committed by confirmed tx `txid` (cached: confirmed txs are immutable).
+    fn pegin_recipient(&self, txid: &Txid) -> Result<Option<Hash256>, SettlementError> {
+        if let Ok(cache) = self.recipient_cache.lock()
+            && let Some(hit) = cache.get(txid)
+        {
+            return Ok(*hit);
+        }
+        let Some(info) = self
+            .client
+            .get_tx_info(txid)
+            .map_err(|e| SettlementError::Connector(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let recipient = info
+            .vout
+            .iter()
+            .find_map(|o| parse_pegin_op_return_script(&o.scriptpubkey, self.chain_id));
+        if info.status.confirmed
+            && let Ok(mut cache) = self.recipient_cache.lock()
+        {
+            if cache.len() >= MAX_RECIPIENT_CACHE {
+                cache.clear();
+            }
+            cache.insert(*txid, recipient);
+        }
+        Ok(recipient)
+    }
+
+    /// Every confirmed vault UTXO carrying a valid QPI1 commitment (live Esplora query).
+    fn scan_vault_pegins(&self) -> Result<Vec<ObservedL1PegIn>, SettlementError> {
+        let Some(ref vault_addr) = self.vault_address else {
+            return Ok(Vec::new());
+        };
+        let utxos = self
+            .client
+            .get_address_utxos(vault_addr)
+            .map_err(|e| SettlementError::Connector(e.to_string()))?;
+        let mut observed = Vec::new();
+        for utxo in utxos {
+            if !utxo.status.confirmed {
+                continue;
+            }
+            let Some(bh) = utxo.status.block_height else {
+                continue;
+            };
+            let Some(recipient_pk_hash) = self.pegin_recipient(&utxo.txid)? else {
+                continue;
+            };
+            observed.push(ObservedL1PegIn {
+                origin: BitcoinL1Origin {
+                    l1_txid: utxo.txid.to_byte_array(),
+                    l1_vout: utxo.vout,
+                    l1_block_height: u64::from(bh),
+                },
+                amount_sats: utxo.value.to_sat(),
+                recipient_pk_hash,
+            });
+        }
+        sort_pegins(&mut observed);
+        Ok(observed)
+    }
+
+    /// Refreshes the in-memory vault deposit snapshot used off the I/O path.
+    pub fn refresh_pegin_snapshot(&self) -> Result<(), SettlementError> {
+        if self.vault_address.is_none() {
+            return Ok(());
+        }
+        let pegins = self.scan_vault_pegins()?;
+        if let Ok(mut guard) = self.pegin_snapshot.write() {
+            *guard = Some(PeginSnapshot {
+                taken_at: Instant::now(),
+                pegins,
+            });
+        }
+        Ok(())
+    }
+
+    /// Fresh snapshot deposits, or `None` when there is no snapshot younger than the max age.
+    fn fresh_snapshot_pegins(&self) -> Option<Vec<ObservedL1PegIn>> {
+        let max_age = Duration::from_millis(self.snapshot_max_age_ms.load(Ordering::Relaxed));
+        let guard = self.pegin_snapshot.read().ok()?;
+        let snap = guard.as_ref()?;
+        (snap.taken_at.elapsed() <= max_age).then(|| snap.pegins.clone())
+    }
+
+    /// Spawns a non-blocking background poller keeping `cached_tip_height` (and, with a vault,
+    /// the deposit snapshot) updated via `tokio::task::spawn_blocking`, so block validation
+    /// can consult L1 state without HTTP I/O.
     pub fn spawn_poller(self: &Arc<Self>, interval: Duration) -> watch::Sender<bool> {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let max_age = (interval * 3).max(Duration::from_secs(5));
+        self.snapshot_max_age_ms
+            .store(max_age.as_millis() as u64, Ordering::Relaxed);
         let settlement = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 let s = Arc::clone(&settlement);
-                let _ = tokio::task::spawn_blocking(move || s.refresh_tip_height()).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = s.refresh_tip_height();
+                    if let Err(e) = s.refresh_pegin_snapshot() {
+                        tracing::warn!(error = %e, "L1 Peg-In snapshot refresh failed");
+                    }
+                })
+                .await;
 
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
@@ -333,6 +494,25 @@ impl L1Settlement for BitcoinEsploraSettlement {
         self.cached_tip_height.load(Ordering::Relaxed)
     }
 
+    fn refresh_l1_height(&self) -> u64 {
+        self.fast_refresh_tip_height()
+    }
+
+    fn cached_matured_pegins(
+        &self,
+        prev_l1_anchor: u64,
+        current_l1_height: u64,
+    ) -> Option<Vec<ObservedL1PegIn>> {
+        if self.vault_address.is_none() {
+            return Some(Vec::new());
+        }
+        let mut pegins = self.fresh_snapshot_pegins()?;
+        pegins.retain(|p| {
+            pegin_in_window(p.origin.l1_block_height, prev_l1_anchor, current_l1_height)
+        });
+        Some(pegins)
+    }
+
     fn verify_pegin_confirmations(&self, origin: &BitcoinL1Origin) -> Result<u64, SettlementError> {
         let _ = self.fetch_and_inspect_pegin(origin)?;
         let tip = self
@@ -355,6 +535,18 @@ impl L1Settlement for BitcoinEsploraSettlement {
         expected_value: u64,
         expected_recipient_pk_hash: &Hash256,
     ) -> Result<u64, SettlementError> {
+        // Fast path: a fresh snapshot already proves this exact confirmed vault output.
+        let tip = self.current_l1_height();
+        if tip >= origin.l1_block_height
+            && let Some(snapshot) = self.fresh_snapshot_pegins()
+            && snapshot.iter().any(|p| {
+                p.origin == *origin
+                    && p.amount_sats == expected_value
+                    && p.recipient_pk_hash == *expected_recipient_pk_hash
+            })
+        {
+            return Ok(tip - origin.l1_block_height);
+        }
         let (_info, amount_sats, recipient_pk_hash) = self.fetch_and_inspect_pegin(origin)?;
         if amount_sats != expected_value {
             return Err(SettlementError::InvalidOriginOutput(format!(
@@ -393,72 +585,11 @@ impl L1Settlement for BitcoinEsploraSettlement {
         prev_l1_anchor: u64,
         current_l1_height: u64,
     ) -> Result<Vec<ObservedL1PegIn>, SettlementError> {
-        let Some(ref vault_addr) = self.vault_address else {
-            return Ok(Vec::new());
-        };
-
-        let utxos = self
-            .client
-            .get_address_utxos(vault_addr)
-            .map_err(|e| SettlementError::Connector(e.to_string()))?;
-
-        let mut observed = Vec::new();
-        for utxo in utxos {
-            if !utxo.status.confirmed {
-                continue;
-            }
-            let Some(bh) = utxo.status.block_height else {
-                continue;
-            };
-            let block_height = u64::from(bh);
-            let Some(matured_at) = block_height.checked_add(MIN_L1_CONFIRMATIONS) else {
-                continue;
-            };
-            let in_window = if prev_l1_anchor == 0 {
-                matured_at <= current_l1_height
-            } else {
-                matured_at > prev_l1_anchor && matured_at <= current_l1_height
-            };
-            if !in_window {
-                continue;
-            }
-
-            let Some(info) = self
-                .client
-                .get_tx_info(&utxo.txid)
-                .map_err(|e| SettlementError::Connector(e.to_string()))?
-            else {
-                continue;
-            };
-
-            let Some(recipient_pk_hash) = info
-                .vout
-                .iter()
-                .find_map(|o| parse_pegin_op_return_script(&o.scriptpubkey, self.chain_id))
-            else {
-                continue;
-            };
-
-            observed.push(ObservedL1PegIn {
-                origin: BitcoinL1Origin {
-                    l1_txid: utxo.txid.to_byte_array(),
-                    l1_vout: utxo.vout,
-                    l1_block_height: block_height,
-                },
-                amount_sats: utxo.value.to_sat(),
-                recipient_pk_hash,
-            });
-        }
-
-        observed.sort_by(|a, b| {
-            (a.origin.l1_block_height, a.origin.l1_txid, a.origin.l1_vout).cmp(&(
-                b.origin.l1_block_height,
-                b.origin.l1_txid,
-                b.origin.l1_vout,
-            ))
+        let mut pegins = self.scan_vault_pegins()?;
+        pegins.retain(|p| {
+            pegin_in_window(p.origin.l1_block_height, prev_l1_anchor, current_l1_height)
         });
-
-        Ok(observed)
+        Ok(pegins)
     }
 
     fn publish_anchor_commitment(
@@ -549,5 +680,66 @@ impl L1Settlement for BitcoinEsploraSettlement {
             .broadcast(&tx)
             .map_err(|e| SettlementError::Connector(e.to_string()))?;
         Ok(txid.to_byte_array())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn esplora(vault: Option<&str>) -> BitcoinEsploraSettlement {
+        // Unroutable endpoint: these tests must never perform (or wait on) network I/O.
+        let mut cfg = EsploraConfig::new("http://127.0.0.1:9", BitcoinNetwork::Regtest, 1);
+        cfg.vault_address = vault.map(str::to_string);
+        BitcoinEsploraSettlement::new(cfg).unwrap()
+    }
+
+    #[test]
+    fn cached_pegins_are_unknown_without_a_fresh_snapshot() {
+        let vault = "bcrt1p9h6tqrjv86ltpq0us4q4w7ravzg94fzzuurvq0nnm8plg7f94uwqp5tfhu";
+        let s = esplora(Some(vault));
+        assert!(s.cached_matured_pegins(0, 200).is_none(), "no snapshot yet");
+
+        let deposit = |h| ObservedL1PegIn {
+            origin: BitcoinL1Origin {
+                l1_txid: [h as u8; 32],
+                l1_vout: 0,
+                l1_block_height: h,
+            },
+            amount_sats: 1_000,
+            recipient_pk_hash: [1; 32],
+        };
+        *s.pegin_snapshot.write().unwrap() = Some(PeginSnapshot {
+            taken_at: Instant::now(),
+            pegins: vec![deposit(100), deposit(150)],
+        });
+        // Window (110, 160]: only the deposit maturing at 156 is in it.
+        let got = s.cached_matured_pegins(110, 160).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].origin.l1_block_height, 150);
+
+        s.snapshot_max_age_ms.store(0, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(
+            s.cached_matured_pegins(110, 160).is_none(),
+            "stale snapshot"
+        );
+    }
+
+    #[test]
+    fn cached_pegins_without_vault_are_empty() {
+        assert_eq!(
+            esplora(None).cached_matured_pegins(0, 200),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn pegin_window_bounds() {
+        assert!(pegin_in_window(100, 0, 106));
+        assert!(!pegin_in_window(100, 0, 105));
+        assert!(!pegin_in_window(100, 106, 120), "already anchored");
+        assert!(pegin_in_window(100, 105, 106));
+        assert!(!pegin_in_window(u64::MAX, 0, u64::MAX));
     }
 }

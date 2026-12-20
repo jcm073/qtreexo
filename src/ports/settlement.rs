@@ -31,6 +31,12 @@ pub trait L1Settlement: Send + Sync {
     /// Returns the latest observed Bitcoin L1 tip height.
     fn current_l1_height(&self) -> u64;
 
+    /// Returns a freshly queried L1 tip height when the backend supports on-demand queries
+    /// (falls back to the cached `current_l1_height`).
+    fn refresh_l1_height(&self) -> u64 {
+        self.current_l1_height()
+    }
+
     /// Verifies that `origin` exists on Bitcoin L1 and returns its confirmation count.
     fn verify_pegin_confirmations(&self, origin: &BitcoinL1Origin) -> Result<u64, SettlementError>;
 
@@ -57,6 +63,18 @@ pub trait L1Settlement: Send + Sync {
         _current_l1_height: u64,
     ) -> Result<Vec<ObservedL1PegIn>, SettlementError> {
         Ok(Vec::new())
+    }
+
+    /// Matured Peg-Ins in `(prev_l1_anchor ..= current_l1_height]` from state refreshed in
+    /// the background, **without blocking on L1 I/O** (safe inside a BFT round). `None` means
+    /// no sufficiently fresh view is available: callers must treat the answer as unknown.
+    fn cached_matured_pegins(
+        &self,
+        prev_l1_anchor: u64,
+        current_l1_height: u64,
+    ) -> Option<Vec<ObservedL1PegIn>> {
+        self.fetch_matured_pegins(prev_l1_anchor, current_l1_height)
+            .ok()
     }
 
     /// Builds, signs (BIP-340/341 Taproot), and broadcasts an L2 checkpoint commitment onto Bitcoin L1.

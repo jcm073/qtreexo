@@ -193,6 +193,11 @@ impl TaprootKeypair {
             .map_err(|e| BitcoinL1Error::InvalidKey(e.to_string()))
     }
 
+    /// Hex-encoded secret scalar, zeroized on drop (for exporting a freshly generated key).
+    pub fn secret_hex(&self) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(hex::encode(self.secret_bytes))
+    }
+
     pub fn x_only_public_key(&self) -> Result<XOnlyPublicKey, BitcoinL1Error> {
         let secp = Secp256k1::new();
         let kp = self.to_secp_keypair(&secp)?;
