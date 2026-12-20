@@ -97,9 +97,13 @@ jobs:
           git fetch -q --depth=1 --no-tags origin "${GITHUB_REF}"
           git checkout -q FETCH_HEAD
           test "$(git rev-parse HEAD)" = "${GITHUB_SHA}" || { echo "HEAD $(git rev-parse HEAD) != ${GITHUB_SHA}"; exit 1; }
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+      # rustsec/audit-check is end-of-life (node20, unmaintained); its official replacement
+      # installs the prebuilt cargo-audit (composite action, no Node runtime). rustsec/actions
+      # publishes no tags, so pin the commit.
+      - uses: rustsec/actions/cargo-audit-install@1d0b89e904527e962e0423d2add11ea2208817bc # main 2026-12-14
+      - name: cargo audit
+        run: cargo audit --deny warnings
 
   testnet:
     name: docker testnet e2e (1 bridge + 4 BFT validators)
@@ -225,7 +229,7 @@ jobs:
           done
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
