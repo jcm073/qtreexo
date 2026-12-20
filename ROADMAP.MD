@@ -137,6 +137,6 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
   - [x] Métricas de conexões recusadas por `connection_limits`/allowlist (`protocol="p2p", kind="denied_*"`)
   - [x] Backoff exponencial (60 s até 1 h) no religamento de bootstraps de outra rede
   - [x] Testes: promoção a server só com dial-back confirmado, permanência como client sem servidor AutoNAT, bootstrap `/dns4`, contadores de recusa e backoff
-  - [ ] `relay` + `dcutr` (hole punching) só se surgir demanda de operadores domésticos
+  - [x] Circuit Relay v2 + DCUtR (hole punching), opt-in: `--p2p-relay-server` em nós alcançáveis (circuitos de 2 min / 128 KiB, ativo só com endereço externo confirmado) e `--p2p-relay` para nós atrás de NAT reservarem `/p2p-circuit`; dois nós atrás de NAT se conectam via relay e o DCUtR promove a conexão a direta ([P2P_DISCOVERY.md](P2P_DISCOVERY.md) §9)
 - [x] Pontuação de peers por tópico no gossipsub: mensagens só são repassadas depois de validadas (`validate_messages` + `report_message_validation_result`); erros que são culpa certa do remetente (decodificação, tópico errado, assinatura/estrutura inválida) penalizam via P4 e levam à graylist na 3ª rejeição, erros dependentes de estado são ignorados sem penalidade ([P2P_DISCOVERY.md](P2P_DISCOVERY.md) §8)
 - [x] Verificação das assinaturas BFT (proposta, voto, evidência de equivocação) contra o comitê antes do repasse no gossip: falsificações são descartadas e penalizam o remetente

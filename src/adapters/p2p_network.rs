@@ -11,11 +11,11 @@ use crate::domain::model::{
 };
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, allow_block_list, autonat,
-    connection_limits,
+    connection_limits, dcutr,
     futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt},
     gossipsub, identify, identity, kad, mdns,
     multiaddr::Protocol,
-    noise,
+    noise, relay,
     request_response::{self, OutboundRequestId, ProtocolSupport},
     swarm::{ConnectionId, DialError, ListenError, SwarmEvent, behaviour::toggle::Toggle},
     tcp, yamux,
@@ -561,7 +561,7 @@ mod behaviour {
     #![allow(unreachable_code)]
     use super::SyncCodec;
     use libp2p::{
-        allow_block_list, autonat, connection_limits, gossipsub, identify, kad, mdns,
+        allow_block_list, autonat, connection_limits, dcutr, gossipsub, identify, kad, mdns, relay,
         request_response,
         swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
     };
@@ -579,6 +579,16 @@ mod behaviour {
         /// Reachability probes (enabled with kad): a successful dial-back confirms the external
         /// address, which is what moves `KadMode::Auto` to server.
         pub autonat: Toggle<autonat::Behaviour>,
+        /// Circuit Relay v2 server (`--p2p-relay-server`): lets NATed peers reserve a
+        /// `/p2p-circuit` address here. Circuits are short and byte-capped (hole-punch
+        /// coordination, not bulk traffic).
+        pub relay_server: Toggle<relay::Behaviour>,
+        /// Circuit Relay v2 client: listens through `--p2p-relay` relays and dials
+        /// `/p2p-circuit` addresses.
+        pub relay_client: relay::client::Behaviour,
+        /// Direct Connection Upgrade through Relay: hole-punches a relayed connection into a
+        /// direct one.
+        pub dcutr: dcutr::Behaviour,
         pub gossipsub: gossipsub::Behaviour,
         /// LAN-only multicast discovery; disabled unless `P2pConfig::enable_mdns` (`--mdns`).
         pub mdns: Toggle<mdns::tokio::Behaviour>,
@@ -619,7 +629,9 @@ pub fn load_or_generate_identity(path: &Path) -> Result<identity::Keypair, Netwo
 
 /// Classifies a multiaddr into `"quic"` (`/quic-v1` or `/quic`) or `"tcp"` transport labels.
 pub fn multiaddr_transport_label(addr: &Multiaddr) -> &'static str {
-    if addr
+    if addr.iter().any(|p| matches!(p, Protocol::P2pCircuit)) {
+        "relay"
+    } else if addr
         .iter()
         .any(|p| matches!(p, Protocol::QuicV1 | Protocol::Quic))
     {
@@ -701,6 +713,11 @@ pub struct P2pConfig {
     /// evidence are signature-checked before relay, and forgeries penalise the sender (P4).
     /// Without it BFT messages are relayed as soon as they decode.
     pub bft_committee: Option<CommitteeConfig>,
+    /// Serve Circuit Relay v2 (`--p2p-relay-server`) on a publicly reachable node.
+    pub relay_server: bool,
+    /// Relays (`/…/p2p/<relay PeerId>`) this node reserves a `/p2p-circuit` address on
+    /// (`--p2p-relay`), so peers behind another NAT can reach it and DCUtR can hole-punch.
+    pub relay_addrs: Vec<Multiaddr>,
 }
 
 /// Default interval between bootstrap re-dial attempts.
@@ -740,6 +757,8 @@ impl Default for P2pConfig {
             discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
             autonat_probe_delay: DEFAULT_AUTONAT_PROBE_DELAY,
             bft_committee: None,
+            relay_server: false,
+            relay_addrs: Vec::new(),
         }
     }
 }
@@ -1101,7 +1120,9 @@ fn build_swarm_with_metrics(
         // operators rotate bootstrap nodes without touching node configs).
         .with_dns()
         .map_err(|e| NetworkError::Libp2p(format!("DNS resolver config: {e}")))?
-        .with_behaviour(|key| {
+        .with_relay_client(noise::Config::new, yamux::Config::default)
+        .map_err(|e| NetworkError::Libp2p(format!("relay client transport: {e}")))?
+        .with_behaviour(|key, relay_client| {
             let message_id_fn = |message: &gossipsub::Message| {
                 let h = hash::raw(&message.data);
                 gossipsub::MessageId::from(h.to_vec())
@@ -1213,12 +1234,23 @@ fn build_swarm_with_metrics(
                     .with_agent_version(format!("qtreexo/{}", env!("CARGO_PKG_VERSION"))),
             );
 
+            let local_peer = key.public().to_peer_id();
+            let relay_server = Toggle::from(
+                config
+                    .relay_server
+                    .then(|| relay::Behaviour::new(local_peer, relay::Config::default())),
+            );
+            let dcutr = dcutr::Behaviour::new(local_peer);
+
             Ok(BlockchainBehaviour {
                 limits,
                 allowlist,
                 identify,
                 kad,
                 autonat,
+                relay_server,
+                relay_client,
+                dcutr,
                 gossipsub,
                 mdns,
                 sync,
@@ -1351,6 +1383,23 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
             iv
         });
 
+    // `/p2p-circuit` listeners through `--p2p-relay` relays; a closed listener (relay down or
+    // reservation lost) is re-opened on the next tick.
+    let relay_circuits: Vec<Multiaddr> = config
+        .relay_addrs
+        .iter()
+        .map(|a| a.clone().with(Protocol::P2pCircuit))
+        .collect();
+    let mut relay_listeners: Vec<Option<libp2p::core::transport::ListenerId>> =
+        vec![None; relay_circuits.len()];
+    let relay_retry_secs = config.bootstrap_redial_secs.max(1);
+    let mut relay_relisten = (!relay_circuits.is_empty()).then(|| {
+        let period = Duration::from_secs(relay_retry_secs);
+        let mut iv = tokio::time::interval(period);
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        iv
+    });
+
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<P2pControl>(128);
     let (listen_addrs_tx, listen_addrs_rx) = watch::channel::<Vec<Multiaddr>>(Vec::new());
     let (peer_count_tx, peer_count_rx) = watch::channel::<usize>(0);
@@ -1416,6 +1465,23 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                             if !linked && !backing_off {
                                 tracing::debug!(%addr, "Re-dialing bootstrap peer");
                                 let _ = swarm.dial(addr.clone());
+                            }
+                        }
+                    }
+                }
+                _ = async {
+                    match relay_relisten.as_mut() {
+                        Some(iv) => {
+                            iv.tick().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    for (circuit, slot) in relay_circuits.iter().zip(relay_listeners.iter_mut()) {
+                        if slot.is_none() {
+                            match swarm.listen_on(circuit.clone()) {
+                                Ok(id) => *slot = Some(id),
+                                Err(e) => tracing::warn!(%circuit, error = %e, "relay listen failed"),
                             }
                         }
                     }
@@ -1774,6 +1840,54 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                         SwarmEvent::ExternalAddrConfirmed { address } => {
                             tracing::info!(%address, "external address confirmed");
                         }
+                        SwarmEvent::ListenerClosed { listener_id, reason, .. } => {
+                            if let Some(slot) = relay_listeners.iter_mut().find(|s| **s == Some(listener_id)) {
+                                *slot = None;
+                                metrics.record_p2p_message("out", "relay", "listener_closed");
+                                tracing::warn!(?reason, "relay circuit listener closed; will retry");
+                            }
+                        }
+                        SwarmEvent::Behaviour(BlockchainBehaviourEvent::RelayServer(event)) => {
+                            let kind = match event {
+                                relay::Event::ReservationReqAccepted { .. } => "reservation_accepted",
+                                relay::Event::ReservationReqDenied { .. } => "reservation_denied",
+                                relay::Event::ReservationTimedOut { .. } => "reservation_timed_out",
+                                relay::Event::CircuitReqAccepted { .. } => "circuit_accepted",
+                                relay::Event::CircuitReqDenied { .. } => "circuit_denied",
+                                relay::Event::CircuitClosed { .. } => "circuit_closed",
+                                _ => "other",
+                            };
+                            metrics.record_p2p_message("in", "relay", kind);
+                        }
+                        SwarmEvent::Behaviour(BlockchainBehaviourEvent::RelayClient(event)) => {
+                            match event {
+                                relay::client::Event::ReservationReqAccepted { relay_peer_id, renewal, .. } => {
+                                    metrics.record_p2p_message("out", "relay", "reservation_accepted");
+                                    if !renewal {
+                                        tracing::info!(relay = %relay_peer_id, "relay reservation accepted: reachable via /p2p-circuit");
+                                    }
+                                }
+                                relay::client::Event::OutboundCircuitEstablished { .. } => {
+                                    metrics.record_p2p_message("out", "relay", "circuit_established");
+                                }
+                                relay::client::Event::InboundCircuitEstablished { .. } => {
+                                    metrics.record_p2p_message("in", "relay", "circuit_established");
+                                }
+                            }
+                        }
+                        SwarmEvent::Behaviour(BlockchainBehaviourEvent::Dcutr(dcutr::Event {
+                            remote_peer_id,
+                            result,
+                        })) => match result {
+                            Ok(_) => {
+                                metrics.record_p2p_message("in", "dcutr", "success");
+                                tracing::info!(peer = %remote_peer_id, "hole punch succeeded: direct connection");
+                            }
+                            Err(e) => {
+                                metrics.record_p2p_message("in", "dcutr", "failure");
+                                tracing::info!(peer = %remote_peer_id, error = %e, "hole punch failed; staying relayed");
+                            }
+                        },
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Kad(event)) => {
                             match event {
                                 kad::Event::RoutingUpdated { .. } => {

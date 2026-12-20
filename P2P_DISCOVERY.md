@@ -1,6 +1,6 @@
 # Estudo: descoberta de peers em WAN (Kademlia)
 
-Status: **fases 0–4 implementadas** (mDNS opt-in, `--chain-id` nos nomes P2P, endurecimento para peers desconhecidos §5, descoberta via Kademlia §6, AutoNAT e bootstraps DNS §7), mais a pontuação de peers por tópico no gossipsub §8; `relay`/`dcutr` ficam para quando houver demanda. Desenho revisado contra o código atual e a API do libp2p 0.57.1 (`libp2p-identify` 0.48, `libp2p-kad` 0.49). Corresponde ao item "Descoberta de peers em WAN" da Etapa 7 do [ROADMAP](ROADMAP.MD).
+Status: **fases 0–4 implementadas** (mDNS opt-in, `--chain-id` nos nomes P2P, endurecimento para peers desconhecidos §5, descoberta via Kademlia §6, AutoNAT e bootstraps DNS §7), mais a pontuação de peers por tópico no gossipsub §8 e Circuit Relay v2 + DCUtR §9. Desenho revisado contra o código atual e a API do libp2p 0.57.1 (`libp2p-identify` 0.48, `libp2p-kad` 0.49). Corresponde ao item "Descoberta de peers em WAN" da Etapa 7 do [ROADMAP](ROADMAP.MD).
 
 ## 1. Problema
 
@@ -84,7 +84,7 @@ Validadores não devem se expor ao DHT público, porque isso reduz a superfície
 
 ### 2.6 Complementos
 - **Seeds DNS** (feature `dns`): `/dnsaddr/bootstrap.<domínio>` com registros TXT `dnsaddr=`. Trocar os bootstraps não exige mudar a configuração dos nós.
-- **NAT:** `autonat` detecta se o nó é alcançável e confirma o endereço externo, o que põe o Kademlia em modo server automaticamente; se não for alcançável, ele continua client e não se anuncia. `relay` + `dcutr` (hole punching) só se surgir demanda de operadores domésticos.
+- **NAT:** `autonat` detecta se o nó é alcançável e confirma o endereço externo, o que põe o Kademlia em modo server automaticamente; se não for alcançável, ele continua client e não se anuncia. `relay` + `dcutr` (hole punching, §9) conectam dois nós atrás de NAT.
 
 ### 2.7 Métricas
 Eventos de descoberta e rejeição reaproveitam o contador existente `qtreexo_p2p_messages_total{direction,protocol,kind}` em vez de criar métricas novas:
@@ -158,7 +158,7 @@ Próximos passos:
 | Religamento de bootstraps DNS | um bootstrap com `/p2p/<PeerId>` conta como conectado se esse peer tiver uma conexão de saída, já que a conexão informa o IP resolvido, não o nome | — |
 | Métricas de recusa | `IncomingConnectionError`/`OutgoingConnectionError` com `Denied` viram `qtreexo_p2p_messages_total{protocol="p2p",kind="denied_limit"\|"denied_not_allowed"\|"denied_other"}` | — |
 | Backoff de bootstrap de outra rede | bootstrap que responde com outro chain id fica 60 s sem ser rediscado, dobrando a cada nova recusa até 1 h, com aviso no log | — |
-| `relay` + `dcutr` | não implementados | só se surgir demanda de operadores domésticos |
+| `relay` + `dcutr` | implementados depois (§9), opt-in | — |
 
 Testes: `autonat_moves_auto_mode_to_server_only_when_reachability_is_confirmed` (promoção com servidor AutoNAT e permanência como client sem ele), `dns_bootstrap_address_is_resolved_and_dialed`, `foreign_network_bootstrap_is_backed_off` (sem o backoff, o teste vê 5 rediscagens em 5 s em vez de 1) e as métricas de recusa no teste de allowlist/limite. `P2pHandle::kad_server_mode()` expõe o modo atual do kad para diagnóstico.
 
@@ -184,3 +184,34 @@ Métricas: `protocol="gossipsub", kind="validation_accept"|"validation_ignore"|"
 Teste: `rejected_gossip_is_not_forwarded_and_graylists_the_sender` (atacante → vítima → observador). Três transações publicadas no tópico BFT levam a pontuação do atacante abaixo de -80, o observador honesto não é penalizado e nada chega a ele. Trocando o `Reject` por `Accept`, o teste falha.
 
 Mensagens BFT: com o comitê configurado (`--committee-pk`, repassado em `P2pConfig::bft_committee`), propostas, votos e evidências de equivocação têm a assinatura ML-DSA verificada antes do repasse. A proposta também precisa vir do proponente da rotação para `(altura, rodada)`. Falsificações são descartadas antes de chegar ao motor BFT (que verifica de novo) e penalizam o remetente. Teste: `forged_bft_votes_are_dropped_and_graylist_the_sender`, em que um voto assinado por um membro é repassado e três votos assinados com uma chave de fora do comitê levam o atacante à graylist sem chegar ao observador. Sem o comitê configurado, o teste falha. Nós sem `--committee-pk` continuam repassando mensagens BFT que decodificam.
+
+## 9. Circuit Relay v2 + DCUtR (hole punching)
+
+Com o Kademlia, um nó atrás de NAT já disca nós públicos sem ajuda. O relay resolve outro caso: **dois nós atrás de NAT** (por exemplo, dois operadores domésticos que se conhecem pelo PeerId) se conectarem. O relay é o ponto de encontro e o DCUtR tenta transformar a conexão retransmitida numa conexão direta.
+
+| Peça | Flag | Comportamento |
+|---|---|---|
+| Servidor de relay | `--p2p-relay-server` (`QTREEXO_P2P_RELAY_SERVER`), desligado por padrão | `relay::Behaviour` com os limites padrão do libp2p: até 128 reservas (4 por peer, 1 h), 16 circuitos (4 por peer), cada um limitado a **2 min e 128 KiB**, com limite de taxa por peer e por IP. Isso basta para coordenar o hole punch, mas não para carregar tráfego de blocos. **Só fica ativo com endereço externo confirmado** (`--p2p-external-addr` ou AutoNAT com `--kad`); o `main` avisa se não houver nenhum dos dois |
+| Cliente de relay | `--p2p-relay <multiaddr>/p2p/<PeerId do relay>` (repetível) | o nó reserva `/p2p-circuit` em cada relay; se a reserva cair ou o relay estiver fora do ar, o listener é reaberto a cada `bootstrap_redial_secs` |
+| Discagem | `--bootstrap-peer <relay>/p2p-circuit/p2p/<PeerId do nó>` | o PeerId final é o do nó de destino (não o do relay), que vira bootstrap fixo e *explicit peer* do gossipsub |
+| DCUtR | sempre ligado | ao abrir uma conexão via relay, os dois lados trocam seus endereços observados e discam ao mesmo tempo; se der certo, passam a usar a conexão direta |
+
+O transporte do cliente de relay e o DCUtR estão sempre presentes, mas sem `--p2p-relay` nenhum circuito é reservado: um nó só aceita circuitos de entrada através de um relay em que tenha reserva.
+
+Limites conhecidos:
+- **Sem descoberta:** o Kademlia não anuncia endereços `/p2p-circuit` (nós atrás de NAT ficam em modo client e não entram nas tabelas de roteamento). Quem quer alcançar um nó atrás de NAT precisa do endereço do relay e do PeerId do nó, configurados à mão.
+- **NAT simétrico:** o hole punch pode falhar. Nesse caso a conexão segue pelo relay até o limite de 2 min ou 128 KiB, e o religamento do bootstrap abre um circuito novo, sujeito ao limite de taxa do relay (30 circuitos por hora por peer). Isso serve como contingência, não como caminho permanente.
+- **Validadores com allowlist** só aceitam os PeerIds listados, então não usam relays fora dela.
+
+Métricas (`qtreexo_p2p_messages_total`):
+- servidor: `protocol="relay", kind="reservation_accepted"|"reservation_denied"|"reservation_timed_out"|"circuit_accepted"|"circuit_denied"|"circuit_closed"`;
+- cliente: `reservation_accepted`, `circuit_established`, `listener_closed`;
+- DCUtR: `protocol="dcutr", kind="success"|"failure"`.
+
+Conexões via relay aparecem com `transport="relay"`.
+
+Testes (`tests/relay_tests.rs`):
+- `node_reachable_through_relay_circuit_is_hole_punched_to_direct`: A reserva um circuito no relay R, B disca `R/p2p-circuit/p2p/A`, R transporta o circuito e o DCUtR converte a conexão em direta. Com `relay_server: false` em R, o teste falha.
+- `relay_reservation_is_denied_by_nodes_without_relay_server`: um nó alcançável mas sem `--p2p-relay-server` nunca concede reserva, e o listener do circuito é refeito a cada tick.
+
+Em loopback, a conexão direta funciona sem atravessar NAT de verdade, então o teste prova o protocolo e a integração, não a travessia de NATs reais.

@@ -212,6 +212,15 @@ struct StartArgs {
     /// Accept private/loopback peer addresses in Kademlia (LAN, Docker, local tests only)
     #[arg(long, env = "QTREEXO_P2P_ALLOW_PRIVATE_ADDRS", default_value_t = false)]
     p2p_allow_private_addrs: bool,
+    /// Serve Circuit Relay v2 so NATed peers can reserve a /p2p-circuit address on this node
+    /// (only on publicly reachable nodes; circuits are capped at 2 min / 128 KiB)
+    #[arg(long, env = "QTREEXO_P2P_RELAY_SERVER", default_value_t = false)]
+    p2p_relay_server: bool,
+    /// Relay to reserve a /p2p-circuit address on when behind NAT (repeatable), e.g.
+    /// /dns4/bridge.example/tcp/9001/p2p/<PeerId>. Peers then dial
+    /// <relay>/p2p-circuit/p2p/<this PeerId> and DCUtR hole-punches a direct connection
+    #[arg(long)]
+    p2p_relay: Vec<String>,
 }
 
 fn parse_peer_ids(values: &[String], flag: &str) -> Result<Vec<libp2p::PeerId>, String> {
@@ -693,6 +702,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kad,
                 p2p_external_addr,
                 p2p_allow_private_addrs,
+                p2p_relay_server,
+                p2p_relay,
             } = *args;
             if zk_epoch_blocks > MAX_ZK_EPOCH_BLOCKS as u64 {
                 return Err(format!(
@@ -890,6 +901,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if kad_mode != KadMode::Off {
                     tracing::info!(?kad_mode, "Kademlia peer discovery enabled");
                 }
+                let relay_addrs = p2p_relay
+                    .iter()
+                    .map(|s| s.parse::<libp2p::Multiaddr>())
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(bad) = relay_addrs
+                    .iter()
+                    .find(|a| !matches!(a.iter().last(), Some(libp2p::multiaddr::Protocol::P2p(_))))
+                {
+                    return Err(
+                        format!("--p2p-relay {bad} must end with /p2p/<relay PeerId>").into(),
+                    );
+                }
+                if p2p_relay_server {
+                    if external_addrs.is_empty() && kad_mode == KadMode::Off {
+                        tracing::warn!(
+                            "--p2p-relay-server stays inactive until an external address is confirmed: \
+                             set --p2p-external-addr or enable --kad (AutoNAT)"
+                        );
+                    } else {
+                        tracing::info!("Circuit Relay v2 server enabled");
+                    }
+                }
                 if matches!(node_mode, NodeMode::Bridge) && block_builder_client.is_empty() {
                     tracing::warn!(
                         "no --block-builder-client: this Bridge will not build candidate blocks \
@@ -923,6 +956,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
                         autonat_probe_delay: DEFAULT_AUTONAT_PROBE_DELAY,
                         bft_committee: committee_cfg.clone(),
+                        relay_server: p2p_relay_server,
+                        relay_addrs,
                     },
                     handle.clone(),
                 )?;
