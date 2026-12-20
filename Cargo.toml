@@ -1,6 +1,6 @@
 [package]
 name = "blockchain"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Qtreexo: High-performance Post-Quantum UTXO Sovereign L2 for Bitcoin (Utreexo + BFT + ML-DSA-65 + ML-KEM-768)"

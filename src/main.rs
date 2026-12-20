@@ -48,8 +48,8 @@ impl From<CliMode> for NodeMode {
 
 #[derive(Parser)]
 #[command(
-    name = "blockchain",
-    version = "0.2.0",
+    name = "qtreexo",
+    version,
     author = "Qtreexo",
     about = "Qtreexo — High-Performance Post-Quantum UTXO Sovereign L2 (Hexagonal + Utreexo + BFT + ML-DSA-65 + ML-KEM-768)"
 )]

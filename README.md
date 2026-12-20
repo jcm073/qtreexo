@@ -278,7 +278,7 @@ A chave L1 fica fora do `ps` e do `--help`. Para gerar um par de chaves L1: `qtr
 Unit template endurecida em [deploy/systemd/qtreexo@.service](deploy/systemd/qtreexo@.service) (`ProtectSystem=strict`, sem capabilities, filtro de syscalls, `systemd-analyze security` ≈ 1.4) com exemplos [`bridge.env.example`](deploy/systemd/bridge.env.example) e [`validator.env.example`](deploy/systemd/validator.env.example):
 
 ```bash
-install -Dm755 target/release/blockchain /usr/local/bin/qtreexo
+install -Dm755 target/release/blockchain /usr/local/bin/qtreexo   # ou use a imagem da seção 8
 useradd --system --user-group --home-dir /var/lib/qtreexo --shell /usr/sbin/nologin qtreexo
 install -Dm640 -o root -g qtreexo deploy/systemd/validator.env.example /etc/qtreexo/validator.env  # editar
 install -Dm644 deploy/systemd/qtreexo@.service /etc/systemd/system/
@@ -286,6 +286,30 @@ systemctl daemon-reload && systemctl enable --now qtreexo@validator   # estado e
 ```
 
 Portas e regras de firewall: veja [TOPOLOGY.md §5](TOPOLOGY.md).
+
+### 8. Imagem publicada (GHCR) e releases
+
+Cada release publica `ghcr.io/jcm073/qtreexo:<versão>` para `linux/amd64` e `linux/arm64`, com estas proteções:
+- assinatura *keyless* `cosign` (Sigstore, identidade do workflow do GitHub);
+- atestações SBOM (SPDX) e de proveniência SLSA embutidas na imagem;
+- um GitHub Release com notas e os SBOMs anexados.
+
+A versão é única: `Cargo.toml` = `qtreexo --version` = tag `vX.Y.Z` = tag da imagem, e o workflow falha se a tag não bater com o `Cargo.toml`. Prereleases (`vX.Y.Z-rc.1`) não movem `latest` nem `X.Y`.
+
+```bash
+docker pull ghcr.io/jcm073/qtreexo:0.2.0
+cosign verify ghcr.io/jcm073/qtreexo:0.2.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/jcm073/qtreexo/.github/workflows/release.yml@refs/tags/v0.2.0
+docker buildx imagetools inspect ghcr.io/jcm073/qtreexo:0.2.0 --format '{{ json .SBOM }}'        # SBOM
+docker buildx imagetools inspect ghcr.io/jcm073/qtreexo:0.2.0 --format '{{ json .Provenance }}'  # proveniência
+```
+
+Para publicar uma versão:
+1. Suba a `version` no `Cargo.toml` e faça o commit na `main`.
+2. Rode `git tag vX.Y.Z && git push origin vX.Y.Z`.
+
+O workflow [`release.yml`](.github/workflows/release.yml) compila cada arquitetura num runner nativo (sem QEMU), testa o `--version` da imagem, cria o manifesto multi-arch, assina, verifica a assinatura e cria o Release. Disparado manualmente (`workflow_dispatch`), ele faz um *dry run*: compila e testa as duas arquiteturas sem publicar nada.
 
 ---
 
