@@ -2,13 +2,14 @@ use blockchain::adapters::node_actor::{NodeConfig, NodeMode, spawn_node_actor};
 use blockchain::adapters::observability::{QtreexoMetrics, render_prometheus_metrics};
 use blockchain::adapters::p2p_network::{
     MAX_WIRE_DECOMPRESSED_BYTES, NetworkError, P2pConfig, TOPIC_BFT, TOPIC_TX, WireMessage,
-    ZSTD_COMPRESSION_LEVEL, decode_wire_message, encode_wire_message, multiaddr_transport_label,
-    scoped_topic, spawn_p2p, sync_protocol,
+    ZSTD_COMPRESSION_LEVEL, decode_wire_message, encode_wire_message, load_or_generate_identity,
+    multiaddr_transport_label, scoped_topic, spawn_p2p, sync_protocol,
 };
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::model::{
     CommitteeConfig, CompactBlock, DEFAULT_CHAIN_ID, OutPoint, Transaction, TxOut, UtxoEntry,
 };
+use libp2p::Multiaddr;
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use prometheus::Registry;
@@ -82,12 +83,13 @@ fn p2p_topics_and_sync_protocol_are_scoped_by_chain_id() {
     assert_eq!(P2pConfig::default().chain_id, DEFAULT_CHAIN_ID);
 }
 
-/// Two networks sharing a peer must stay isolated: B (other P2P chain id) holds a TCP
-/// connection to A but never subscribes to A's topics nor negotiates its sync protocol,
-/// while C (same chain id) syncs normally. B's ledger chain id matches A's on purpose,
-/// so only the P2P scoping can keep A's block away from B.
+/// Two networks sharing a peer must stay isolated: B (other P2P chain id) dials A, but the
+/// identify exchange reveals the foreign `protocol_version` and the connection is closed;
+/// even before that, B shares no topic or sync protocol with A. C (same chain id) syncs
+/// normally. B's ledger chain id matches A's on purpose, so only the P2P layer can keep
+/// A's block away from B.
 #[tokio::test]
-async fn different_chain_ids_share_a_connection_but_never_exchange_blocks() {
+async fn different_chain_ids_are_disconnected_and_never_exchange_blocks() {
     let db_a = TempDb::new("chain_iso_a");
     let db_b = TempDb::new("chain_iso_b");
     let db_c = TempDb::new("chain_iso_c");
@@ -126,11 +128,13 @@ async fn different_chain_ids_share_a_connection_but_never_exchange_blocks() {
         .expect("timeout addr A")
         .expect("addr A");
 
-    let mut p2p_b = spawn_p2p(
+    let p2p_b = spawn_p2p(
         P2pConfig {
             listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
             bootstrap_peers: vec![addr_a.clone()],
             chain_id: 0x5154_5354,
+            // Single dial: the redial loop would otherwise reconnect every period.
+            bootstrap_redial_secs: 0,
             ..P2pConfig::default()
         },
         node_b.clone(),
@@ -148,17 +152,10 @@ async fn different_chain_ids_share_a_connection_but_never_exchange_blocks() {
     .unwrap();
 
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), p2p_a.wait_for_peers(2))
+        tokio::time::timeout(Duration::from_secs(5), p2p_c.wait_for_peers(1))
             .await
-            .expect("timeout peers A")
+            .expect("timeout peers C")
     );
-    for p2p in [&mut p2p_b, &mut p2p_c] {
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_peers(1))
-                .await
-                .expect("timeout peers B/C")
-        );
-    }
     tokio::time::sleep(Duration::from_millis(800)).await;
 
     node_a
@@ -188,10 +185,210 @@ async fn different_chain_ids_share_a_connection_but_never_exchange_blocks() {
         0,
         "node B on another chain id must never receive block 1"
     );
+    let mut b_dropped = false;
+    for _ in 0..50 {
+        if p2p_b.connected_peer_count() == 0 && p2p_a.connected_peer_count() == 1 {
+            b_dropped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert!(
-        p2p_b.connected_peer_count() >= 1,
-        "isolation comes from topic/protocol scoping, not from refusing the connection"
+        b_dropped,
+        "the foreign-network connection must be closed after identify (B peers {}, A peers {})",
+        p2p_b.connected_peer_count(),
+        p2p_a.connected_peer_count()
     );
+}
+
+/// Phase 2 connection policy: a node with a PeerId allowlist only keeps allowlisted peers, and
+/// `max_inbound_connections` caps established inbound connections.
+#[tokio::test]
+async fn allowlist_and_inbound_limit_reject_extra_peers() {
+    let dbs: Vec<TempDb> = (0..4)
+        .map(|i| TempDb::new(&format!("policy_{i}")))
+        .collect();
+    let ids: Vec<TempDb> = (0..4)
+        .map(|i| TempDb::new(&format!("policy_id_{i}")))
+        .collect();
+    let peer_ids: Vec<_> = ids
+        .iter()
+        .map(|f| {
+            load_or_generate_identity(&f.path)
+                .unwrap()
+                .public()
+                .to_peer_id()
+        })
+        .collect();
+    let nodes: Vec<_> = dbs
+        .iter()
+        .map(|db| spawn_node_actor(NodeConfig::validator(&db.path)).unwrap())
+        .collect();
+
+    // Node 0: only peer 1 allowed. Node 3: at most one inbound connection.
+    let mut guarded = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            identity_path: Some(ids[0].path.clone()),
+            allowed_peers: vec![peer_ids[1]],
+            ..P2pConfig::default()
+        },
+        nodes[0].clone(),
+    )
+    .unwrap();
+    let guarded_addr = tokio::time::timeout(Duration::from_secs(5), guarded.wait_for_listen_addr())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut capped = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            identity_path: Some(ids[3].path.clone()),
+            max_inbound_connections: 1,
+            ..P2pConfig::default()
+        },
+        nodes[3].clone(),
+    )
+    .unwrap();
+    let capped_addr = tokio::time::timeout(Duration::from_secs(5), capped.wait_for_listen_addr())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let spawn_dialer = |i: usize, targets: Vec<Multiaddr>| {
+        spawn_p2p(
+            P2pConfig {
+                listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+                identity_path: Some(ids[i].path.clone()),
+                bootstrap_peers: targets,
+                bootstrap_redial_secs: 0,
+                ..P2pConfig::default()
+            },
+            nodes[i].clone(),
+        )
+        .unwrap()
+    };
+    let _allowed = spawn_dialer(1, vec![guarded_addr.clone(), capped_addr.clone()]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _stranger = spawn_dialer(2, vec![guarded_addr, capped_addr]);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_eq!(
+        guarded.connected_peer_count(),
+        1,
+        "allowlisted node must keep only peer 1"
+    );
+    assert_eq!(
+        capped.connected_peer_count(),
+        1,
+        "max_inbound_connections = 1 must refuse the second inbound peer"
+    );
+}
+
+/// Only PeerIds listed in `block_builder_clients` can occupy the Bridge's single candidate
+/// build slot; anyone else gets `Candidate(None)` without a build.
+#[tokio::test]
+async fn build_candidate_is_served_only_to_block_builder_clients() {
+    let db_bridge = TempDb::new("bc_bridge");
+    let db_client = TempDb::new("bc_client");
+    let db_stranger = TempDb::new("bc_stranger");
+    let id_client = TempDb::new("bc_client_id");
+    let client_peer = load_or_generate_identity(&id_client.path)
+        .unwrap()
+        .public()
+        .to_peer_id();
+
+    let seeds: Vec<MlDsaSecretSeed> = (1u8..=4)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let committee = CommitteeConfig::bft(seeds.iter().map(|s| s.public_key()).collect()).unwrap();
+    let mut cfg = NodeConfig::bridge(&db_bridge.path);
+    cfg.committee = Some(committee.clone());
+    let bridge = spawn_node_actor(cfg).unwrap();
+    let mut cfg = NodeConfig::validator(&db_client.path);
+    cfg.committee = Some(committee.clone());
+    let client_node = spawn_node_actor(cfg).unwrap();
+    let mut cfg = NodeConfig::validator(&db_stranger.path);
+    cfg.committee = Some(committee);
+    let stranger_node = spawn_node_actor(cfg).unwrap();
+
+    let mut p2p_bridge = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            block_builder_clients: vec![client_peer],
+            ..P2pConfig::default()
+        },
+        bridge.clone(),
+    )
+    .unwrap();
+    let bridge_addr =
+        tokio::time::timeout(Duration::from_secs(5), p2p_bridge.wait_for_listen_addr())
+            .await
+            .unwrap()
+            .unwrap();
+    let mut p2p_client = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            identity_path: Some(id_client.path.clone()),
+            bootstrap_peers: vec![bridge_addr.clone()],
+            ..P2pConfig::default()
+        },
+        client_node,
+    )
+    .unwrap();
+    let mut p2p_stranger = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            bootstrap_peers: vec![bridge_addr],
+            ..P2pConfig::default()
+        },
+        stranger_node,
+    )
+    .unwrap();
+    for p2p in [&mut p2p_client, &mut p2p_stranger] {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_peers(1))
+                .await
+                .unwrap()
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let tip: [u8; 32] = hex::decode(bridge.status().await.unwrap().tip_hash)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let builder = p2p_bridge.peer_id;
+    let stranger_offers = p2p_stranger
+        .request_block_candidates(
+            &[builder],
+            tip,
+            None,
+            [0u8; 32],
+            100,
+            Duration::from_secs(3),
+        )
+        .await;
+    assert!(
+        stranger_offers.is_empty(),
+        "a non-client peer must not get a candidate"
+    );
+    let offered = p2p_client
+        .request_block_candidates(
+            &[builder],
+            tip,
+            None,
+            [0u8; 32],
+            100,
+            Duration::from_secs(3),
+        )
+        .await;
+    assert_eq!(
+        offered.len(),
+        1,
+        "the committee client must get a candidate"
+    );
+    assert_eq!(offered[0].block.header.height, 1);
 }
 
 #[tokio::test]

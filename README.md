@@ -152,6 +152,9 @@ cargo run -- start \
 # Em clusters confiáveis/staging, adicione `--p2p-trace-propagation` para correlacionar traces inter-nó via TCP
 # `--chain-id 0x…` (global, env QTREEXO_CHAIN_ID; padrão 0x42545051) separa redes: todos os nós de uma rede usam o mesmo valor
 # `--mdns` (opt-in) descobre peers na mesma LAN; em WAN use `--bootstrap-peer`
+# `--block-builder-client <PeerId>` (repetível) lista os validadores que podem pedir blocos candidatos a este Bridge;
+#   sem nenhum, o Bridge não monta candidatos para ninguém
+# Limites P2P: `--p2p-max-inbound` (padrão 32 conexões de entrada) e `--p2p-sync-rate-limit` (padrão 20 pedidos/s por peer)
 # Adicione `--zk-prover --zk-epoch-blocks 64` (opt-in) para gerar provas ZK-STARK Plonky3 por bloco e por época em background
 
 # Nó Validator 100% stateless (0 UTXOs em disco) conectado ao Bridge
@@ -176,7 +179,9 @@ cargo run -- start \
   --validator-password "sua-senha-forte" \
   --block-interval-ms 2000 \
   --bft-timeout-ms 3000 \
-  --reward-to <VAL0_PK_HASH_HEX>
+  --reward-to <VAL0_PK_HASH_HEX> \
+  --block-builder-peer <BRIDGE_PEER_ID> \
+  --p2p-allow-peer <BRIDGE_PEER_ID> --p2p-allow-peer <VAL1_PEER_ID>  # ... só o comitê e o Bridge
 
 # Nó Bridge conectado ao Bitcoin L1 Signet via Esplora (auto Peg-In + ancoragem Taproot a cada 10 blocos)
 cargo run -- start \
@@ -224,7 +229,7 @@ docker compose up -d --wait   # REST: bridge 127.0.0.1:8080 · validadores 8081-
 docker compose down           # dados persistem em ./data; `rm -rf data keys .env` para resetar o comitê
 ```
 
-Os nós se conectam via `--bootstrap-peer` e **rediscam a cada 15 s** os pares ainda inalcançáveis, então a ordem de inicialização e reinícios não importam (o mDNS fica desligado por padrão). A testnet usa o chain id próprio `0x51545354` ("QTST", `QTREEXO_CHAIN_ID` no `.env`), isolado da rede padrão. A senha do keystore vem de `QTREEXO_VALIDATOR_PASSWORD` (não aparece em `ps`), e `SIGTERM` (`docker stop`/`systemctl stop`) executa o shutdown gracioso. O mesmo cenário roda no CI a cada push (job `testnet`).
+Os nós se conectam via `--bootstrap-peer` e **rediscam a cada 15 s** os pares ainda inalcançáveis, então a ordem de inicialização e reinícios não importam (o mDNS fica desligado por padrão). A testnet usa o chain id próprio `0x51545354` ("QTST", `QTREEXO_CHAIN_ID` no `.env`), isolado da rede padrão. O `gen-keys.sh` também gera as identidades P2P de todos os nós: cada validador só aceita conexões do Bridge e dos outros validadores (`--p2p-allow-peer`), e o Bridge só monta blocos candidatos para os 4 validadores (`--block-builder-client`). A senha do keystore vem de `QTREEXO_VALIDATOR_PASSWORD` (não aparece em `ps`), e `SIGTERM` (`docker stop`/`systemctl stop`) executa o shutdown gracioso. O mesmo cenário roda no CI a cada push (job `testnet`).
 
 #### 6.1 Testnet com Bitcoin L1 regtest (`bitcoind` + Esplora) e `--zk-prover`
 

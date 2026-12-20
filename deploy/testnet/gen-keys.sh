@@ -70,12 +70,21 @@ for i in $(seq 0 $((VALIDATORS - 1))); do
     echo "error: could not parse keygen output for validator $i" >&2
     exit 1
   fi
+  # libp2p identity generated up front so the Bridge can list the committee as its only
+  # block-builder clients and validators can allowlist each other (`--p2p-allow-peer`).
+  rm -f "$KEYS/validator-$i-p2p.key"
+  peer_i="$(run p2p-peer-id --key "$KEY_DIR/validator-$i-p2p.key")"
+  if [[ ! "$peer_i" =~ ^12D3KooW[1-9A-HJ-NP-Za-km-z]+$ ]]; then
+    echo "error: could not parse p2p-peer-id output for validator $i" >&2
+    exit 1
+  fi
   {
     echo "COMMITTEE_PK_$i=$pk"
     echo "VALIDATOR_PKH_$i=$pkh"
     echo "VALIDATOR_PASSWORD_$i=$pwd_i"
+    echo "VALIDATOR_PEER_ID_$i=$peer_i"
   } >> "$ENV_FILE.tmp"
-  echo "validator-$i: pk_hash=$pkh"
+  echo "validator-$i: pk_hash=$pkh peer_id=$peer_i"
 done
 
 # The Bridge's libp2p identity is generated up front so validators can pin it as their

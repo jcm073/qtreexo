@@ -14,8 +14,9 @@ use blockchain::adapters::observability::{
     LogFormat, TelemetryConfig, init_telemetry, spawn_metrics_server,
 };
 use blockchain::adapters::p2p_network::{
-    DEFAULT_BOOTSTRAP_REDIAL_SECS, P2pConfig, load_or_generate_identity, multiaddr_transport_label,
-    spawn_p2p,
+    DEFAULT_BOOTSTRAP_REDIAL_SECS, DEFAULT_MAX_CONNECTIONS_PER_PEER,
+    DEFAULT_MAX_INBOUND_CONNECTIONS, DEFAULT_SYNC_RATE_LIMIT_PER_SEC, P2pConfig,
+    load_or_generate_identity, multiaddr_transport_label, spawn_p2p,
 };
 use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
@@ -184,6 +185,31 @@ struct StartArgs {
     /// inside one broadcast domain; WAN nodes connect via --bootstrap-peer.
     #[arg(long, env = "QTREEXO_MDNS", default_value_t = false)]
     mdns: bool,
+    /// Only keep P2P connections with these PeerIds (repeatable). For BFT validators: list the
+    /// other validators and the Bridge. Empty = accept any peer
+    #[arg(long)]
+    p2p_allow_peer: Vec<String>,
+    /// PeerId allowed to request candidate blocks from this Bridge (repeatable): list the
+    /// committee validators. Without any, this node builds candidates for nobody
+    #[arg(long)]
+    block_builder_client: Vec<String>,
+    /// Maximum established inbound P2P connections (0 = unlimited)
+    #[arg(long, default_value_t = DEFAULT_MAX_INBOUND_CONNECTIONS)]
+    p2p_max_inbound: u32,
+    /// Sustained unicast sync requests (GetBlocks/GetBlockTxs) served per peer per second;
+    /// bursts up to twice this value (0 = unlimited)
+    #[arg(long, default_value_t = DEFAULT_SYNC_RATE_LIMIT_PER_SEC)]
+    p2p_sync_rate_limit: u32,
+}
+
+fn parse_peer_ids(values: &[String], flag: &str) -> Result<Vec<libp2p::PeerId>, String> {
+    values
+        .iter()
+        .map(|s| {
+            s.parse::<libp2p::PeerId>()
+                .map_err(|e| format!("invalid {flag} '{s}': {e}"))
+        })
+        .collect()
 }
 
 #[derive(Subcommand)]
@@ -648,6 +674,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 zk_prover,
                 zk_epoch_blocks,
                 mdns,
+                p2p_allow_peer,
+                block_builder_client,
+                p2p_max_inbound,
+                p2p_sync_rate_limit,
             } = *args;
             if zk_epoch_blocks > MAX_ZK_EPOCH_BLOCKS as u64 {
                 return Err(format!(
@@ -834,6 +864,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if p2p_trace_propagation {
                     tracing::info!("P2P TCP/QUIC traceparent propagation enabled (opt-in)");
                 }
+                if matches!(node_mode, NodeMode::Bridge) && block_builder_client.is_empty() {
+                    tracing::warn!(
+                        "no --block-builder-client: this Bridge will not build candidate blocks \
+                         for stateless proposers"
+                    );
+                }
                 let mut p2p = spawn_p2p(
                     P2pConfig {
                         listen_addr,
@@ -846,6 +882,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bootstrap_redial_secs: DEFAULT_BOOTSTRAP_REDIAL_SECS,
                         chain_id,
                         enable_mdns: mdns,
+                        allowed_peers: parse_peer_ids(&p2p_allow_peer, "--p2p-allow-peer")?,
+                        block_builder_clients: parse_peer_ids(
+                            &block_builder_client,
+                            "--block-builder-client",
+                        )?,
+                        max_inbound_connections: p2p_max_inbound,
+                        max_connections_per_peer: DEFAULT_MAX_CONNECTIONS_PER_PEER,
+                        sync_rate_limit_per_sec: p2p_sync_rate_limit,
                     },
                     handle.clone(),
                 )?;

@@ -1,6 +1,8 @@
 use blockchain::adapters::bft_driver::{BftDriverConfig, spawn_bft_driver};
 use blockchain::adapters::node_actor::{NodeConfig, spawn_node_actor};
-use blockchain::adapters::p2p_network::{P2pConfig, multiaddr_transport_label, spawn_p2p};
+use blockchain::adapters::p2p_network::{
+    P2pConfig, load_or_generate_identity, multiaddr_transport_label, spawn_p2p,
+};
 use blockchain::domain::bft::{
     BftAction, BftEngine, BftMessage, BftStep, BftVote, VoteKind, proposer_for,
 };
@@ -725,13 +727,33 @@ async fn stateless_proposers_include_bridge_built_pegin() {
         nodes.push(spawn_node_actor(cfg).unwrap());
     }
 
+    // Identities up front: the Bridge only builds candidates for the committee's PeerIds.
+    let id_files: Vec<TempPath> = (0..5)
+        .map(|i| TempPath::new(&format!("builder_id_{i}"), "key"))
+        .collect();
+    let peer_ids: Vec<_> = id_files
+        .iter()
+        .map(|f| {
+            load_or_generate_identity(&f.path)
+                .unwrap()
+                .public()
+                .to_peer_id()
+        })
+        .collect();
+
     let mut p2ps = Vec::new();
     let mut addrs = Vec::new();
-    for node in &nodes {
+    for (i, node) in nodes.iter().enumerate() {
         let mut p2p = spawn_p2p(
             P2pConfig {
                 listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
                 bootstrap_peers: addrs.clone(),
+                identity_path: Some(id_files[i].path.clone()),
+                block_builder_clients: if i == 0 {
+                    peer_ids[1..].to_vec()
+                } else {
+                    Vec::new()
+                },
                 ..P2pConfig::default()
             },
             node.clone(),

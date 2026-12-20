@@ -9,9 +9,9 @@ use crate::domain::model::{
     BlockPackage, CompactBlock, DEFAULT_CHAIN_ID, MAX_TXS_PER_BLOCK, Transaction,
 };
 use libp2p::{
-    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
+    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, allow_block_list, connection_limits,
     futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt},
-    gossipsub, identity, mdns,
+    gossipsub, identify, identity, mdns,
     multiaddr::Protocol,
     noise,
     request_response::{self, OutboundRequestId, ProtocolSupport},
@@ -49,6 +49,23 @@ pub fn sync_protocol(chain_id: u32) -> StreamProtocol {
     StreamProtocol::try_from_owned(format!("/qtreexo/{chain_id:08x}/sync/1.0.0"))
         .expect("protocol name starts with '/'")
 }
+
+/// `identify` `protocol_version` advertised by this network. libp2p fixes the identify
+/// protocol name itself (`/ipfs/id/1.0.0`), so the chain id travels in this field instead;
+/// peers announcing anything else are disconnected right after the identify exchange.
+pub fn identify_protocol_version(chain_id: u32) -> String {
+    format!("qtreexo/{chain_id:08x}/1.0.0")
+}
+
+/// Default cap on established inbound connections.
+pub const DEFAULT_MAX_INBOUND_CONNECTIONS: u32 = 32;
+/// Default cap on established connections per peer (one per direction).
+pub const DEFAULT_MAX_CONNECTIONS_PER_PEER: u32 = 2;
+/// Cap on inbound connections still in the handshake.
+const MAX_PENDING_INBOUND_CONNECTIONS: u32 = 16;
+/// Default sustained rate of `GetBlocks`/`GetBlockTxs` requests served per peer; the bucket
+/// holds twice this many tokens for bursts (e.g. a validator catching up after a restart).
+pub const DEFAULT_SYNC_RATE_LIMIT_PER_SEC: u32 = 20;
 
 pub const P2P_SEALED_AAD: &[u8] = b"blockchain/p2p/sealed/v1";
 
@@ -310,12 +327,18 @@ mod behaviour {
     #![allow(unreachable_code)]
     use super::SyncCodec;
     use libp2p::{
-        gossipsub, mdns, request_response,
+        allow_block_list, connection_limits, gossipsub, identify, mdns, request_response,
         swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
     };
 
     #[derive(NetworkBehaviour)]
     pub struct BlockchainBehaviour {
+        /// Inbound / pending / per-peer connection caps.
+        pub limits: connection_limits::Behaviour,
+        /// Optional PeerId allowlist (`--p2p-allow-peer`): when set, every other peer is denied.
+        pub allowlist: Toggle<allow_block_list::Behaviour<allow_block_list::AllowedPeers>>,
+        /// Chain-scoped `protocol_version` exchange; foreign-network peers are dropped.
+        pub identify: identify::Behaviour,
         pub gossipsub: gossipsub::Behaviour,
         /// LAN-only multicast discovery; disabled unless `P2pConfig::enable_mdns` (`--mdns`).
         pub mdns: Toggle<mdns::tokio::Behaviour>,
@@ -407,6 +430,19 @@ pub struct P2pConfig {
     /// Opt-in mDNS (`224.0.0.251:5353/UDP`) LAN discovery. Off by default: it only works
     /// inside one broadcast domain and auto-dials every libp2p node it hears there.
     pub enable_mdns: bool,
+    /// When non-empty, only these PeerIds may be connected (both directions). Meant for BFT
+    /// validators, which should only talk to the committee and the Bridge.
+    pub allowed_peers: Vec<PeerId>,
+    /// PeerIds allowed to request `SyncRequest::BuildCandidate` from this node (the committee).
+    /// Empty = this node builds candidates for nobody.
+    pub block_builder_clients: Vec<PeerId>,
+    /// Maximum established inbound connections (`0` = unlimited).
+    pub max_inbound_connections: u32,
+    /// Maximum established connections per peer (`0` = unlimited).
+    pub max_connections_per_peer: u32,
+    /// Sustained `GetBlocks`/`GetBlockTxs` requests served per peer per second
+    /// (`0` = unlimited); excess requests get an empty answer.
+    pub sync_rate_limit_per_sec: u32,
 }
 
 /// Default interval between bootstrap re-dial attempts.
@@ -434,6 +470,11 @@ impl Default for P2pConfig {
             bootstrap_redial_secs: DEFAULT_BOOTSTRAP_REDIAL_SECS,
             chain_id: DEFAULT_CHAIN_ID,
             enable_mdns: false,
+            allowed_peers: Vec::new(),
+            block_builder_clients: Vec::new(),
+            max_inbound_connections: DEFAULT_MAX_INBOUND_CONNECTIONS,
+            max_connections_per_peer: DEFAULT_MAX_CONNECTIONS_PER_PEER,
+            sync_rate_limit_per_sec: DEFAULT_SYNC_RATE_LIMIT_PER_SEC,
         }
     }
 }
@@ -477,6 +518,43 @@ struct CandidateServer {
         SyncResponse,
     )>,
     in_flight: Arc<AtomicBool>,
+    /// Peers allowed to request candidates (the committee); everyone else gets `None`.
+    clients: HashSet<PeerId>,
+}
+
+/// Per-peer token bucket for inbound unicast sync requests.
+struct SyncRateLimiter {
+    rate_per_sec: f64,
+    burst: f64,
+    buckets: HashMap<PeerId, (f64, Instant)>,
+}
+
+impl SyncRateLimiter {
+    fn new(rate_per_sec: u32) -> Option<Self> {
+        (rate_per_sec > 0).then(|| Self {
+            rate_per_sec: f64::from(rate_per_sec),
+            burst: f64::from(rate_per_sec) * 2.0,
+            buckets: HashMap::new(),
+        })
+    }
+
+    /// Takes one token for `peer`; `false` when the peer is over its rate.
+    fn allow(&mut self, peer: PeerId, now: Instant) -> bool {
+        let (tokens, last) = self.buckets.entry(peer).or_insert((self.burst, now));
+        let refill = now.saturating_duration_since(*last).as_secs_f64() * self.rate_per_sec;
+        *tokens = (*tokens + refill).min(self.burst);
+        *last = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn forget(&mut self, peer: &PeerId) {
+        self.buckets.remove(peer);
+    }
 }
 
 type BftBroadcastPayload = (BftMessage, Option<WireTraceContext>);
@@ -686,17 +764,21 @@ pub fn build_swarm_with_identity(
     build_swarm_with_metrics(
         keypair,
         Arc::new(QtreexoMetrics::from_global()),
-        DEFAULT_CHAIN_ID,
-        false,
+        &P2pConfig::default(),
     )
+}
+
+fn limit(v: u32) -> Option<u32> {
+    (v > 0).then_some(v)
 }
 
 fn build_swarm_with_metrics(
     keypair: Option<identity::Keypair>,
     metrics: Arc<QtreexoMetrics>,
-    chain_id: u32,
-    enable_mdns: bool,
+    config: &P2pConfig,
 ) -> Result<Swarm<BlockchainBehaviour>, NetworkError> {
+    let chain_id = config.chain_id;
+    let enable_mdns = config.enable_mdns;
     let builder = match keypair {
         Some(kp) => SwarmBuilder::with_existing_identity(kp),
         None => SwarmBuilder::with_new_identity(),
@@ -752,7 +834,31 @@ fn build_swarm_with_metrics(
                 request_response::Config::default(),
             );
 
+            let limits = connection_limits::Behaviour::new(
+                connection_limits::ConnectionLimits::default()
+                    .with_max_pending_incoming(Some(MAX_PENDING_INBOUND_CONNECTIONS))
+                    .with_max_established_incoming(limit(config.max_inbound_connections))
+                    .with_max_established_per_peer(limit(config.max_connections_per_peer)),
+            );
+
+            let allowlist = Toggle::from((!config.allowed_peers.is_empty()).then(|| {
+                let mut list =
+                    allow_block_list::Behaviour::<allow_block_list::AllowedPeers>::default();
+                for peer in &config.allowed_peers {
+                    list.allow_peer(*peer);
+                }
+                list
+            }));
+
+            let identify = identify::Behaviour::new(
+                identify::Config::new(identify_protocol_version(chain_id), key.public())
+                    .with_agent_version(format!("qtreexo/{}", env!("CARGO_PKG_VERSION"))),
+            );
+
             Ok(BlockchainBehaviour {
+                limits,
+                allowlist,
+                identify,
                 gossipsub,
                 mdns,
                 sync,
@@ -771,8 +877,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
     };
     let metrics = config.metrics.clone();
     let chain_id = config.chain_id;
-    let mut swarm =
-        build_swarm_with_metrics(keypair, metrics.clone(), chain_id, config.enable_mdns)?;
+    let mut swarm = build_swarm_with_metrics(keypair, metrics.clone(), &config)?;
     let peer_id = *swarm.local_peer_id();
     if config.enable_mdns {
         tracing::info!("mDNS LAN discovery enabled (opt-in, 5353/UDP)");
@@ -816,6 +921,24 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         .iter()
         .map(without_p2p_suffix)
         .collect();
+    // Peers that stay gossipsub *explicit peers* (always forwarded to, outside the mesh): pinned
+    // bootstrap PeerIds, the allowlist and the block-builder clients (the committee). Any other
+    // peer goes through the regular mesh, so a crowd of unknown peers cannot make this node
+    // flood every message to all of them.
+    let mut trusted_peers: HashSet<PeerId> = config
+        .bootstrap_peers
+        .iter()
+        .filter_map(|a| match a.iter().last() {
+            Some(Protocol::P2p(peer)) => Some(peer),
+            _ => None,
+        })
+        .collect();
+    trusted_peers.extend(config.allowed_peers.iter().copied());
+    trusted_peers.extend(config.block_builder_clients.iter().copied());
+    let builder_clients: HashSet<PeerId> = config.block_builder_clients.iter().copied().collect();
+    let local_sync_protocol = sync_protocol(chain_id);
+    let local_identify_version = identify_protocol_version(chain_id);
+    let mut sync_limiter = SyncRateLimiter::new(config.sync_rate_limit_per_sec);
     for peer_addr in config.bootstrap_peers {
         let _ = swarm.dial(peer_addr);
     }
@@ -854,6 +977,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         let candidate_server = CandidateServer {
             responses_tx: candidate_resp_tx,
             in_flight: Arc::new(AtomicBool::new(false)),
+            clients: builder_clients,
         };
         metrics.set_p2p_transport_connections(0, 0);
 
@@ -1069,7 +1193,12 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                             }
                             record_transport_gauges(&active_connections, &metrics);
                             connected_peers.insert(remote_peer);
-                            swarm.behaviour_mut().gossipsub.add_explicit_peer(&remote_peer);
+                            let dialed_bootstrap = endpoint.is_dialer()
+                                && bootstrap_peers
+                                    .contains(&without_p2p_suffix(endpoint.get_remote_address()));
+                            if dialed_bootstrap || trusted_peers.contains(&remote_peer) {
+                                swarm.behaviour_mut().gossipsub.add_explicit_peer(&remote_peer);
+                            }
                             let count = connected_peers.len();
                             let _ = peer_count_tx.send(count);
                             metrics.set_p2p_peers(count as u64);
@@ -1092,6 +1221,9 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                             record_transport_gauges(&active_connections, &metrics);
                             if num_established == 0 {
                                 connected_peers.remove(&remote_peer);
+                                if let Some(limiter) = sync_limiter.as_mut() {
+                                    limiter.forget(&remote_peer);
+                                }
                                 swarm.behaviour_mut().gossipsub.remove_explicit_peer(&remote_peer);
                                 let count = connected_peers.len();
                                 let _ = peer_count_tx.send(count);
@@ -1111,10 +1243,31 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                 );
                             }
                         }
+                        SwarmEvent::Behaviour(BlockchainBehaviourEvent::Identify(identify::Event::Received {
+                            peer_id,
+                            info,
+                            ..
+                        })) => {
+                            if info.protocol_version != local_identify_version
+                                || !info.protocols.contains(&local_sync_protocol)
+                            {
+                                metrics.record_p2p_message("in", "identify", "chain_mismatch");
+                                tracing::info!(
+                                    %peer_id,
+                                    remote_version = %info.protocol_version,
+                                    local_version = %local_identify_version,
+                                    "disconnecting peer from another network"
+                                );
+                                let _ = swarm.disconnect_peer_id(peer_id);
+                            } else {
+                                metrics.record_p2p_message("in", "identify", "received");
+                            }
+                        }
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
                             for (peer, addr) in peers {
                                 metrics.record_p2p_message("in", "mdns", "discovered");
                                 tracing::debug!(%peer, %addr, "mDNS UDP discovered peer");
+                                trusted_peers.insert(peer);
                                 swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer);
                                 let _ = swarm.dial(addr);
                             }
@@ -1197,6 +1350,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                         &mut pending_sync,
                                         &mut pending_candidates,
                                         &candidate_server,
+                                        &mut sync_limiter,
                                         &metrics,
                                     )
                                     .await;
@@ -1349,6 +1503,7 @@ async fn handle_sync_event(
     pending_sync: &mut HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)>,
     pending_candidates: &mut HashMap<OutboundRequestId, mpsc::Sender<BlockPackage>>,
     candidate_server: &CandidateServer,
+    sync_limiter: &mut Option<SyncRateLimiter>,
     metrics: &QtreexoMetrics,
 ) {
     match message {
@@ -1381,6 +1536,20 @@ async fn handle_sync_event(
                 max_txs,
             } = inner_req
             {
+                if !candidate_server.clients.contains(&peer) {
+                    // Only the committee may occupy the single build slot.
+                    metrics.record_p2p_message("in", "sync_unicast", "build_candidate_denied");
+                    tracing::debug!(%peer, "BuildCandidate from a non-client peer declined");
+                    if swarm
+                        .behaviour_mut()
+                        .sync
+                        .send_response(channel, SyncResponse::Candidate(None))
+                        .is_ok()
+                    {
+                        metrics.record_p2p_message("out", "sync_unicast", "candidate");
+                    }
+                    return;
+                }
                 serve_build_candidate(
                     node_handle,
                     candidate_server,
@@ -1391,6 +1560,23 @@ async fn handle_sync_event(
                     max_txs,
                     span,
                 );
+                return;
+            }
+
+            let over_rate = sync_limiter
+                .as_mut()
+                .is_some_and(|limiter| !limiter.allow(peer, Instant::now()));
+            if over_rate {
+                metrics.record_p2p_message("in", "sync_unicast", "rate_limited");
+                tracing::debug!(%peer, kind, "unicast sync request over the per-peer rate");
+                let empty = match inner_req {
+                    SyncRequest::GetBlockTxs { block_hash, .. } => SyncResponse::BlockTxs {
+                        block_hash,
+                        txs: Vec::new(),
+                    },
+                    _ => SyncResponse::Blocks(Vec::new()),
+                };
+                let _ = swarm.behaviour_mut().sync.send_response(channel, empty);
                 return;
             }
 
@@ -1740,4 +1926,47 @@ fn handle_wire_message<'a>(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_rate_limiter_allows_burst_then_refills_per_peer() {
+        assert!(SyncRateLimiter::new(0).is_none(), "0 disables the limiter");
+
+        let mut limiter = SyncRateLimiter::new(5).unwrap();
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let t0 = Instant::now();
+
+        // Burst = 2 x rate.
+        for i in 0..10 {
+            assert!(limiter.allow(a, t0), "request {i} within the burst");
+        }
+        assert!(
+            !limiter.allow(a, t0),
+            "11th request in the same instant is over the rate"
+        );
+        assert!(limiter.allow(b, t0), "buckets are per peer");
+
+        // 5 tokens/s: after 400 ms two more requests fit, the third does not.
+        let t1 = t0 + Duration::from_millis(400);
+        assert!(limiter.allow(a, t1));
+        assert!(limiter.allow(a, t1));
+        assert!(!limiter.allow(a, t1));
+
+        // Refill is capped at the burst size.
+        let t2 = t1 + Duration::from_secs(60);
+        for _ in 0..10 {
+            assert!(limiter.allow(a, t2));
+        }
+        assert!(!limiter.allow(a, t2));
+
+        limiter.forget(&a);
+        assert!(
+            limiter.allow(a, t2),
+            "a forgotten peer starts with a full bucket"
+        );
+    }
 }
