@@ -226,11 +226,14 @@ async fn allowlist_and_inbound_limit_reject_extra_peers() {
         .collect();
 
     // Node 0: only peer 1 allowed. Node 3: at most one inbound connection.
+    let (reg_guarded, _mp_guarded, metrics_guarded) = isolated_prom_metrics();
+    let (reg_capped, _mp_capped, metrics_capped) = isolated_prom_metrics();
     let mut guarded = spawn_p2p(
         P2pConfig {
             listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
             identity_path: Some(ids[0].path.clone()),
             allowed_peers: vec![peer_ids[1]],
+            metrics: metrics_guarded,
             ..P2pConfig::default()
         },
         nodes[0].clone(),
@@ -245,6 +248,7 @@ async fn allowlist_and_inbound_limit_reject_extra_peers() {
             listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
             identity_path: Some(ids[3].path.clone()),
             max_inbound_connections: 1,
+            metrics: metrics_capped,
             ..P2pConfig::default()
         },
         nodes[3].clone(),
@@ -282,6 +286,73 @@ async fn allowlist_and_inbound_limit_reject_extra_peers() {
         capped.connected_peer_count(),
         1,
         "max_inbound_connections = 1 must refuse the second inbound peer"
+    );
+
+    // Phase 4: refusals by our own policy are counted, not only logged.
+    let prom_guarded = render_prometheus_metrics(&reg_guarded).unwrap();
+    let prom_capped = render_prometheus_metrics(&reg_capped).unwrap();
+    assert!(
+        prom_metric_value(
+            &prom_guarded,
+            "qtreexo_p2p_messages_total",
+            "denied_not_allowed"
+        )
+        .unwrap_or(0.0)
+            >= 1.0,
+        "allowlist refusal must be counted:\n{prom_guarded}"
+    );
+    assert!(
+        prom_metric_value(&prom_capped, "qtreexo_p2p_messages_total", "denied_limit")
+            .unwrap_or(0.0)
+            >= 1.0,
+        "connection-limit refusal must be counted"
+    );
+}
+
+/// Phase 4: a bootstrap that turns out to belong to another network is backed off instead of
+/// being re-dialed (and disconnected again) on every redial tick.
+#[tokio::test]
+async fn foreign_network_bootstrap_is_backed_off() {
+    let db_a = TempDb::new("backoff_a");
+    let db_b = TempDb::new("backoff_b");
+    let node_a = spawn_node_actor(NodeConfig::validator(&db_a.path)).unwrap();
+    let node_b = spawn_node_actor(NodeConfig::validator(&db_b.path)).unwrap();
+
+    let mut p2p_a = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            ..P2pConfig::default()
+        },
+        node_a,
+    )
+    .unwrap();
+    let addr_a = tokio::time::timeout(Duration::from_secs(5), p2p_a.wait_for_listen_addr())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (reg_b, _mp_b, metrics_b) = isolated_prom_metrics();
+    let _p2p_b = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            bootstrap_peers: vec![addr_a],
+            chain_id: 0x5154_5354,
+            // Without the back-off this would reconnect (and be dropped again) every second.
+            bootstrap_redial_secs: 1,
+            metrics: metrics_b,
+            ..P2pConfig::default()
+        },
+        node_b,
+    )
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let prom_b = render_prometheus_metrics(&reg_b).unwrap();
+    let mismatches =
+        prom_metric_value(&prom_b, "qtreexo_p2p_messages_total", "chain_mismatch").unwrap_or(0.0);
+    assert_eq!(
+        mismatches, 1.0,
+        "the foreign bootstrap must be dialed once, then backed off"
     );
 }
 

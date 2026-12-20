@@ -14,10 +14,10 @@ use blockchain::adapters::observability::{
     LogFormat, TelemetryConfig, init_telemetry, spawn_metrics_server,
 };
 use blockchain::adapters::p2p_network::{
-    DEFAULT_BOOTSTRAP_REDIAL_SECS, DEFAULT_DISCOVERY_INTERVAL, DEFAULT_MAX_CONNECTIONS_PER_PEER,
-    DEFAULT_MAX_INBOUND_CONNECTIONS, DEFAULT_SYNC_RATE_LIMIT_PER_SEC,
-    DEFAULT_TARGET_OUTBOUND_PEERS, KadMode, P2pConfig, load_or_generate_identity,
-    multiaddr_transport_label, spawn_p2p,
+    DEFAULT_AUTONAT_PROBE_DELAY, DEFAULT_BOOTSTRAP_REDIAL_SECS, DEFAULT_DISCOVERY_INTERVAL,
+    DEFAULT_MAX_CONNECTIONS_PER_PEER, DEFAULT_MAX_INBOUND_CONNECTIONS,
+    DEFAULT_SYNC_RATE_LIMIT_PER_SEC, DEFAULT_TARGET_OUTBOUND_PEERS, KadMode, P2pConfig,
+    load_or_generate_identity, multiaddr_transport_label, spawn_p2p,
 };
 use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
@@ -921,6 +921,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         allow_private_addrs: p2p_allow_private_addrs,
                         target_outbound_peers: DEFAULT_TARGET_OUTBOUND_PEERS,
                         discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
+                        autonat_probe_delay: DEFAULT_AUTONAT_PROBE_DELAY,
                     },
                     handle.clone(),
                 )?;

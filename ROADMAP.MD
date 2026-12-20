@@ -131,11 +131,11 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Keystore v2 (`qtreexo/keystore/v2`): todos os metadados autenticados no AAD (KDF, parâmetros, salt, endereço, `has_kem`), conferência do endereço derivado ao abrir, faixa aceita de Argon2id (piso OWASP 19 MiB/t=2, teto 1 GiB/t=16 contra arquivo adulterado esgotar memória) e gravação atômica com `0o600`; v1 não é lido (recriar com `keygen`)
 - [x] Endurecimento P2P para peers fora do comitê (pré-requisito de qualquer rede pública): `identify` com `protocol_version` escopado por chain id e desconexão de peers de outra rede, `connection_limits`, allowlist de PeerIds nos validadores, `BuildCandidate` só para PeerIds do comitê, limite de taxa por peer no sync unicast e *explicit peers* do gossipsub só para bootstraps/comitê — fase 2 de [P2P_DISCOVERY.md](P2P_DISCOVERY.md)
 - [x] Descoberta de peers em WAN via Kademlia: `kad` em `/qtreexo/<chain_id>/kad/1.0.0` (`--kad`, padrão `auto` no Bridge e `off` nos validadores), `--p2p-external-addr`, filtro de endereços WAN (`--p2p-allow-private-addrs` para LAN), discagem até 8 peers de saída com diversidade /16, bootstraps como âncoras, pontuação de peers do gossipsub (colocação de IP) e teste de convergência com 15 nós — fase 3 de [P2P_DISCOVERY.md](P2P_DISCOVERY.md)
-- [ ] Fase 4 de [P2P_DISCOVERY.md](P2P_DISCOVERY.md) — alcançabilidade e seeds:
-  - [ ] `autonat` (feature `autonat`): confirma o endereço externo sem `--p2p-external-addr`, colocando o kad `auto` em modo server só quando o nó é de fato alcançável; nós atrás de NAT ficam client e não se anunciam
-  - [ ] Seeds DNS (feature `dns`): `--bootstrap-peer /dnsaddr/bootstrap.<domínio>` resolvido por registros TXT `dnsaddr=`, para trocar bootstraps sem reconfigurar os nós
-  - [ ] Métricas de conexões recusadas por `connection_limits`/allowlist (`IncomingConnectionError` / `ConnectionDenied`), hoje só no log
-  - [ ] Backoff no religamento de bootstraps desconectados por serem de outra rede (hoje rediscados a cada 15 s)
-  - [ ] Testes: nó atrás de NAT simulado permanece client; seed `dnsaddr` resolvido via resolvedor de teste; contadores de recusa incrementam
+- [x] Fase 4 de [P2P_DISCOVERY.md](P2P_DISCOVERY.md) — alcançabilidade e seeds:
+  - [x] `autonat` (v1): confirma o endereço externo sem `--p2p-external-addr`, colocando o kad `auto` em modo server só quando o nó é de fato alcançável; nós atrás de NAT ficam client e não se anunciam (limite por peer passou a 4 para comportar os dial-backs)
+  - [x] Seeds DNS (transporte `dns`): `--bootstrap-peer` aceita `/dns4`, `/dns6` e `/dnsaddr/bootstrap.<domínio>` (TXT `dnsaddr=`), e bootstraps com `/p2p/<PeerId>` são reconhecidos como conectados mesmo pelo IP resolvido
+  - [x] Métricas de conexões recusadas por `connection_limits`/allowlist (`protocol="p2p", kind="denied_*"`)
+  - [x] Backoff exponencial (60 s até 1 h) no religamento de bootstraps de outra rede
+  - [x] Testes: promoção a server só com dial-back confirmado, permanência como client sem servidor AutoNAT, bootstrap `/dns4`, contadores de recusa e backoff
   - [ ] `relay` + `dcutr` (hole punching) só se surgir demanda de operadores domésticos
 - [ ] Pontuação de peers por tópico no gossipsub: validar mensagens antes do repasse (`validate_messages` + `report_message_validation_result`) para punir quem propaga blocos/transações inválidos

@@ -1,6 +1,6 @@
 # Estudo: descoberta de peers em WAN (Kademlia)
 
-Status: **fases 0–3 implementadas** (mDNS opt-in, `--chain-id` nos nomes P2P, endurecimento para peers desconhecidos §5 e descoberta via Kademlia §6); a fase 4 continua como proposta de desenho, revisada contra o código atual e a API do libp2p 0.57.1 (`libp2p-identify` 0.48, `libp2p-kad` 0.49). Corresponde ao item "Descoberta de peers em WAN" da Etapa 7 do [ROADMAP](ROADMAP.MD).
+Status: **fases 0–4 implementadas** (mDNS opt-in, `--chain-id` nos nomes P2P, endurecimento para peers desconhecidos §5, descoberta via Kademlia §6, AutoNAT e bootstraps DNS §7); `relay`/`dcutr` ficam para quando houver demanda. Desenho revisado revisada contra o código atual e a API do libp2p 0.57.1 (`libp2p-identify` 0.48, `libp2p-kad` 0.49). Corresponde ao item "Descoberta de peers em WAN" da Etapa 7 do [ROADMAP](ROADMAP.MD).
 
 ## 1. Problema
 
@@ -17,10 +17,11 @@ Estado do `BlockchainBehaviour` (libp2p 0.57.1), após as fases 0–3:
 | `request_response` | sim | `/qtreexo/<chain_id_hex>/sync/1.0.0` (`GetBlocks`, `GetBlockTxs`, `BuildCandidate`) |
 | `mdns` | opt-in (`--mdns`, `Toggle`) | antes sempre ligado; causou interferência entre os nós de teste e a testnet Docker |
 | `identify` | sim (fase 2) | `protocol_version` `qtreexo/<chain_id_hex>/1.0.0`; peers de outra rede são desconectados |
-| `connection_limits` | sim (fase 2) | 32 entradas, 16 pendentes, 2 por peer |
+| `connection_limits` | sim (fase 2) | 32 entradas, 16 pendentes, 4 por peer (fase 4: inclui os dial-backs do AutoNAT) |
 | `allow_block_list` | opt-in (`--p2p-allow-peer`, `Toggle`) | nos validadores: só comitê + Bridge |
 | `kad` | `Toggle` (fase 3, `--kad`) | `/qtreexo/<chain_id_hex>/kad/1.0.0`; padrão `auto` no Bridge, `off` nos validadores |
-| `autonat` / `dns` | não | fase 4 |
+| `autonat` (v1) | `Toggle` (fase 4), ligado junto com o kad | confirma o endereço externo; `auto` só vira server se alcançável |
+| transporte `dns` | sim (fase 4) | bootstraps `/dns4`, `/dns6` e `/dnsaddr` |
 
 ### 1.1 Pressupostos que não valiam numa rede pública (resolvidos na fase 2, §5)
 
@@ -87,10 +88,10 @@ Validadores não devem se expor ao DHT público, porque isso reduz a superfície
 
 ### 2.7 Métricas
 Eventos de descoberta e rejeição reaproveitam o contador existente `qtreexo_p2p_messages_total{direction,protocol,kind}` em vez de criar métricas novas:
+- fase 4: `protocol="p2p", kind="denied_limit"|"denied_not_allowed"|"denied_other"` (conexões recusadas pela nossa política, `direction` in/out) e `protocol="autonat", kind="public"|"private"|"unknown"`;
 - já emitidos (fases 0–2): `protocol="mdns", kind="discovered"|"expired"`; `protocol="identify", kind="received"|"chain_mismatch"`; `protocol="sync_unicast", kind="rate_limited"|"build_candidate_denied"`;
 - fase 3: `protocol="kad", kind="routing_updated"|"query_ok"|"query_err"` (entrada) e `kind="dial"|"dial_error"|"random_walk"` (saída), mais o gauge `qtreexo_p2p_kad_routing_table_peers`.
 
-Conexões recusadas por `connection_limits` ou pela allowlist são negadas dentro do libp2p (`IncomingConnectionError` / `ConnectionDenied`) e hoje só aparecem no log.
 
 ## 3. Plano de testes (cumprido nas fases 2–3; ver §5 e §6)
 1. **Convergência:** 15 nós em processo; cada um conhece só 1 bootstrap, em cadeia. Todos devem atingir pelo menos 4 peers e receber um bloco publicado em qualquer ponta.
@@ -107,7 +108,7 @@ Conexões recusadas por `connection_limits` ou pela allowlist são negadas dentr
 | 1 ✅ | `--chain-id` e chain id em tópicos e protocolos (quebra a compatibilidade de rede: requer nova testnet) | pequeno a médio |
 | 2 ✅ | Endurecimento para peers desconhecidos (§1.1): `identify` com `protocol_version` escopado e desconexão de outra rede; `connection_limits`; allowlist de PeerIds nos validadores; `BuildCandidate` só para o comitê; limite de taxa no sync; explicit peers só para bootstraps/comitê | médio |
 | 3 ✅ | `kad` (server/client), `--p2p-external-addr`, bootstrap periódico, discagem até o alvo, pontuação de peers do gossipsub, métricas e testes 1–4 | médio a grande |
-| 4 | `autonat` (endereço externo automático), seeds DNS (`dnsaddr`), métricas de conexões recusadas e backoff para bootstraps de outra rede | médio |
+| 4 ✅ | `autonat` (endereço externo automático), seeds DNS (`dnsaddr`), métricas de conexões recusadas e backoff para bootstraps de outra rede | médio |
 
 As fases 0 e 1 foram feitas primeiro por serem baratas e corrigirem problemas reais já observados (mistura de redes). A fase 2 é pré-requisito de segurança para qualquer nó aceitar peers fora do comitê, com ou sem Kademlia: o `BuildCandidate` aberto e a falta de limite no sync já são exploráveis hoje por qualquer um que alcance a porta P2P do Bridge. A fase 3 vem quando houver full nodes públicos fora do comitê.
 
@@ -124,7 +125,7 @@ As fases 0 e 1 foram feitas primeiro por serem baratas e corrigirem problemas re
 
 Testes: `different_chain_ids_are_disconnected_and_never_exchange_blocks`, `allowlist_and_inbound_limit_reject_extra_peers`, `build_candidate_is_served_only_to_block_builder_clients` e o teste de unidade do limitador de taxa. A testnet Docker passa a gerar as identidades P2P de todos os nós (`gen-keys.sh`) e usa `--p2p-allow-peer` nos validadores e `--block-builder-client` no Bridge.
 
-Pendências conhecidas: conexões recusadas por limite/allowlist não têm métrica própria; um bootstrap de outra rede é rediscado a cada 15 s e desconectado de novo após o identify (inofensivo, mas gera ruído no log).
+As duas pendências registradas aqui (métrica de conexões recusadas e religamento a cada 15 s de um bootstrap de outra rede) foram resolvidas na fase 4 (§7).
 
 ## 6. Fase 3 implementada
 
@@ -147,5 +148,19 @@ Testes (`tests/kad_discovery_tests.rs`):
 - Protocolo, parsing do `--kad` e filtro de endereços WAN/LAN.
 
 Próximos passos:
-- **Fase 4:** `autonat` (confirma o endereço externo sem `--p2p-external-addr`) e seeds `dnsaddr`.
 - **Pontuação por tópico:** validar as mensagens de gossip antes de repassá-las (`validate_messages`) e reportar o resultado, para ativar P2–P4 e punir quem propaga blocos/transações inválidos.
+
+## 7. Fase 4 implementada
+
+| Item | Implementação | Diferença em relação ao desenho |
+|---|---|---|
+| AutoNAT | `autonat` v1 ligado junto com o kad (validadores com kad `off` não sondam nem respondem). Uma sonda bem-sucedida gera `ExternalAddrConfirmed`, e o kad `auto` passa a server; sem confirmação o nó continua client e não se anuncia. Primeira sonda após 15 s, novas tentativas a cada 90 s; `only_global_ips` desligado com `--p2p-allow-private-addrs` | o limite por peer subiu de 2 para 4: o dial-back precisa de uma conexão nova, e com 2 a sonda do segundo nó de um par era recusada (`EstablishedPerPeer`), levando-o a se achar atrás de NAT. O teste de AutoNAT pegou isso |
+| Seeds DNS | transporte `dns` do libp2p (`SwarmBuilder::with_dns`): `--bootstrap-peer` aceita `/dns4/<host>/tcp/<porta>/p2p/<id>` e `/dnsaddr/<domínio>` (registros TXT `dnsaddr=`) | testado com `/dns4/localhost`; `/dnsaddr` depende de registros TXT reais e não é exercitado no CI |
+| Religamento de bootstraps DNS | um bootstrap com `/p2p/<PeerId>` conta como conectado se esse peer tiver uma conexão de saída, já que a conexão informa o IP resolvido, não o nome | — |
+| Métricas de recusa | `IncomingConnectionError`/`OutgoingConnectionError` com `Denied` viram `qtreexo_p2p_messages_total{protocol="p2p",kind="denied_limit"\|"denied_not_allowed"\|"denied_other"}` | — |
+| Backoff de bootstrap de outra rede | bootstrap que responde com outro chain id fica 60 s sem ser rediscado, dobrando a cada nova recusa até 1 h, com aviso no log | — |
+| `relay` + `dcutr` | não implementados | só se surgir demanda de operadores domésticos |
+
+Testes: `autonat_moves_auto_mode_to_server_only_when_reachability_is_confirmed` (promoção com servidor AutoNAT e permanência como client sem ele), `dns_bootstrap_address_is_resolved_and_dialed`, `foreign_network_bootstrap_is_backed_off` (sem o backoff, o teste vê 5 rediscagens em 5 s em vez de 1) e as métricas de recusa no teste de allowlist/limite. `P2pHandle::kad_server_mode()` expõe o modo atual do kad para diagnóstico.
+
+Próximo passo: pontuação de peers por tópico no gossipsub (validar as mensagens antes de repassá-las e reportar o resultado, ativando P2–P4).

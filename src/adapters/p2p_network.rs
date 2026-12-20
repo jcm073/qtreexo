@@ -9,13 +9,14 @@ use crate::domain::model::{
     BlockPackage, CompactBlock, DEFAULT_CHAIN_ID, MAX_TXS_PER_BLOCK, Transaction,
 };
 use libp2p::{
-    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, allow_block_list, connection_limits,
+    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, allow_block_list, autonat,
+    connection_limits,
     futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt},
     gossipsub, identify, identity, kad, mdns,
     multiaddr::Protocol,
     noise,
     request_response::{self, OutboundRequestId, ProtocolSupport},
-    swarm::{ConnectionId, SwarmEvent, behaviour::toggle::Toggle},
+    swarm::{ConnectionId, DialError, ListenError, SwarmEvent, behaviour::toggle::Toggle},
     tcp, yamux,
 };
 use serde::{Deserialize, Serialize};
@@ -138,10 +139,36 @@ fn ipv4_slash16(addr: &Multiaddr) -> Option<[u8; 2]> {
     }
 }
 
+/// Default delay before the first AutoNAT reachability probe (and base of its retry period).
+pub const DEFAULT_AUTONAT_PROBE_DELAY: Duration = Duration::from_secs(15);
+/// First back-off after a bootstrap turns out to belong to another network; doubles on every
+/// further mismatch up to `MAX_FOREIGN_BOOTSTRAP_BACKOFF`.
+const FOREIGN_BOOTSTRAP_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_FOREIGN_BOOTSTRAP_BACKOFF: Duration = Duration::from_secs(3600);
+
+/// Metric label for a connection refused by our own policy (limits / allowlist).
+fn denied_reason(cause: &libp2p::swarm::ConnectionDenied) -> &'static str {
+    if cause
+        .downcast_ref::<connection_limits::Exceeded>()
+        .is_some()
+    {
+        "denied_limit"
+    } else if cause
+        .downcast_ref::<allow_block_list::NotAllowed>()
+        .is_some()
+    {
+        "denied_not_allowed"
+    } else {
+        "denied_other"
+    }
+}
+
 /// Default cap on established inbound connections.
 pub const DEFAULT_MAX_INBOUND_CONNECTIONS: u32 = 32;
-/// Default cap on established connections per peer (one per direction).
-pub const DEFAULT_MAX_CONNECTIONS_PER_PEER: u32 = 2;
+/// Default cap on established connections per peer: one per direction plus one AutoNAT
+/// dial-back each way (a dial-back must open a fresh connection to prove reachability; with
+/// only 2 the second node's probe is refused and it wrongly concludes it is behind NAT).
+pub const DEFAULT_MAX_CONNECTIONS_PER_PEER: u32 = 4;
 /// Cap on inbound connections still in the handshake.
 const MAX_PENDING_INBOUND_CONNECTIONS: u32 = 16;
 /// Default sustained rate of `GetBlocks`/`GetBlockTxs` requests served per peer; the bucket
@@ -408,7 +435,8 @@ mod behaviour {
     #![allow(unreachable_code)]
     use super::SyncCodec;
     use libp2p::{
-        allow_block_list, connection_limits, gossipsub, identify, kad, mdns, request_response,
+        allow_block_list, autonat, connection_limits, gossipsub, identify, kad, mdns,
+        request_response,
         swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
     };
 
@@ -422,6 +450,9 @@ mod behaviour {
         pub identify: identify::Behaviour,
         /// Chain-scoped Kademlia DHT used only for peer discovery (`KadMode`).
         pub kad: Toggle<kad::Behaviour<kad::store::MemoryStore>>,
+        /// Reachability probes (enabled with kad): a successful dial-back confirms the external
+        /// address, which is what moves `KadMode::Auto` to server.
+        pub autonat: Toggle<autonat::Behaviour>,
         pub gossipsub: gossipsub::Behaviour,
         /// LAN-only multicast discovery; disabled unless `P2pConfig::enable_mdns` (`--mdns`).
         pub mdns: Toggle<mdns::tokio::Behaviour>,
@@ -538,6 +569,8 @@ pub struct P2pConfig {
     pub target_outbound_peers: usize,
     /// How often a Kademlia-enabled node tops up its outbound peers from the routing table.
     pub discovery_interval: Duration,
+    /// Delay before the first AutoNAT probe; retries run every 6x this value.
+    pub autonat_probe_delay: Duration,
 }
 
 /// Default interval between bootstrap re-dial attempts.
@@ -575,6 +608,7 @@ impl Default for P2pConfig {
             allow_private_addrs: false,
             target_outbound_peers: DEFAULT_TARGET_OUTBOUND_PEERS,
             discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
+            autonat_probe_delay: DEFAULT_AUTONAT_PROBE_DELAY,
         }
     }
 }
@@ -582,6 +616,7 @@ impl Default for P2pConfig {
 enum P2pControl {
     Dial(Multiaddr),
     KadPeers(oneshot::Sender<Vec<PeerId>>),
+    KadServerMode(oneshot::Sender<Option<bool>>),
     RequestSync {
         from_height: u64,
         max_blocks: u32,
@@ -684,6 +719,18 @@ impl P2pHandle {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
+    }
+
+    /// `Some(true)` when Kademlia runs in server mode (answers queries, advertised to others),
+    /// `Some(false)` in client mode, `None` when kad is off. With `KadMode::Auto` this flips
+    /// to server once AutoNAT (or `--p2p-external-addr`) confirms an external address.
+    pub async fn kad_server_mode(&self) -> Option<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(P2pControl::KadServerMode(tx))
+            .await
+            .ok()?;
+        rx.await.ok().flatten()
     }
 
     /// L2 chain id this handle scopes its topics and sync protocol with.
@@ -907,6 +954,10 @@ fn build_swarm_with_metrics(
             cfg.max_idle_timeout = 30_000;
             cfg
         })
+        // `/dns4`, `/dns6` and `/dnsaddr` bootstraps (DNS seeds: TXT `dnsaddr=` records let
+        // operators rotate bootstrap nodes without touching node configs).
+        .with_dns()
+        .map_err(|e| NetworkError::Libp2p(format!("DNS resolver config: {e}")))?
         .with_behaviour(|key| {
             let message_id_fn = |message: &gossipsub::Message| {
                 let h = hash::raw(&message.data);
@@ -991,6 +1042,20 @@ fn build_swarm_with_metrics(
                 behaviour
             }));
 
+            let autonat = Toggle::from((config.kad_mode != KadMode::Off).then(|| {
+                let delay = config.autonat_probe_delay;
+                autonat::Behaviour::new(
+                    key.public().to_peer_id(),
+                    autonat::Config {
+                        boot_delay: delay,
+                        retry_interval: delay * 6,
+                        // LAN/Docker/tests probe private addresses too.
+                        only_global_ips: !config.allow_private_addrs,
+                        ..autonat::Config::default()
+                    },
+                )
+            }));
+
             let identify = identify::Behaviour::new(
                 identify::Config::new(identify_protocol_version(chain_id), key.public())
                     .with_agent_version(format!("qtreexo/{}", env!("CARGO_PKG_VERSION"))),
@@ -1001,6 +1066,7 @@ fn build_swarm_with_metrics(
                 allowlist,
                 identify,
                 kad,
+                autonat,
                 gossipsub,
                 mdns,
                 sync,
@@ -1081,6 +1147,19 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
     let local_sync_protocol = sync_protocol(chain_id);
     let local_identify_version = identify_protocol_version(chain_id);
     let mut sync_limiter = SyncRateLimiter::new(config.sync_rate_limit_per_sec);
+    // PeerId pinned by each bootstrap entry (same order as `bootstrap_peers`), so a bootstrap
+    // dialed by DNS name is recognised as connected even though the connection reports the
+    // resolved IP.
+    let bootstrap_ids: Vec<Option<PeerId>> = config
+        .bootstrap_peers
+        .iter()
+        .map(|a| match a.iter().last() {
+            Some(Protocol::P2p(peer)) => Some(peer),
+            _ => None,
+        })
+        .collect();
+    // Bootstrap entries that answered as another network: (retry not before, current back-off).
+    let mut foreign_backoff: HashMap<Multiaddr, (Instant, Duration)> = HashMap::new();
     let kad_enabled = config.kad_mode != KadMode::Off;
     let local_kad_protocol = kad_protocol(chain_id);
     let allow_private_addrs = config.allow_private_addrs;
@@ -1174,8 +1253,14 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                     // With kad the peer count says nothing about the bootstraps, which stay
                     // outbound trust anchors: re-dial any of them without an outbound link.
                     if kad_enabled || connected_peers.len() < bootstrap_peers.len() {
-                        for addr in &bootstrap_peers {
-                            if !outbound_addrs.values().any(|a| a == addr) {
+                        let now = Instant::now();
+                        for (addr, pinned) in bootstrap_peers.iter().zip(&bootstrap_ids) {
+                            let linked = outbound_addrs.values().any(|a| a == addr)
+                                || pinned.is_some_and(|p| outbound_peers.values().any(|o| *o == p));
+                            let backing_off = foreign_backoff
+                                .get(addr)
+                                .is_some_and(|(until, _)| now < *until);
+                            if !linked && !backing_off {
                                 tracing::debug!(%addr, "Re-dialing bootstrap peer");
                                 let _ = swarm.dial(addr.clone());
                             }
@@ -1257,6 +1342,14 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                         }
                         P2pControl::KadPeers(reply) => {
                             let _ = reply.send(kad_table_peers(&mut swarm));
+                        }
+                        P2pControl::KadServerMode(reply) => {
+                            let mode = swarm
+                                .behaviour()
+                                .kad
+                                .as_ref()
+                                .map(|k| k.mode() == kad::Mode::Server);
+                            let _ = reply.send(mode);
                         }
                         P2pControl::RequestSync {
                             from_height,
@@ -1458,6 +1551,32 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                     local_version = %local_identify_version,
                                     "disconnecting peer from another network"
                                 );
+                                // Back off from every bootstrap entry that led to this peer, so
+                                // a misconfigured seed is not re-dialed every period forever.
+                                let mut via: Vec<Multiaddr> = outbound_peers
+                                    .iter()
+                                    .filter(|(_, p)| **p == peer_id)
+                                    .filter_map(|(c, _)| outbound_addrs.get(c).cloned())
+                                    .collect();
+                                via.extend(
+                                    bootstrap_peers
+                                        .iter()
+                                        .zip(&bootstrap_ids)
+                                        .filter(|(_, p)| **p == Some(peer_id))
+                                        .map(|(a, _)| a.clone()),
+                                );
+                                for addr in via.into_iter().filter(|a| bootstrap_peers.contains(a)) {
+                                    let next = foreign_backoff
+                                        .get(&addr)
+                                        .map(|(_, d)| (*d * 2).min(MAX_FOREIGN_BOOTSTRAP_BACKOFF))
+                                        .unwrap_or(FOREIGN_BOOTSTRAP_BACKOFF);
+                                    tracing::warn!(
+                                        %addr,
+                                        backoff_secs = next.as_secs(),
+                                        "bootstrap peer belongs to another network; backing off"
+                                    );
+                                    foreign_backoff.insert(addr, (Instant::now() + next, next));
+                                }
                                 let _ = swarm.disconnect_peer_id(peer_id);
                             } else {
                                 metrics.record_p2p_message("in", "identify", "received");
@@ -1473,6 +1592,31 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                     }
                                 }
                             }
+                        }
+                        SwarmEvent::IncomingConnectionError {
+                            error: ListenError::Denied { cause },
+                            ..
+                        } => {
+                            metrics.record_p2p_message("in", "p2p", denied_reason(&cause));
+                        }
+                        SwarmEvent::OutgoingConnectionError {
+                            error: DialError::Denied { cause },
+                            ..
+                        } => {
+                            metrics.record_p2p_message("out", "p2p", denied_reason(&cause));
+                        }
+                        SwarmEvent::Behaviour(BlockchainBehaviourEvent::Autonat(
+                            autonat::Event::StatusChanged { old, new },
+                        )) => {
+                            metrics.record_p2p_message("in", "autonat", match new {
+                                autonat::NatStatus::Public(_) => "public",
+                                autonat::NatStatus::Private => "private",
+                                autonat::NatStatus::Unknown => "unknown",
+                            });
+                            tracing::info!(?old, ?new, "AutoNAT reachability changed");
+                        }
+                        SwarmEvent::ExternalAddrConfirmed { address } => {
+                            tracing::info!(%address, "external address confirmed");
                         }
                         SwarmEvent::Behaviour(BlockchainBehaviourEvent::Kad(event)) => {
                             match event {

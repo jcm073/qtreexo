@@ -1,4 +1,4 @@
-//! Phase 3 of P2P_DISCOVERY.md: Kademlia peer discovery.
+//! Phases 3-4 of P2P_DISCOVERY.md: Kademlia peer discovery, AutoNAT and DNS bootstraps.
 
 use blockchain::adapters::node_actor::{NodeConfig, NodeHandle, spawn_node_actor};
 use blockchain::adapters::p2p_network::{
@@ -306,4 +306,127 @@ async fn foreign_network_server_never_enters_routing_tables() {
             "foreign server leaked into a routing table"
         );
     }
+}
+
+/// Phase 4: with `KadMode::Auto` a node starts as a DHT client and only becomes a server once an
+/// AutoNAT dial-back from a peer confirms it is reachable; then other servers store it.
+/// Without any AutoNAT server around it stays a client and is never advertised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn autonat_moves_auto_mode_to_server_only_when_reachability_is_confirmed() {
+    let (committee, _) = committee();
+    let dbs: Vec<TempDb> = (0..4)
+        .map(|i| TempDb::new(&format!("autonat_{i}")))
+        .collect();
+    let nodes: Vec<NodeHandle> = dbs
+        .iter()
+        .map(|db| {
+            let mut cfg = NodeConfig::validator(&db.path);
+            cfg.committee = Some(committee.clone());
+            spawn_node_actor(cfg).unwrap()
+        })
+        .collect();
+    let fast_probe = |mut cfg: P2pConfig| {
+        cfg.autonat_probe_delay = Duration::from_millis(500);
+        cfg
+    };
+
+    // Reachable path: a DHT server (which also answers AutoNAT probes).
+    let (server, server_addr) = spawn(
+        fast_probe(kad_config(KadMode::Server, DEFAULT_CHAIN_ID, vec![])),
+        nodes[0].clone(),
+    )
+    .await;
+    let (auto, _) = spawn(
+        fast_probe(kad_config(
+            KadMode::Auto,
+            DEFAULT_CHAIN_ID,
+            vec![server_addr],
+        )),
+        nodes[1].clone(),
+    )
+    .await;
+    assert_eq!(
+        auto.kad_server_mode().await,
+        Some(false),
+        "auto starts as client"
+    );
+    let promoted = eventually(20, async || auto.kad_server_mode().await == Some(true)).await;
+    assert!(
+        promoted,
+        "a confirmed dial-back must switch kad auto to server"
+    );
+    let stored = eventually(10, async || {
+        server.kad_routing_table().await.contains(&auto.peer_id)
+    })
+    .await;
+    assert!(
+        stored,
+        "once server, the node is advertised and enters the routing table"
+    );
+
+    // No AutoNAT server reachable (its only peer runs without kad/autonat): stays client.
+    let (off, off_addr) = spawn(
+        kad_config(KadMode::Off, DEFAULT_CHAIN_ID, vec![]),
+        nodes[2].clone(),
+    )
+    .await;
+    let (isolated, _) = spawn(
+        fast_probe(kad_config(KadMode::Auto, DEFAULT_CHAIN_ID, vec![off_addr])),
+        nodes[3].clone(),
+    )
+    .await;
+    assert!(
+        eventually(5, async || isolated.connected_peer_count() >= 1).await,
+        "the isolated node must still connect to its bootstrap"
+    );
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        isolated.kad_server_mode().await,
+        Some(false),
+        "without a confirmed external address kad auto must stay client"
+    );
+    assert_eq!(off.kad_server_mode().await, None, "kad off reports no mode");
+}
+
+/// Phase 4: bootstraps may be DNS names (`/dns4`, and `/dnsaddr` seeds in production).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dns_bootstrap_address_is_resolved_and_dialed() {
+    let (committee, _) = committee();
+    let dbs: Vec<TempDb> = (0..2).map(|i| TempDb::new(&format!("dns_{i}"))).collect();
+    let nodes: Vec<NodeHandle> = dbs
+        .iter()
+        .map(|db| {
+            let mut cfg = NodeConfig::validator(&db.path);
+            cfg.committee = Some(committee.clone());
+            spawn_node_actor(cfg).unwrap()
+        })
+        .collect();
+
+    let (target, target_addr) = spawn(
+        kad_config(KadMode::Off, DEFAULT_CHAIN_ID, vec![]),
+        nodes[0].clone(),
+    )
+    .await;
+    let port = target_addr
+        .iter()
+        .find_map(|p| match p {
+            Protocol::Tcp(port) => Some(port),
+            _ => None,
+        })
+        .unwrap();
+    let dns_addr: Multiaddr = format!("/dns4/localhost/tcp/{port}/p2p/{}", target.peer_id)
+        .parse()
+        .unwrap();
+    let mut cfg = kad_config(KadMode::Off, DEFAULT_CHAIN_ID, vec![dns_addr]);
+    cfg.bootstrap_redial_secs = 1;
+    let (dialer, _) = spawn(cfg, nodes[1].clone()).await;
+    assert!(
+        eventually(10, async || dialer.connected_peer_count() == 1).await,
+        "the /dns4/localhost bootstrap must resolve and connect"
+    );
+    // The bootstrap is pinned by PeerId, so later redial ticks recognise it as linked even
+    // though the connection reports the resolved IP instead of the DNS name.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(dialer.connected_peer_count(), 1);
+    assert_eq!(target.connected_peer_count(), 1);
 }
