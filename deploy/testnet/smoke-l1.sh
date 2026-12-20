@@ -136,7 +136,9 @@ echo "[3/3] Peg-In QPI1 -> L2 mint"
 vault="$(env_val L1_VAULT_ADDRESS)"
 # Fresh recipient: validator PK hashes also receive coinbase rewards, which would mask the mint.
 pkh="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
-chain_id_hex="42545051" # DEFAULT_CHAIN_ID 0x42545051, big-endian
+chain_id="${QTREEXO_CHAIN_ID:-$(env_val QTREEXO_CHAIN_ID)}"
+chain_id="${chain_id:-0x51545354}" # testnet default, must match docker-compose.yml
+chain_id_hex="$(printf '%08x' "$((chain_id))")" # big-endian u32
 data="51504931${chain_id_hex}${pkh}" # "QPI1" || chain_id || recipient_pk_hash
 dep_txid="$(btc_cli -rpcwallet=miner -named send \
   outputs="[{\"$vault\":0.005},{\"data\":\"$data\"}]" | jq -r '.txid')"

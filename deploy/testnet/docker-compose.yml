@@ -24,6 +24,8 @@ x-node: &node
   stop_grace_period: 30s
   environment: &node-env
     QTREEXO_API_TOKEN: ${QTREEXO_API_TOKEN:?run ./gen-keys.sh first}
+    # Testnet-only chain id ("QTST"): scopes txs, Peg-In OP_RETURNs and P2P topics/protocols.
+    QTREEXO_CHAIN_ID: ${QTREEXO_CHAIN_ID:-0x51545354}
     RUST_LOG: ${RUST_LOG:-info}
   healthcheck:
     test: ["CMD", "/usr/local/bin/qtreexo", "healthcheck", "--url", "http://127.0.0.1:8080/health"]

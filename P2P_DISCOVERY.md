@@ -1,6 +1,6 @@
 # Estudo: descoberta de peers em WAN (Kademlia)
 
-Status: **proposta de desenho**, ainda sem implementação. Corresponde ao item "Descoberta de peers em WAN" da Etapa 7 do [ROADMAP](ROADMAP.MD).
+Status: **fases 0–1 implementadas** (mDNS opt-in e `--chain-id` nos nomes P2P); fases 2–4 continuam como proposta de desenho. Corresponde ao item "Descoberta de peers em WAN" da Etapa 7 do [ROADMAP](ROADMAP.MD).
 
 ## 1. Problema
 
@@ -9,13 +9,13 @@ Hoje um nó só conhece os peers que recebe via `--bootstrap-peer`. Eles são re
 - **Comitê BFT:** como é fixo e conhecido, a lista estática é o comportamento desejado.
 - **Rede pública:** cada full node ou observador fica preso à sua lista. Se todos os bootstraps caírem ou forem maliciosos, o nó fica isolado ou eclipsado, e a malha do gossipsub fica pequena e frágil.
 
-Estado atual do `BlockchainBehaviour` (libp2p 0.57.1):
+Estado do `BlockchainBehaviour` (libp2p 0.57.1), após as fases 0–1:
 
 | Componente | Presente | Observação |
 |---|---|---|
-| `gossipsub` | sim | tópicos `blockchain/{tx,blocks,sync,bft}/v1` |
-| `request_response` | sim | `/qtreexo/sync/1.0.0` |
-| `mdns` | sim, sempre ligado | causou interferência entre os nós de teste e a testnet Docker |
+| `gossipsub` | sim | tópicos `qtreexo/<chain_id_hex>/{tx,blocks,sync,bft}/v1` |
+| `request_response` | sim | `/qtreexo/<chain_id_hex>/sync/1.0.0` |
+| `mdns` | opt-in (`--mdns`, `Toggle`) | antes sempre ligado; causou interferência entre os nós de teste e a testnet Docker |
 | `identify` / `kad` / `autonat` | não | |
 | limites de conexão | não | `connection_limits` faz parte do libp2p sem precisar de feature |
 
@@ -37,11 +37,9 @@ Os protocolos novos levam o chain id no nome:
 
 Um nó de outra rede não negocia o protocolo, então nunca entra na tabela de roteamento. Isso resolve na raiz o tipo de problema que vimos com o mDNS.
 
-**Lacunas encontradas:**
-- `DEFAULT_CHAIN_ID` (`src/domain/model.rs:10`) é uma constante, sem flag para mudar. Hoje testnet e mainnet teriam o mesmo chain id.
-- Os tópicos gossipsub e o protocolo `/qtreexo/sync/1.0.0` também não incluem o chain id.
-
-Recomendação: fazer primeiro `--chain-id` e incluir o chain id em todos os protocolos e tópicos. Esta etapa é independente e barata.
+**Lacunas encontradas (resolvidas na fase 1):**
+- `DEFAULT_CHAIN_ID` (`src/domain/model.rs:10`) era uma constante sem flag. Agora `--chain-id` (global, env `QTREEXO_CHAIN_ID`, hex `0x…` ou decimal) chega a `NodeConfig`, Esplora (Peg-In `QPI1` e âncoras), telemetria e `P2pConfig`. A testnet Docker usa `0x51545354`.
+- Tópicos gossipsub e protocolo de sync não incluíam o chain id. Agora: `qtreexo/<chain_id_hex>/{tx,blocks,sync,bft}/v1` (`scoped_topic`) e `/qtreexo/<chain_id_hex>/sync/1.0.0` (`sync_protocol`). O teste `different_chain_ids_share_a_connection_but_never_exchange_blocks` cobre o isolamento.
 
 ### 2.3 Papéis
 
@@ -91,10 +89,10 @@ Validadores não devem se expor ao DHT público, porque isso reduz a superfície
 
 | Fase | Escopo | Esforço |
 |---|---|---|
-| 0 | `--mdns` opt-in (`Toggle`) e ajuste das métricas do Marco 3C | pequeno |
-| 1 | `--chain-id` e chain id em tópicos e protocolos (quebra a compatibilidade de rede: requer nova testnet) | pequeno a médio |
+| 0 ✅ | `--mdns` opt-in (`Toggle`); métricas `mdns` do Marco 3C só são emitidas com a flag | pequeno |
+| 1 ✅ | `--chain-id` e chain id em tópicos e protocolos (quebra a compatibilidade de rede: requer nova testnet) | pequeno a médio |
 | 2 | `identify` + `connection_limits` + allowlist opcional de PeerIds | médio |
 | 3 | `kad` (server/client), bootstrap periódico, discagem até o alvo, métricas e testes 1–4 | médio a grande |
 | 4 | `autonat` e seeds DNS (`dnsaddr`) | médio |
 
-Recomendação: fases 0 e 1 primeiro. São baratas e corrigem problemas reais já observados (mistura de redes). As fases 2 e 3 vêm quando houver full nodes públicos fora do comitê.
+As fases 0 e 1 foram feitas primeiro por serem baratas e corrigirem problemas reais já observados (mistura de redes). As fases 2 e 3 vêm quando houver full nodes públicos fora do comitê.

@@ -15,7 +15,7 @@
 | **Consenso & Performance** | **Protocolo BFT Distribuído ao Vivo** ($N \ge 4$, $f < N/3$, quórum $\ge \lfloor 2N/3 \rfloor + 1$): `Propose → Prevote → Precommit`, rotação *round-robin*, *locking/unlocking* estilo Tendermint, *view-change* exponencial, `EquivocationEvidence` e verificação paralela via **`rayon`** |
 | **Persistência ACID & Reorgs** | **`redb`** Copy-on-Write em transação atômica única por bloco + **`UndoData`** com poda deslizante (`MAX_UNDO_HISTORY = 128`), índice **`ADDRESS_UTXO_TABLE`** ($O(\log N + k)$), checkpoints periódicos de `MemForest` (`FOREST_CHECKPOINT_INTERVAL = 32`) e tabelas `pegouts` e `l1_anchors` com rollback ACID |
 | **Liquidação Bitcoin L1 (Peg-In, Peg-Out, BIP-341 & BIP-360)** | **`BitcoinEsploraSettlement`** (`rust-bitcoin` + `esplora-client`), auto-descoberta de depósitos `OP_RETURN "QPI1"` com `MIN_L1_CONFIRMATIONS = 6`, anti-replay *stateless* via `l1_anchor_height`, **`TxOut::pegout`** (`MIN_PEGOUT_SATS = 546`), **`PegOutBurnProof`**, modo dual **Taproot BIP-341 (`TaprootVault`)** / **P2MR BIP-360 (`P2mrVault`, `OP_2 <32B>` `bc1z...`, `--l1-output-mode`)** com trava contra P2MR em `Mainnet`, e limites anti-DoS (`MAX_TXS_PER_BLOCK = 2048`, `MAX_INPUTS_PER_BLOCK = 4000` assinaturas/bloco) |
-| **Rede P2P** | **`libp2p`** (`tcp` + `noise` + `yamux` + `gossipsub` + `mdns` + `request_response` unicast `/qtreexo/sync/1.0.0`), tópico BFT `blockchain/bft/v1`, `PeerId` Ed25519 persistente (`--p2p-key`, `0o600`), **`CompactBlock` Relay** (short txids 8 B, cache limitado `MAX_PENDING_COMPACT_BLOCKS = 16`) e `zstd` streaming anti-zip-bomb (4 MiB) |
+| **Rede P2P** | **`libp2p`** (`tcp` + `noise` + `yamux` + `gossipsub` + `request_response` unicast `/qtreexo/<chain_id>/sync/1.0.0` + `mdns` opt-in via `--mdns`), tópico BFT `qtreexo/<chain_id>/bft/v1`, isolamento entre redes por `--chain-id` em todos os tópicos e protocolos, `PeerId` Ed25519 persistente (`--p2p-key`, `0o600`), **`CompactBlock` Relay** (short txids 8 B, cache limitado `MAX_PENDING_COMPACT_BLOCKS = 16`) e `zstd` streaming anti-zip-bomb (4 MiB) |
 | **Keystore Local CLI** | `wallet.key` cifrado com **`Argon2id` (64 MiB, 3 iterações, 1 thread)** + **`ChaCha20-Poly1305`** (parâmetros vinculados no AAD, isolado fora do consenso) |
 | **Provas ZK-STARK (`Plonky3`)** | **`Plonky3 0.8.0`** (`BabyBear` + `Poseidon2` + `TwoAdicFriPcs` ~100 bits FRI): `QtreexoBlockAir` (bloco) + **`QtreexoEpochStateAir`** (épocas `1..=64` blocos com árvore Merkle sequencial `Poseidon2UtxoTree` de profundidade 32, inclusão/*tombstone* anti-*double-spend* in-circuit, `tx_io_commitment` *stateless* e estado verificador de **40 B**), worker `--zk-prover --zk-epoch-blocks 64`, ancoragem Bitcoin L1 dual `QTRX` (112 B) / `QTRZ` (224 B Tapscript/P2MR + 48 B `OP_RETURN`), REST e gRPC |
 
@@ -51,7 +51,7 @@
     │   ├── l1_settlement.rs    # BitcoinEsploraSettlement (rust-bitcoin + esplora-client) + StaticL1Settlement
     │   ├── node_actor.rs       # NodeActor em thread dedicada + NodeHandle (Clone + Send + Sync)
     │   ├── bft_driver.rs       # Driver assíncrono BFT (rodadas temporizadas, view-change exponencial, sync catch-up)
-    │   ├── p2p_network.rs      # libp2p (Gossipsub + request_response unicast /qtreexo/sync/1.0.0 + PeerId persistente + CompactBlock + zstd)
+    │   ├── p2p_network.rs      # libp2p (Gossipsub + request_response unicast /qtreexo/<chain_id>/sync/1.0.0 + PeerId persistente + CompactBlock + zstd)
     │   ├── rest_api.rs         # Servidor HTTP/JSON Axum (+ GET /metrics, W3C traceparent, ApiGuard)
     │   ├── grpc_api.rs         # Servidor HTTP/2 gRPC (tonic + zstd + health + reflection + ApiGuard)
     │   ├── observability.rs    # Telemetria OpenTelemetry (OTLP/gRPC Zstd + Prometheus + tracing)
@@ -150,6 +150,8 @@ cargo run -- start \
   --api-rate-limit-rps 100 \
   --api-rate-limit-burst 200
 # Em clusters confiáveis/staging, adicione `--p2p-trace-propagation` para correlacionar traces inter-nó via TCP
+# `--chain-id 0x…` (global, env QTREEXO_CHAIN_ID; padrão 0x42545051) separa redes: todos os nós de uma rede usam o mesmo valor
+# `--mdns` (opt-in) descobre peers na mesma LAN; em WAN use `--bootstrap-peer`
 # Adicione `--zk-prover --zk-epoch-blocks 64` (opt-in) para gerar provas ZK-STARK Plonky3 por bloco e por época em background
 
 # Nó Validator 100% stateless (0 UTXOs em disco) conectado ao Bridge
@@ -222,7 +224,7 @@ docker compose up -d --wait   # REST: bridge 127.0.0.1:8080 · validadores 8081-
 docker compose down           # dados persistem em ./data; `rm -rf data keys .env` para resetar o comitê
 ```
 
-Os nós se conectam via `--bootstrap-peer` e **rediscam a cada 15 s** os pares ainda inalcançáveis, então a ordem de inicialização e reinícios não importam (sem depender de mDNS). A senha do keystore vem de `QTREEXO_VALIDATOR_PASSWORD` (não aparece em `ps`), e `SIGTERM` (`docker stop`/`systemctl stop`) executa o shutdown gracioso. O mesmo cenário roda no CI a cada push (job `testnet`).
+Os nós se conectam via `--bootstrap-peer` e **rediscam a cada 15 s** os pares ainda inalcançáveis, então a ordem de inicialização e reinícios não importam (o mDNS fica desligado por padrão). A testnet usa o chain id próprio `0x51545354` ("QTST", `QTREEXO_CHAIN_ID` no `.env`), isolado da rede padrão. A senha do keystore vem de `QTREEXO_VALIDATOR_PASSWORD` (não aparece em `ps`), e `SIGTERM` (`docker stop`/`systemctl stop`) executa o shutdown gracioso. O mesmo cenário roda no CI a cada push (job `testnet`).
 
 #### 6.1 Testnet com Bitcoin L1 regtest (`bitcoind` + Esplora) e `--zk-prover`
 
@@ -345,7 +347,7 @@ cargo audit
 
 ### Fuzzing das superfícies de rede (`cargo-fuzz`)
 
-Alvos libFuzzer em [fuzz/](fuzz) para tudo que recebe bytes arbitrários de peers/clientes: `wire_message` (gossip: zstd + `postcard` + `WireMessage::Traced`), `sync_codec` (`SyncCodec` unicast `/qtreexo/sync/1.0.0`) e `transaction` (`POST /tx` / `SubmitTransaction`). Além de *panics*, cada alvo verifica *roundtrip* estável e a rejeição de envelopes `Traced` aninhados. O crate `fuzz/` é isolado: só ele usa nightly — o binário de produção continua em stable.
+Alvos libFuzzer em [fuzz/](fuzz) para tudo que recebe bytes arbitrários de peers/clientes: `wire_message` (gossip: zstd + `postcard` + `WireMessage::Traced`), `sync_codec` (`SyncCodec` unicast `/qtreexo/<chain_id>/sync/1.0.0`) e `transaction` (`POST /tx` / `SubmitTransaction`). Além de *panics*, cada alvo verifica *roundtrip* estável e a rejeição de envelopes `Traced` aninhados. O crate `fuzz/` é isolado: só ele usa nightly — o binário de produção continua em stable.
 
 ```bash
 rustup toolchain install nightly --profile minimal && cargo install cargo-fuzz

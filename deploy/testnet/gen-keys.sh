@@ -57,6 +57,7 @@ rand_hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
   echo "QTREEXO_UID=$(id -u)"
   echo "QTREEXO_GID=$(id -g)"
   echo "QTREEXO_API_TOKEN=$(rand_hex 24)"
+  echo "QTREEXO_CHAIN_ID=${QTREEXO_CHAIN_ID:-0x51545354}"
 } > "$ENV_FILE.tmp"
 
 for i in $(seq 0 $((VALIDATORS - 1))); do

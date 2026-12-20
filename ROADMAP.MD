@@ -35,7 +35,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Adaptador `StaticL1Settlement` para simulação determinística de confirmações L1 em testes
 
 ## Etapa 4 — Rede P2P (`libp2p` + `CompactBlock`), API REST (`axum`), `ML-KEM-768` & Keystore CLI
-- [x] Rede P2P `libp2p` (`tcp` + `noise` + `yamux` + `gossipsub` + `mdns`) com deduplicação `BLAKE3`
+- [x] Rede P2P `libp2p` (`tcp` + `noise` + `yamux` + `gossipsub` + `mdns`, hoje opt-in via `--mdns`) com deduplicação `BLAKE3`
 - [x] Compressão `zstd` em streaming com limite anti-zip-bomb (`MAX_WIRE_DECOMPRESSED_BYTES = 4 MiB`, sem pré-alocação)
 - [x] **`CompactBlock` Relay** (`short_txid` de 8 bytes + `GetBlockTxs` / `BlockTxs` sob demanda) economizando >90% de banda em witnesses `ML-DSA-65`
 - [x] Envelope pós-quântico **`ML-KEM-768` (FIPS 203) + `BLAKE3-KDF` (256 bits) + `ChaCha20-Poly1305` (RFC 8439)** (`PqSealedEnvelope`) reutilizado no RPC (`/tx/sealed`) e no P2P (`WireMessage::Sealed`)
@@ -126,5 +126,5 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [ ] Pipeline de release: tags versionadas, imagem publicada (GHCR) multi-arch (`amd64`/`arm64`) assinada com `cosign` + SBOM, e versão única entre `Cargo.toml` e `--version`
 - [ ] Rotação do comitê BFT on-chain (entrada/saída de validadores e troca de chaves sem nova cadeia)
 - [ ] Transporte P2P pós-quântico (handshake híbrido X25519 + `ML-KEM-768`)
-- [ ] mDNS opt-in (`--mdns`, desligado por padrão) e `--chain-id` nos tópicos/protocolos P2P (isolamento entre redes) — fases 0–1 de [P2P_DISCOVERY.md](P2P_DISCOVERY.md)
+- [x] mDNS opt-in (`--mdns` / `QTREEXO_MDNS`, `Toggle`, desligado por padrão) e `--chain-id` global (`QTREEXO_CHAIN_ID`, hex ou decimal) aplicado a transações, âncoras/Peg-Ins L1 e aos nomes P2P (`qtreexo/<chain_id>/{tx,blocks,sync,bft}/v1`, `/qtreexo/<chain_id>/sync/1.0.0`); testnet Docker em chain id próprio `0x51545354` e teste de isolamento entre redes que compartilham um peer — fases 0–1 de [P2P_DISCOVERY.md](P2P_DISCOVERY.md)
 - [ ] Descoberta de peers em WAN: `identify` + `kad` (server no Bridge/full nodes, client nos validadores) + `connection_limits`, depois `autonat` e seeds `dnsaddr` — fases 2–4 de [P2P_DISCOVERY.md](P2P_DISCOVERY.md)

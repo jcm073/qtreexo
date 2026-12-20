@@ -22,7 +22,7 @@ flowchart TD
         BRPC["Axum HTTP/JSON RPC (TCP ex: 8080 + ApiGuard)"]
         BGRPC["Tonic gRPC HTTP/2 + Zstd + Health/Reflection (TCP ex: 50051 + ApiGuard)"]
         BMET["Prometheus /metrics Listener (TCP interno ex: 9090)"]
-        BP2P["libp2p Swarm Dual-Stack + BftDriver (TCP/UDP QUIC-v1 ex: 9001 + UDP mDNS 5353)"]
+        BP2P["libp2p Swarm Dual-Stack + BftDriver (TCP/UDP QUIC-v1 ex: 9001 + UDP mDNS 5353 opt-in)"]
         BActor["NodeActor (Thread dedicada + OTel + Poseidon2UtxoTree + Esplora L1Settlement)"]
         BZK["ZkProverWorker (Plonky3 spawn_blocking + Semaphore)"]
         BDB[("redb Embutido (bridge.redb - blocks, utxos, pegouts, l1_anchors, zk_*)")]
@@ -37,7 +37,7 @@ flowchart TD
 
     subgraph ValNode1["Validator Node 1 (--mode validator - Stateless)"]
         VRPC1["Axum HTTP/JSON RPC (TCP ex: 8081)"]
-        VP2P1["libp2p Swarm Dual-Stack + BftDriver (TCP/UDP QUIC-v1 ex: 9002 + UDP mDNS 5353)"]
+        VP2P1["libp2p Swarm Dual-Stack + BftDriver (TCP/UDP QUIC-v1 ex: 9002 + UDP mDNS 5353 opt-in)"]
         VActor1["NodeActor (Thread dedicada — MAST P2MR + Stump)"]
         VDB1[("redb Embutido (val1.redb - UTXO_TABLE = 0)")]
         VRPC1 -- "mpsc/oneshot" --> VActor1
@@ -46,7 +46,7 @@ flowchart TD
     end
 
     subgraph ValNode2["Validator Node 2..N (--mode validator - Stateless)"]
-        VP2P2["libp2p Swarm Dual-Stack + BftDriver (TCP/UDP QUIC-v1 ex: 9003 + UDP mDNS 5353)"]
+        VP2P2["libp2p Swarm Dual-Stack + BftDriver (TCP/UDP QUIC-v1 ex: 9003 + UDP mDNS 5353 opt-in)"]
         VActor2["NodeActor (Thread dedicada)"]
         VDB2[("redb Embutido (valN.redb - UTXO_TABLE = 0)")]
         VP2P2 <-- "mpsc + broadcast" --> VActor2
@@ -61,7 +61,7 @@ flowchart TD
     BActor <-- "HTTPS/HTTP Outbound 443/3002 (Peg-In QPI1 + Ancora QTRX/QTRZ P2TR/P2MR)" --> BitcoinL1
     BP2P <-- "Gossipsub + Request-Response Sync + BFT (QUIC-v1 UDP / TCP Noise+Yamux)" --> VP2P1
     BP2P <-- "Gossipsub + Request-Response Sync + BFT (QUIC-v1 UDP / TCP Noise+Yamux)" --> VP2P2
-    VP2P1 <-- "Gossipsub + Unicast Sync /qtreexo/sync/1.0.0 (QUIC-v1 UDP / TCP Noise+Yamux)" --> VP2P2
+    VP2P1 <-- "Gossipsub + Unicast Sync /qtreexo/<chain_id>/sync/1.0.0 (QUIC-v1 UDP / TCP Noise+Yamux)" --> VP2P2
 ```
 
 ---
@@ -72,8 +72,8 @@ Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis 
 
 | Serviço / Camada | Protocolo / Transporte | Porta Padrão / Configurável | Flag CLI | Finalidade |
 | :--- | :--- | :--- | :--- | :--- |
-| **P2P Swarm (`libp2p`)** | Dual-Stack: `QUIC-v1` (`UDP` + TLS 1.3, 1-RTT, sem HoL) + `TCP` (`nodelay=true` + `Noise` + `Yamux`) | **`9001/TCP`** (`--p2p-listen`) e **`9001/UDP`** (`--p2p-quic-listen`, `/udp/9001/quic-v1`) | `--p2p-listen` / `--p2p-quic-listen` / `--bootstrap-peer` / `--p2p-key` / `--p2p-trace-propagation` | Propagação Gossipsub (TX, `CompactBlock`, BFT `blockchain/bft/v1`) e sync unicast (`/qtreexo/sync/1.0.0`) com isolamento de streams no QUIC e fallback automático para TCP |
-| **Descoberta LAN (`mDNS`)** | `UDP` Multicast (`224.0.0.251` / `ff02::fb`) | **`5353/UDP`** (padrão `libp2p::mdns`) | Automática quando P2P está ativo | Descoberta zero-config de peers na mesma rede local (RFC 6762 puro, com telemetria/contadores apenas locais; opcional em WAN via `--bootstrap-peer`) |
+| **P2P Swarm (`libp2p`)** | Dual-Stack: `QUIC-v1` (`UDP` + TLS 1.3, 1-RTT, sem HoL) + `TCP` (`nodelay=true` + `Noise` + `Yamux`) | **`9001/TCP`** (`--p2p-listen`) e **`9001/UDP`** (`--p2p-quic-listen`, `/udp/9001/quic-v1`) | `--p2p-listen` / `--p2p-quic-listen` / `--bootstrap-peer` / `--p2p-key` / `--p2p-trace-propagation` / `--chain-id` | Propagação Gossipsub (TX, `CompactBlock`, BFT `qtreexo/<chain_id>/bft/v1`) e sync unicast (`/qtreexo/<chain_id>/sync/1.0.0`) com isolamento de streams no QUIC e fallback automático para TCP |
+| **Descoberta LAN (`mDNS`)** | `UDP` Multicast (`224.0.0.251` / `ff02::fb`) | **`5353/UDP`** (padrão `libp2p::mdns`) | **Desligada por padrão**; `--mdns` (env `QTREEXO_MDNS`) | Descoberta zero-config de peers na mesma rede local (RFC 6762 puro, com telemetria/contadores apenas locais). Não atravessa roteadores: em WAN use `--bootstrap-peer` |
 | **API HTTP/JSON (`axum`)** | `TCP` / `HTTP/1.1` + `JSON` | Desativada por padrão; recomendado **`8080`** (Bridge), **`8081`+** (Validators) | `--rpc-listen` / `--zk-prover` / `--zk-epoch-blocks` | Consulta de estado (`/health`, `/blocks/{height}`, `/blocks/{height}/zk-proof`, `/zk/accumulator/{height}`, `/zk/epochs/{start}/{end}/proof`, `/address/{pk}/balance`, `/mempool`), envio de txs (`/tx`, `/kem/pubkey`, `/tx/sealed`) e L1 (`/l1/pegouts`, `/l1/pegouts/{txid}/{vout}/proof`, `/l1/anchors`, `POST /l1/anchor`) |
 | **API gRPC (`tonic` + `protox`)** | `TCP` / `HTTP/2` + Protobuf + `zstd` | Desativada por padrão; recomendado **`50051`** | `--grpc-listen` / `--api-token` / `--api-rate-limit-rps` | Interface binária (`qtreexo.v1.QtreexoNode`, 19 RPCs incluindo `GetBlockZkProof`, `VerifyBlockZkProof`, `GetEpochZkProof` e `VerifyEpochZkProof`), **`grpc.health.v1.Health`** (isentada de token para K8s), **Reflection v1/v1alpha** e `ApiGuard` |
 | **Prometheus `/metrics`** | `TCP` / `HTTP/1.1` (`text/plain`) | Desativada por padrão; recomendado **`9090`** (rede interna) | `--metrics-listen` | Exportador dedicado `opentelemetry-prometheus` expondo `qtreexo_*` sem necessidade de expor a API de clientes |
@@ -83,18 +83,18 @@ Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis 
 
 ### Tópicos `Gossipsub` e Framing (`zstd` + `postcard`)
 
-Definidos em [src/adapters/p2p_network.rs](file:///home/jc/Projetos/Rust/blockchain/src/adapters/p2p_network.rs):
+Definidos em [src/adapters/p2p_network.rs](file:///home/jc/Projetos/Rust/blockchain/src/adapters/p2p_network.rs). `<chain_id>` é o chain id em 8 dígitos hex (`--chain-id`, padrão `42545051`; testnet Docker `51545354`): nós de redes diferentes podem até manter uma conexão, mas não assinam os mesmos tópicos nem negociam o mesmo protocolo de sync.
 
 | Tópico `Gossipsub` | Mensagens (`WireMessage`) | Proteção & Compressão |
 | :--- | :--- | :--- |
-| `blockchain/tx/v1` | `NewTransaction(Transaction)`, `Sealed(PqSealedEnvelope)` | `postcard` → `zstd` (nível 3); descompressão em streaming com teto rígido de **4 MiB** anti-zip-bomb |
-| `blockchain/blocks/v1` | `CompactBlock(CompactBlock)`, `FullBlock(BlockPackage)` | `CompactBlock` envia apenas *short txids* de 8 bytes (evita retransmitir witnesses `ML-DSA-65` de 5.261 B/input, reduzindo banda em **>90%**) |
-| `blockchain/bft/v1` | `Bft(BftMessage)` (`Proposal`, `Vote`, `Equivocation`) | Consenso BFT em rede (`Propose -> Prevote -> Precommit`), rotação round-robin e detecção de equívoco |
-| `blockchain/sync/v1` | Fallback legado (`SyncRequest`, `SyncResponse`) | Deduplicação por `MessageId = BLAKE3(payload)` + `ValidationMode::Strict` assinado pelo `PeerId` |
-| `/qtreexo/sync/1.0.0` (Unicast) | `SyncRequest::{GetBlocks, GetBlockTxs}` ↔ `SyncResponse` | `libp2p::request_response` ponto-a-ponto (`zstd` + `postcard` enquadrado com teto **4 MiB**), envelopado em `SyncRequest::Traced` (25B) se `--p2p-trace-propagation` estiver ativo |
+| `qtreexo/<chain_id>/tx/v1` | `NewTransaction(Transaction)`, `Sealed(PqSealedEnvelope)` | `postcard` → `zstd` (nível 3); descompressão em streaming com teto rígido de **4 MiB** anti-zip-bomb |
+| `qtreexo/<chain_id>/blocks/v1` | `CompactBlock(CompactBlock)`, `FullBlock(BlockPackage)` | `CompactBlock` envia apenas *short txids* de 8 bytes (evita retransmitir witnesses `ML-DSA-65` de 5.261 B/input, reduzindo banda em **>90%**) |
+| `qtreexo/<chain_id>/bft/v1` | `Bft(BftMessage)` (`Proposal`, `Vote`, `Equivocation`) | Consenso BFT em rede (`Propose -> Prevote -> Precommit`), rotação round-robin e detecção de equívoco |
+| `qtreexo/<chain_id>/sync/v1` | Fallback legado (`SyncRequest`, `SyncResponse`) | Deduplicação por `MessageId = BLAKE3(payload)` + `ValidationMode::Strict` assinado pelo `PeerId` |
+| `/qtreexo/<chain_id>/sync/1.0.0` (Unicast) | `SyncRequest::{GetBlocks, GetBlockTxs}` ↔ `SyncResponse` | `libp2p::request_response` ponto-a-ponto (`zstd` + `postcard` enquadrado com teto **4 MiB**), envelopado em `SyncRequest::Traced` (25B) se `--p2p-trace-propagation` estiver ativo |
 
 > **Telemetria TCP vs UDP e Proteção contra Trace Flooding:**
-> Quando `--p2p-trace-propagation` está habilitado (*opt-in*, `default = false`), mensagens P2P (TCP e QUIC-v1) via Gossipsub (`WireMessage::Traced`) e unicast (`/qtreexo/sync/1.0.0`, `SyncRequest::Traced`) carregam um cabeçalho binário fixo de **25 bytes** (`WireTraceContext`). Nós com a flag desabilitada removem com segurança apenas 1 camada de `Traced` em redes mistas, descartam o `trace_id` remoto e **rejeitam envelopes aninhados** (`Traced(Traced(..))`). O tráfego multicast **UDP `5353` (mDNS)** nunca recebe extensão binária — eventos `Discovered`/`Expired` são apenas medidos localmente em `QtreexoMetrics` e `tracing`.
+> Quando `--p2p-trace-propagation` está habilitado (*opt-in*, `default = false`), mensagens P2P (TCP e QUIC-v1) via Gossipsub (`WireMessage::Traced`) e unicast (`/qtreexo/<chain_id>/sync/1.0.0`, `SyncRequest::Traced`) carregam um cabeçalho binário fixo de **25 bytes** (`WireTraceContext`). Nós com a flag desabilitada removem com segurança apenas 1 camada de `Traced` em redes mistas, descartam o `trace_id` remoto e **rejeitam envelopes aninhados** (`Traced(Traced(..))`). O tráfego multicast **UDP `5353` (mDNS)** nunca recebe extensão binária — eventos `Discovered`/`Expired` são apenas medidos localmente em `QtreexoMetrics` e `tracing`.
 
 > **Sigilo Pós-Quântico na Camada de Aplicação:**
 > O transporte `libp2p-noise` (TCP) usa X25519 e o `libp2p-tls` (QUIC-v1) utiliza backend clássico `ring`; portanto, cargas sensíveis continuam protegidas contra ataques *harvest-now, decrypt-later* via `WireMessage::Sealed(PqSealedEnvelope)` (no P2P), `POST /tx/sealed` (no REST) e `SubmitSealedTransaction` (no gRPC) com **ML-KEM-768 (FIPS 203) + BLAKE3-KDF (256 bits) + ChaCha20-Poly1305 (RFC 8439)**.
@@ -118,17 +118,17 @@ sequenceDiagram
     B-->>C: 200 OK { txid }
 
     Note over B,V: 2. Propagacao da transacao na rede P2P
-    B->>V: Gossipsub [blockchain/tx/v1] NewTransaction (zstd)
+    B->>V: Gossipsub [qtreexo/<chain_id>/tx/v1] NewTransaction (zstd)
     V->>V: Armazena tx na mempool de relay (para CompactBlock)
 
     Note over B,V: 3. Consenso BFT em Rede + CompactBlock Relay
-    B->>V: Gossipsub [blockchain/bft/v1] BftProposal -> Prevote -> Precommit
+    B->>V: Gossipsub [qtreexo/<chain_id>/bft/v1] BftProposal -> Prevote -> Precommit
     B->>B: Quorum >= 2N/3+1 atingido -> Commit ACID redb + CompactBlock
-    B->>V: Gossipsub [blockchain/blocks/v1] CompactBlock (short_txids 8B + spent_utxos + proof_bytes)
+    B->>V: Gossipsub [qtreexo/<chain_id>/blocks/v1] CompactBlock (short_txids 8B + spent_utxos + proof_bytes)
     V->>V: Reconstroi bloco usando txs ja em cache na mempool
 
     alt Alguma transacao faltou na mempool do Validator
-        V->>B: Unicast [/qtreexo/sync/1.0.0] SyncRequest::GetBlockTxs
+        V->>B: Unicast [/qtreexo/<chain_id>/sync/1.0.0] SyncRequest::GetBlockTxs
         B-->>V: Unicast SyncResponse::BlockTxs { block_hash, txs }
     end
 
@@ -137,7 +137,7 @@ sequenceDiagram
 
     Note over B,V: 4. Catch-up unicast automatico se Validator estiver atrasado
     opt Altura recebida > altura local + 1
-        V->>B: Unicast [/qtreexo/sync/1.0.0] SyncRequest::GetBlocks { from_height, max_blocks: 64 }
+        V->>B: Unicast [/qtreexo/<chain_id>/sync/1.0.0] SyncRequest::GetBlocks { from_height, max_blocks: 64 }
         B-->>V: Unicast SyncResponse::Blocks(Vec<BlockPackage>)
     end
 

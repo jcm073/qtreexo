@@ -125,6 +125,12 @@ impl NodeConfig {
             metrics: Arc::new(QtreexoMetrics::from_global()),
         }
     }
+
+    /// Overrides the L2 chain id (default [`DEFAULT_CHAIN_ID`]).
+    pub fn with_chain_id(mut self, chain_id: u32) -> Self {
+        self.chain_id = chain_id;
+        self
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,8 +1,9 @@
 use blockchain::adapters::node_actor::{NodeConfig, NodeMode, spawn_node_actor};
 use blockchain::adapters::observability::{QtreexoMetrics, render_prometheus_metrics};
 use blockchain::adapters::p2p_network::{
-    MAX_WIRE_DECOMPRESSED_BYTES, NetworkError, P2pConfig, WireMessage, ZSTD_COMPRESSION_LEVEL,
-    decode_wire_message, encode_wire_message, multiaddr_transport_label, spawn_p2p,
+    MAX_WIRE_DECOMPRESSED_BYTES, NetworkError, P2pConfig, TOPIC_BFT, TOPIC_TX, WireMessage,
+    ZSTD_COMPRESSION_LEVEL, decode_wire_message, encode_wire_message, multiaddr_transport_label,
+    scoped_topic, spawn_p2p, sync_protocol,
 };
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::model::{
@@ -59,6 +60,138 @@ fn zstd_wire_roundtrip_and_zip_bomb_protection() {
 
     let err = decode_wire_message(&bomb).unwrap_err();
     assert!(matches!(err, NetworkError::PayloadTooLarge { .. }));
+}
+
+#[test]
+fn p2p_topics_and_sync_protocol_are_scoped_by_chain_id() {
+    assert_eq!(
+        scoped_topic(DEFAULT_CHAIN_ID, TOPIC_TX),
+        "qtreexo/42545051/tx/v1"
+    );
+    assert_eq!(
+        scoped_topic(0x5154_5354, TOPIC_BFT),
+        "qtreexo/51545354/bft/v1"
+    );
+    assert_eq!(scoped_topic(1, TOPIC_TX), "qtreexo/00000001/tx/v1");
+    assert_eq!(
+        sync_protocol(DEFAULT_CHAIN_ID).as_ref(),
+        "/qtreexo/42545051/sync/1.0.0"
+    );
+    assert_ne!(sync_protocol(1), sync_protocol(2));
+    assert!(!P2pConfig::default().enable_mdns, "mDNS must be opt-in");
+    assert_eq!(P2pConfig::default().chain_id, DEFAULT_CHAIN_ID);
+}
+
+/// Two networks sharing a peer must stay isolated: B (other P2P chain id) holds a TCP
+/// connection to A but never subscribes to A's topics nor negotiates its sync protocol,
+/// while C (same chain id) syncs normally. B's ledger chain id matches A's on purpose,
+/// so only the P2P scoping can keep A's block away from B.
+#[tokio::test]
+async fn different_chain_ids_share_a_connection_but_never_exchange_blocks() {
+    let db_a = TempDb::new("chain_iso_a");
+    let db_b = TempDb::new("chain_iso_b");
+    let db_c = TempDb::new("chain_iso_c");
+
+    let seeds: Vec<MlDsaSecretSeed> = (1u8..=5)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
+    let committee = CommitteeConfig::bft(pks[0..4].to_vec()).unwrap();
+    let voters = vec![
+        (0u16, seeds[0].clone()),
+        (1u16, seeds[1].clone()),
+        (2u16, seeds[2].clone()),
+    ];
+
+    let mut cfg_a = NodeConfig::bridge(&db_a.path);
+    cfg_a.committee = Some(committee.clone());
+    let node_a = spawn_node_actor(cfg_a).unwrap();
+    let mut cfg_b = NodeConfig::validator(&db_b.path);
+    cfg_b.committee = Some(committee.clone());
+    let node_b = spawn_node_actor(cfg_b).unwrap();
+    let mut cfg_c = NodeConfig::validator(&db_c.path);
+    cfg_c.committee = Some(committee);
+    let node_c = spawn_node_actor(cfg_c).unwrap();
+
+    let mut p2p_a = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            ..P2pConfig::default()
+        },
+        node_a.clone(),
+    )
+    .unwrap();
+    let addr_a = tokio::time::timeout(Duration::from_secs(5), p2p_a.wait_for_listen_addr())
+        .await
+        .expect("timeout addr A")
+        .expect("addr A");
+
+    let mut p2p_b = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            bootstrap_peers: vec![addr_a.clone()],
+            chain_id: 0x5154_5354,
+            ..P2pConfig::default()
+        },
+        node_b.clone(),
+    )
+    .unwrap();
+    assert_eq!(p2p_b.chain_id(), 0x5154_5354);
+    let mut p2p_c = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            bootstrap_peers: vec![addr_a],
+            ..P2pConfig::default()
+        },
+        node_c.clone(),
+    )
+    .unwrap();
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), p2p_a.wait_for_peers(2))
+            .await
+            .expect("timeout peers A")
+    );
+    for p2p in [&mut p2p_b, &mut p2p_c] {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_peers(1))
+                .await
+                .expect("timeout peers B/C")
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    node_a
+        .produce_block(
+            Some(pks[4].to_pubkey_hash()),
+            vec![],
+            voters,
+            [0u8; 32],
+            100,
+        )
+        .await
+        .unwrap();
+
+    let mut c_synced = false;
+    for _ in 0..50 {
+        if node_c.status().await.unwrap().height == 1 {
+            c_synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(c_synced, "same-chain node C must receive block 1");
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        node_b.status().await.unwrap().height,
+        0,
+        "node B on another chain id must never receive block 1"
+    );
+    assert!(
+        p2p_b.connected_peer_count() >= 1,
+        "isolation comes from topic/protocol scoping, not from refusing the connection"
+    );
 }
 
 #[tokio::test]

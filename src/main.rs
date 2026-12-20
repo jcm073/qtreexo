@@ -20,7 +20,7 @@ use blockchain::adapters::p2p_network::{
 use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
-use blockchain::domain::model::{CommitteeConfig, DEFAULT_CHAIN_ID};
+use blockchain::domain::model::CommitteeConfig;
 use blockchain::ports::zk_prover::{DEFAULT_ZK_EPOCH_BLOCKS, MAX_ZK_EPOCH_BLOCKS};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
@@ -52,6 +52,17 @@ impl From<CliMode> for NodeMode {
     about = "Qtreexo — High-Performance Post-Quantum UTXO Sovereign L2 (Hexagonal + Utreexo + BFT + ML-DSA-65 + ML-KEM-768)"
 )]
 struct Cli {
+    /// L2 chain id (hex `0x…` or decimal). Scopes transactions, L1 anchors/Peg-Ins and every
+    /// P2P topic/protocol name, so testnet and mainnet nodes never mix. All nodes of one
+    /// network must use the same value.
+    #[arg(
+        long,
+        global = true,
+        env = "QTREEXO_CHAIN_ID",
+        default_value = "0x42545051",
+        value_parser = parse_chain_id
+    )]
+    chain_id: u32,
     #[command(subcommand)]
     command: Commands,
 }
@@ -169,6 +180,10 @@ struct StartArgs {
     /// Number of blocks aggregated per automatic Plonky3 ZK-STARK epoch proof when `--zk-prover` is active (1..=64, 0 = disabled)
     #[arg(long, env = "QTREEXO_ZK_EPOCH_BLOCKS", default_value_t = DEFAULT_ZK_EPOCH_BLOCKS)]
     zk_epoch_blocks: u64,
+    /// Enable mDNS LAN peer discovery (224.0.0.251:5353/UDP). Off by default: it only works
+    /// inside one broadcast domain; WAN nodes connect via --bootstrap-peer.
+    #[arg(long, env = "QTREEXO_MDNS", default_value_t = false)]
+    mdns: bool,
 }
 
 #[derive(Subcommand)]
@@ -396,6 +411,16 @@ fn probe_http_status(url: &str, timeout: Duration) -> Result<u16, Box<dyn std::e
     Ok(code)
 }
 
+/// Parses a chain id given as `0x`-prefixed hex (underscores allowed) or decimal.
+fn parse_chain_id(s: &str) -> Result<u32, String> {
+    let t = s.trim().replace('_', "");
+    let parsed = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Some(hex_digits) => u32::from_str_radix(hex_digits, 16),
+        None => t.parse::<u32>(),
+    };
+    parsed.map_err(|e| format!("invalid chain id '{s}': {e}"))
+}
+
 fn parse_hash32(hex_str: &str, label: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let bytes = hex::decode(hex_str)?;
     bytes
@@ -448,11 +473,12 @@ fn build_esplora_settlement(
     l1_output_mode: &str,
     vault_address: Option<String>,
     anchor_sk_hex: Option<String>,
+    chain_id: u32,
 ) -> Result<Arc<BitcoinEsploraSettlement>, Box<dyn std::error::Error>> {
     let network = BitcoinNetwork::from_str(btc_network)?;
     let output_mode = L1OutputMode::from_str(l1_output_mode)?;
     let url = esplora_url.unwrap_or_else(|| network.default_esplora_url().to_string());
-    let mut cfg = EsploraConfig::new(url, network, DEFAULT_CHAIN_ID);
+    let mut cfg = EsploraConfig::new(url, network, chain_id);
     cfg.output_mode = output_mode;
     cfg.vault_address = vault_address;
     if let Some(sk_hex) = anchor_sk_hex {
@@ -515,6 +541,7 @@ async fn wait_for_shutdown_signal() -> std::io::Result<()> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let chain_id = cli.chain_id;
 
     match cli.command {
         Commands::Healthcheck { url, timeout_secs } => {
@@ -620,6 +647,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 p2p_trace_propagation,
                 zk_prover,
                 zk_epoch_blocks,
+                mdns,
             } = *args;
             if zk_epoch_blocks > MAX_ZK_EPOCH_BLOCKS as u64 {
                 return Err(format!(
@@ -651,7 +679,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 NodeMode::Bridge => "bridge",
                 NodeMode::Validator => "validator",
             };
-            let mut telemetry_cfg = TelemetryConfig::default_with_mode(mode_str, DEFAULT_CHAIN_ID);
+            let mut telemetry_cfg = TelemetryConfig::default_with_mode(mode_str, chain_id);
             telemetry_cfg.service_name = resolved_service_name;
             telemetry_cfg.log_format = resolved_log_format;
             telemetry_cfg.otlp_endpoint = resolved_otlp_endpoint.clone();
@@ -681,8 +709,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let mut cfg = match node_mode {
-                NodeMode::Bridge => NodeConfig::bridge(db_path),
-                NodeMode::Validator => NodeConfig::validator(db_path),
+                NodeMode::Bridge => NodeConfig::bridge(db_path).with_chain_id(chain_id),
+                NodeMode::Validator => NodeConfig::validator(db_path).with_chain_id(chain_id),
             };
             if zk_prover {
                 cfg.zk_prover = Some(Arc::new(Plonky3BlockProver::new()));
@@ -703,6 +731,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &l1_output_mode,
                     l1_vault_address.clone(),
                     l1_anchor_sk.clone(),
+                    chain_id,
                 )?;
                 let settlement_init = settlement.clone();
                 match tokio::task::spawn_blocking(move || settlement_init.refresh_tip_height())
@@ -815,6 +844,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         trace_propagation: p2p_trace_propagation,
                         metrics: telemetry.metrics.clone(),
                         bootstrap_redial_secs: DEFAULT_BOOTSTRAP_REDIAL_SECS,
+                        chain_id,
+                        enable_mdns: mdns,
                     },
                     handle.clone(),
                 )?;
@@ -965,7 +996,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Balance { db_path, address } => {
             let pk_hash = parse_hash32(&address, "address")?;
-            let handle = spawn_node_actor(NodeConfig::bridge(db_path))?;
+            let handle = spawn_node_actor(NodeConfig::bridge(db_path).with_chain_id(chain_id))?;
             let info = handle.get_balance(pk_hash).await?;
             println!("Address: {}", info.address);
             println!(
@@ -1002,7 +1033,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let recipient = parse_hash32(&to, "to")?;
             let (voters, voter_pks) = parse_voters(&voter_sk)?;
 
-            let mut cfg = NodeConfig::bridge(db_path);
+            let mut cfg = NodeConfig::bridge(db_path).with_chain_id(chain_id);
             if !voter_pks.is_empty() {
                 cfg.committee = build_committee_from_pks(&voter_pks)?;
             }
@@ -1052,7 +1083,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 voters.push((i as u16, seed));
             }
 
-            let mut cfg = NodeConfig::bridge(db_path);
+            let mut cfg = NodeConfig::bridge(db_path).with_chain_id(chain_id);
             if !voter_pks.is_empty() {
                 cfg.committee = build_committee_from_pks(&voter_pks)?;
             }
@@ -1093,7 +1124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("provide either --wallet <file> --password <pwd> or --sk <hex>")?;
             let (voters, voter_pks) = parse_voters(&voter_sk)?;
 
-            let mut cfg = NodeConfig::bridge(db_path);
+            let mut cfg = NodeConfig::bridge(db_path).with_chain_id(chain_id);
             if !voter_pks.is_empty() {
                 cfg.committee = build_committee_from_pks(&voter_pks)?;
             }
@@ -1130,7 +1161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             vout,
         } => {
             let txid_hash = parse_hash32(&txid, "txid")?;
-            let handle = spawn_node_actor(NodeConfig::validator(db_path))?;
+            let handle = spawn_node_actor(NodeConfig::validator(db_path).with_chain_id(chain_id))?;
             match handle.get_pegout_proof(txid_hash, vout).await? {
                 Some(proof) => {
                     println!("{}", serde_json::to_string_pretty(&proof)?);
@@ -1153,7 +1184,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let mode = L1OutputMode::from_str(&l1_output_mode)?;
             if dry_run {
-                let handle = spawn_node_actor(NodeConfig::validator(db_path))?;
+                let handle =
+                    spawn_node_actor(NodeConfig::validator(db_path).with_chain_id(chain_id))?;
                 let commitment = handle.build_anchor_commitment(height).await?;
                 println!("Dry-Run L2 Anchor Commitment ({:?}):", mode);
                 println!("{}", serde_json::to_string_pretty(&commitment)?);
@@ -1189,8 +1221,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &l1_output_mode,
                     None,
                     Some(sk_hex),
+                    chain_id,
                 )?;
-                let mut cfg = NodeConfig::validator(db_path);
+                let mut cfg = NodeConfig::validator(db_path).with_chain_id(chain_id);
                 cfg.l1_settlement = settlement;
                 let handle = spawn_node_actor(cfg)?;
                 let record = handle.publish_l1_anchor(height).await?;
@@ -1201,4 +1234,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_chain_id;
+    use blockchain::domain::model::DEFAULT_CHAIN_ID;
+
+    #[test]
+    fn chain_id_parses_hex_and_decimal_and_default_matches_constant() {
+        assert_eq!(parse_chain_id("0x42545051"), Ok(DEFAULT_CHAIN_ID));
+        assert_eq!(parse_chain_id("0x4254_5051"), Ok(DEFAULT_CHAIN_ID));
+        assert_eq!(parse_chain_id("1112821841"), Ok(DEFAULT_CHAIN_ID));
+        assert_eq!(parse_chain_id("0X51545354"), Ok(0x5154_5354));
+        assert!(parse_chain_id("0x1_0000_0000").is_err());
+        assert!(parse_chain_id("qtst").is_err());
+        assert!(parse_chain_id("").is_err());
+    }
 }

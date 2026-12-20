@@ -5,7 +5,9 @@ use crate::adapters::observability::{QtreexoMetrics, WireTraceContext};
 use crate::domain::bft::BftMessage;
 use crate::domain::crypto::{Hash256, PqKem, PqKemSecretKey, PqSealedEnvelope, hash};
 use crate::domain::error::DomainError;
-use crate::domain::model::{BlockPackage, CompactBlock, MAX_TXS_PER_BLOCK, Transaction};
+use crate::domain::model::{
+    BlockPackage, CompactBlock, DEFAULT_CHAIN_ID, MAX_TXS_PER_BLOCK, Transaction,
+};
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
     futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt},
@@ -13,7 +15,7 @@ use libp2p::{
     multiaddr::Protocol,
     noise,
     request_response::{self, OutboundRequestId, ProtocolSupport},
-    swarm::{ConnectionId, SwarmEvent},
+    swarm::{ConnectionId, SwarmEvent, behaviour::toggle::Toggle},
     tcp, yamux,
 };
 use serde::{Deserialize, Serialize};
@@ -28,12 +30,26 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-pub const TOPIC_TX: &str = "blockchain/tx/v1";
-pub const TOPIC_BLOCKS: &str = "blockchain/blocks/v1";
-pub const TOPIC_SYNC: &str = "blockchain/sync/v1";
-pub const TOPIC_BFT: &str = "blockchain/bft/v1";
+/// Logical gossipsub topic names. On the wire every topic is scoped by chain id through
+/// [`scoped_topic`] (`qtreexo/<chain_id_hex>/tx/v1`), so nodes of different networks
+/// (testnet vs mainnet) never exchange gossip even when they share a peer.
+pub const TOPIC_TX: &str = "tx/v1";
+pub const TOPIC_BLOCKS: &str = "blocks/v1";
+pub const TOPIC_SYNC: &str = "sync/v1";
+pub const TOPIC_BFT: &str = "bft/v1";
 
-pub const SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/qtreexo/sync/1.0.0");
+/// Wire gossipsub topic for a logical topic (`TOPIC_*`) on `chain_id`.
+pub fn scoped_topic(chain_id: u32, logical: &str) -> String {
+    format!("qtreexo/{chain_id:08x}/{logical}")
+}
+
+/// Unicast sync protocol name scoped by chain id: `/qtreexo/<chain_id_hex>/sync/1.0.0`.
+/// A peer of another network does not negotiate it, so sync and block-builder requests
+/// never cross networks.
+pub fn sync_protocol(chain_id: u32) -> StreamProtocol {
+    StreamProtocol::try_from_owned(format!("/qtreexo/{chain_id:08x}/sync/1.0.0"))
+        .expect("protocol name starts with '/'")
+}
 
 pub const P2P_SEALED_AAD: &[u8] = b"blockchain/p2p/sealed/v1";
 
@@ -313,12 +329,16 @@ impl request_response::Codec for SyncCodec {
 mod behaviour {
     #![allow(unreachable_code)]
     use super::SyncCodec;
-    use libp2p::{gossipsub, mdns, request_response, swarm::NetworkBehaviour};
+    use libp2p::{
+        gossipsub, mdns, request_response,
+        swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
+    };
 
     #[derive(NetworkBehaviour)]
     pub struct BlockchainBehaviour {
         pub gossipsub: gossipsub::Behaviour,
-        pub mdns: mdns::tokio::Behaviour,
+        /// LAN-only multicast discovery; disabled unless `P2pConfig::enable_mdns` (`--mdns`).
+        pub mdns: Toggle<mdns::tokio::Behaviour>,
         pub sync: request_response::Behaviour<SyncCodec>,
     }
 }
@@ -402,6 +422,11 @@ pub struct P2pConfig {
     /// this node has fewer connected peers than bootstrap entries (`0` = dial once at startup).
     /// Lets nodes started before their peers, or peers that restart, rejoin without mDNS.
     pub bootstrap_redial_secs: u64,
+    /// L2 chain id scoping every gossipsub topic and the sync protocol name.
+    pub chain_id: u32,
+    /// Opt-in mDNS (`224.0.0.251:5353/UDP`) LAN discovery. Off by default: it only works
+    /// inside one broadcast domain and auto-dials every libp2p node it hears there.
+    pub enable_mdns: bool,
 }
 
 /// Default interval between bootstrap re-dial attempts.
@@ -427,6 +452,8 @@ impl Default for P2pConfig {
             trace_propagation: false,
             metrics: Arc::new(QtreexoMetrics::from_global()),
             bootstrap_redial_secs: DEFAULT_BOOTSTRAP_REDIAL_SECS,
+            chain_id: DEFAULT_CHAIN_ID,
+            enable_mdns: false,
         }
     }
 }
@@ -483,11 +510,17 @@ pub struct P2pHandle {
     bft_tx: broadcast::Sender<BftBroadcastPayload>,
     shutdown_tx: watch::Sender<bool>,
     trace_propagation: bool,
+    chain_id: u32,
 }
 
 impl P2pHandle {
     pub fn listen_addrs(&self) -> Vec<Multiaddr> {
         self.listen_addrs_rx.borrow().clone()
+    }
+
+    /// L2 chain id this handle scopes its topics and sync protocol with.
+    pub fn chain_id(&self) -> u32 {
+        self.chain_id
     }
 
     pub fn connected_peer_count(&self) -> usize {
@@ -640,7 +673,7 @@ impl P2pHandle {
         };
         self.ctrl_tx
             .send(P2pControl::PublishRaw {
-                topic: topic.to_string(),
+                topic: scoped_topic(self.chain_id, topic),
                 kind,
                 compressed,
                 raw_len,
@@ -670,12 +703,19 @@ pub fn build_swarm() -> Result<Swarm<BlockchainBehaviour>, NetworkError> {
 pub fn build_swarm_with_identity(
     keypair: Option<identity::Keypair>,
 ) -> Result<Swarm<BlockchainBehaviour>, NetworkError> {
-    build_swarm_with_metrics(keypair, Arc::new(QtreexoMetrics::from_global()))
+    build_swarm_with_metrics(
+        keypair,
+        Arc::new(QtreexoMetrics::from_global()),
+        DEFAULT_CHAIN_ID,
+        false,
+    )
 }
 
 fn build_swarm_with_metrics(
     keypair: Option<identity::Keypair>,
     metrics: Arc<QtreexoMetrics>,
+    chain_id: u32,
+    enable_mdns: bool,
 ) -> Result<Swarm<BlockchainBehaviour>, NetworkError> {
     let builder = match keypair {
         Some(kp) => SwarmBuilder::with_existing_identity(kp),
@@ -715,12 +755,20 @@ fn build_swarm_with_metrics(
             )
             .map_err(std::io::Error::other)?;
 
-            let mdns =
-                mdns::tokio::Behaviour::new(mdns::Config::default(), key.public().to_peer_id())?;
+            let mdns = Toggle::from(
+                enable_mdns
+                    .then(|| {
+                        mdns::tokio::Behaviour::new(
+                            mdns::Config::default(),
+                            key.public().to_peer_id(),
+                        )
+                    })
+                    .transpose()?,
+            );
 
             let sync = request_response::Behaviour::with_codec(
                 SyncCodec::new(metrics.clone()),
-                [(SYNC_PROTOCOL, ProtocolSupport::Full)],
+                [(sync_protocol(chain_id), ProtocolSupport::Full)],
                 request_response::Config::default(),
             );
 
@@ -742,13 +790,18 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         None => None,
     };
     let metrics = config.metrics.clone();
-    let mut swarm = build_swarm_with_metrics(keypair, metrics.clone())?;
+    let chain_id = config.chain_id;
+    let mut swarm =
+        build_swarm_with_metrics(keypair, metrics.clone(), chain_id, config.enable_mdns)?;
     let peer_id = *swarm.local_peer_id();
+    if config.enable_mdns {
+        tracing::info!("mDNS LAN discovery enabled (opt-in, 5353/UDP)");
+    }
 
-    let tx_topic = gossipsub::IdentTopic::new(TOPIC_TX);
-    let block_topic = gossipsub::IdentTopic::new(TOPIC_BLOCKS);
-    let sync_topic = gossipsub::IdentTopic::new(TOPIC_SYNC);
-    let bft_topic = gossipsub::IdentTopic::new(TOPIC_BFT);
+    let tx_topic = gossipsub::IdentTopic::new(scoped_topic(chain_id, TOPIC_TX));
+    let block_topic = gossipsub::IdentTopic::new(scoped_topic(chain_id, TOPIC_BLOCKS));
+    let sync_topic = gossipsub::IdentTopic::new(scoped_topic(chain_id, TOPIC_SYNC));
+    let bft_topic = gossipsub::IdentTopic::new(scoped_topic(chain_id, TOPIC_BFT));
 
     for topic in [&tx_topic, &block_topic, &sync_topic, &bft_topic] {
         swarm
@@ -1223,6 +1276,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         bft_tx,
         shutdown_tx,
         trace_propagation,
+        chain_id,
     })
 }
 
