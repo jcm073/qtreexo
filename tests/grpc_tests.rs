@@ -8,6 +8,7 @@ use blockchain::adapters::grpc_api::proto::{
 };
 use blockchain::adapters::grpc_api::{GRPC_SEALED_TX_AAD, GrpcState, spawn_grpc_server};
 use blockchain::adapters::node_actor::{NodeConfig, spawn_node_actor};
+use blockchain::adapters::peer_identity::Libp2pPeerVerifier;
 use blockchain::adapters::rest_api::SEALED_TX_AAD;
 use blockchain::domain::crypto::{MlDsaSecretSeed, PqKem, PqKemPublicKey, PqKemSecretKey};
 use blockchain::domain::l1::PegOutBurnProof;
@@ -16,6 +17,7 @@ use blockchain::domain::model::{
     Block, BlockPackage, CommitteeConfig, DEFAULT_CHAIN_ID, InputWitness, OutPoint, Transaction,
     TxOut, UtxoEntry,
 };
+use blockchain::domain::rotation::RotationParams;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -225,15 +227,23 @@ async fn grpc_unary_core_and_l1_queries() {
         .get_peg_out_proof(GetPegOutProofRequest {
             l2_txid: burn_txid.to_vec(),
             l2_vout: 0,
+            from_epoch: None,
         })
         .await
         .expect("get_peg_out_proof")
         .into_inner();
     assert_eq!(proof_resp.committee_vote_count, 3);
+    assert_eq!(proof_resp.committee_epoch, 0);
+    assert_eq!(proof_resp.epoch_chain_steps, 0);
     let burn_proof: PegOutBurnProof =
         postcard::from_bytes(&proof_resp.proof_bytes).expect("decode burn proof");
     burn_proof
-        .verify(&committee, DEFAULT_CHAIN_ID)
+        .verify(
+            &committee,
+            &RotationParams::default(),
+            DEFAULT_CHAIN_ID,
+            &Libp2pPeerVerifier,
+        )
         .expect("stateless burn proof verification succeeds");
 
     let anchors = client

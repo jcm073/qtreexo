@@ -150,6 +150,8 @@ message ListPegOutsResponse {
 message GetPegOutProofRequest {
   bytes l2_txid = 1;
   uint32 l2_vout = 2;
+  // Epoch the verifier already trusts; the proof's epoch chain starts there (default 0 = genesis).
+  optional uint32 from_epoch = 3;
 }
 
 message GetPegOutProofResponse {
@@ -157,6 +159,10 @@ message GetPegOutProofResponse {
   uint32 forced_exit_timelock_blocks = 2;
   uint32 committee_vote_count = 3;
   bytes proof_bytes = 4;
+  // Committee epoch that signed the burn block.
+  uint32 committee_epoch = 5;
+  // Committee transitions carried in the proof (from_epoch -> committee_epoch).
+  uint32 epoch_chain_steps = 6;
 }
 
 message ListL1AnchorsRequest {}

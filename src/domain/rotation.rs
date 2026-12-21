@@ -7,7 +7,11 @@
 
 use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSignature, hash};
 use crate::domain::error::DomainError;
-use crate::domain::model::{CommitteeConfig, CommitteeEpoch, CommitteeMember, MAX_COMMITTEE_SIZE};
+use crate::domain::model::{
+    Block, BlockHeader, CommitteeConfig, CommitteeEpoch, CommitteeMember, MAX_COMMITTEE_SIZE,
+    ValidatorVote,
+};
+use crate::domain::state::StumpValidator;
 use serde::{Deserialize, Serialize};
 
 /// Default `activation_delay` (blocks between inclusion and activation of an update).
@@ -23,6 +27,9 @@ pub const MIN_ROTATED_COMMITTEE_SIZE: usize = 4;
 pub const MAX_P2P_PUBLIC_KEY_LEN: usize = 128;
 /// Upper bound on a libp2p signature in a possession proof.
 pub const MAX_P2P_SIGNATURE_LEN: usize = 128;
+/// Upper bound on the steps of an epoch chain in one proof (bounds verifier work and proof
+/// size). Verifiers that trust a recent epoch start the chain there instead.
+pub const MAX_EPOCH_CHAIN_STEPS: usize = 64;
 
 /// Network rotation parameters, fixed by the genesis (consensus: identical on every node).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -376,6 +383,121 @@ pub fn validate_included_update(
             update.members.clone(),
         )?,
     )
+}
+
+/// One link of an epoch chain (COMMITTEE_ROTATION.md §8): the update that created epoch
+/// `N + 1` and the header of the block that included it, finalized by a quorum of epoch `N`.
+///
+/// The inclusion block is what makes the link trustworthy: approvals alone only show that the
+/// parent committee agreed with an update, not that the chain adopted it (an approved update
+/// may expire unincluded while a different one for the same epoch is included). Forging a link
+/// therefore requires the parent quorum to sign a conflicting block.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitteeTransition {
+    pub update: CommitteeUpdate,
+    pub inclusion_header: BlockHeader,
+    /// Exactly a quorum of the parent committee, signing `inclusion_header`.
+    pub inclusion_votes: Vec<ValidatorVote>,
+}
+
+impl CommitteeTransition {
+    /// Builds the link from the block that included `block.committee_update`.
+    pub fn from_inclusion_block(block: &Block) -> Result<Self, DomainError> {
+        let update =
+            block
+                .committee_update
+                .as_deref()
+                .ok_or(DomainError::InvalidCommitteeUpdate(
+                    "block does not include a committee update",
+                ))?;
+        Ok(Self {
+            update: update.clone(),
+            inclusion_header: block.header.clone(),
+            inclusion_votes: block.committee_votes.clone(),
+        })
+    }
+
+    /// Verifies this link on top of `parent` and returns the committee it creates. Replays the
+    /// inclusion rules of [`validate_included_update`] from the header alone: the update is
+    /// the one the header commits to, the block was finalized by the parent quorum after the
+    /// parent activated (no other change pending), before the update expired, and activation
+    /// is exactly `inclusion height + activation_delay`.
+    pub fn verify(
+        &self,
+        parent: &CommitteeConfig,
+        params: &RotationParams,
+        chain_id: u32,
+        peer_verifier: &dyn PeerSignatureVerifier,
+    ) -> Result<CommitteeConfig, DomainError> {
+        let header = &self.inclusion_header;
+        if header.chain_id != chain_id {
+            return Err(DomainError::InvalidChainId {
+                expected: chain_id,
+                actual: header.chain_id,
+            });
+        }
+        if header.committee_update_hash != self.update.hash()? {
+            return Err(DomainError::CommitteeUpdateHashMismatch);
+        }
+        let height = header.height;
+        if height < parent.epoch().activation_height {
+            return Err(DomainError::InvalidCommitteeUpdate(
+                "update included before its parent committee activated",
+            ));
+        }
+        if height > self.update.valid_until_height {
+            return Err(DomainError::InvalidCommitteeUpdate(
+                "committee update expired",
+            ));
+        }
+        let expected_activation = height
+            .checked_add(params.activation_delay)
+            .ok_or(DomainError::ArithmeticOverflow)?;
+        if self.update.activation_height != expected_activation {
+            return Err(DomainError::InvalidCommitteeUpdate(
+                "activation_height must be block height + activation_delay",
+            ));
+        }
+        verify_update_authorization(&self.update, parent, params, chain_id, peer_verifier)?;
+        let header_only = Block {
+            header: header.clone(),
+            transactions: Vec::new(),
+            committee_votes: self.inclusion_votes.clone(),
+            committee_update: None,
+        };
+        StumpValidator::verify_committee_quorum(parent, &header_only)?;
+        CommitteeConfig::from_epoch(
+            chain_id,
+            CommitteeEpoch::new(
+                self.update.new_epoch,
+                self.update.activation_height,
+                self.update.members.clone(),
+            )?,
+        )
+    }
+}
+
+/// Walks an epoch chain from `trusted` (an epoch the verifier already accepts, e.g. the
+/// genesis committee) and returns the last committee. An empty chain returns `trusted`.
+pub fn verify_epoch_chain(
+    trusted: &CommitteeConfig,
+    steps: &[CommitteeTransition],
+    params: &RotationParams,
+    chain_id: u32,
+    peer_verifier: &dyn PeerSignatureVerifier,
+) -> Result<CommitteeConfig, DomainError> {
+    if steps.len() > MAX_EPOCH_CHAIN_STEPS {
+        return Err(DomainError::EpochChainTooLong {
+            steps: steps.len(),
+            max: MAX_EPOCH_CHAIN_STEPS,
+        });
+    }
+    params.validate()?;
+    let mut current = trusted.clone();
+    for step in steps {
+        current = step.verify(&current, params, chain_id, peer_verifier)?;
+    }
+    Ok(current)
 }
 
 /// The chain's committee epochs, ascending by activation height (epoch 0 first).

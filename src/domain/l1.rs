@@ -4,6 +4,9 @@ use crate::domain::model::{
     Block, BlockHeader, CommitteeConfig, CommitteeEpoch, FORCED_EXIT_TIMELOCK_L1_BLOCKS,
     MerkleInclusionProof, PROTOCOL_VERSION, Transaction, ValidatorVote, compute_merkle_proof,
 };
+use crate::domain::rotation::{
+    CommitteeTransition, PeerSignatureVerifier, RotationParams, verify_epoch_chain,
+};
 use crate::domain::state::StumpValidator;
 use serde::{Deserialize, Serialize};
 
@@ -68,7 +71,9 @@ pub fn compute_pegout_merkle_root(receipts: &[PegOutReceipt]) -> Hash256 {
 }
 
 /// Self-contained cryptographic proof of an L2 Peg-Out burn, verifiable statelessly against
-/// the BFT committee public keys and the block's Merkle root.
+/// the BFT committee public keys and the block's Merkle root. After committee rotations,
+/// `epoch_chain` links a committee the verifier trusts (the genesis one, or a recent epoch)
+/// to the committee that signed the burn block.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PegOutBurnProof {
     pub receipt: PegOutReceipt,
@@ -80,6 +85,11 @@ pub struct PegOutBurnProof {
     /// so the proof is verifiable without the chain's committee history.
     pub committee: CommitteeEpoch,
     pub forced_exit_timelock_blocks: u16,
+    /// Consecutive committee transitions from the verifier's trusted epoch to `committee`
+    /// (empty when the trusted epoch signed the block). At most
+    /// [`crate::domain::rotation::MAX_EPOCH_CHAIN_STEPS`].
+    #[serde(default)]
+    pub epoch_chain: Vec<CommitteeTransition>,
 }
 
 impl PegOutBurnProof {
@@ -138,19 +148,37 @@ impl PegOutBurnProof {
             committee_votes: block.committee_votes.clone(),
             committee: committee.epoch().clone(),
             forced_exit_timelock_blocks: FORCED_EXIT_TIMELOCK_L1_BLOCKS,
+            epoch_chain: Vec::new(),
         })
     }
 
-    /// [`Self::verify_self_contained`] plus a check that the block was signed by `trusted`,
-    /// a committee the verifier already knows (e.g. the genesis committee).
+    /// Attaches the epoch chain from the verifier's trusted epoch to the signing committee.
+    pub fn with_epoch_chain(mut self, epoch_chain: Vec<CommitteeTransition>) -> Self {
+        self.epoch_chain = epoch_chain;
+        self
+    }
+
+    /// [`Self::verify_self_contained`] plus a check that the block was signed by `trusted` (a
+    /// committee the verifier already knows, e.g. the genesis committee) or by the committee
+    /// reached from it through `epoch_chain`. `params` are the network's genesis rotation
+    /// parameters; `peer_verifier` checks the libp2p half of new members' possession proofs.
     pub fn verify(
         &self,
         trusted: &CommitteeConfig,
+        params: &RotationParams,
         expected_chain_id: u32,
+        peer_verifier: &dyn PeerSignatureVerifier,
     ) -> Result<(), DomainError> {
-        if trusted.committee_hash != self.block_header.committee_hash {
+        let signer = verify_epoch_chain(
+            trusted,
+            &self.epoch_chain,
+            params,
+            expected_chain_id,
+            peer_verifier,
+        )?;
+        if signer.committee_hash != self.block_header.committee_hash {
             return Err(DomainError::CommitteeHashMismatch {
-                expected: hex::encode(trusted.committee_hash),
+                expected: hex::encode(signer.committee_hash),
                 actual: hex::encode(self.block_header.committee_hash),
             });
         }
@@ -175,6 +203,11 @@ impl PegOutBurnProof {
                 expected: hex::encode(self.block_header.committee_hash),
                 actual: hex::encode(committee.committee_hash),
             });
+        }
+        if self.block_header.height < self.committee.activation_height {
+            return Err(DomainError::InvalidPegOutProof(
+                "burn block precedes the activation of its committee",
+            ));
         }
         if self.burn_tx.body.version != PROTOCOL_VERSION {
             return Err(DomainError::UnsupportedVersion(self.burn_tx.body.version));

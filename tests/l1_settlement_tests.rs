@@ -18,6 +18,7 @@ use blockchain::adapters::bitcoin_taproot::{
 };
 use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, spawn_node_actor};
+use blockchain::adapters::peer_identity::Libp2pPeerVerifier;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::error::DomainError;
@@ -26,6 +27,7 @@ use blockchain::domain::model::{
     BitcoinL1Origin, Block, BlockHeader, ChainTip, CommitteeConfig, DEFAULT_CHAIN_ID,
     FORCED_EXIT_TIMELOCK_L1_BLOCKS, OutPoint, Transaction, TxOut, UtxoEntry, compute_merkle_root,
 };
+use blockchain::domain::rotation::RotationParams;
 use blockchain::domain::state::StumpValidator;
 use blockchain::ports::settlement::{L1Settlement, SettlementError};
 use rustreexo::stump::Stump;
@@ -437,7 +439,12 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     assert!(proof.receipt.forced_exit);
     assert_eq!(proof.receipt.l1_script_pubkey, l1_spk);
     proof
-        .verify(&committee, DEFAULT_CHAIN_ID)
+        .verify(
+            &committee,
+            &RotationParams::default(),
+            DEFAULT_CHAIN_ID,
+            &Libp2pPeerVerifier,
+        )
         .expect("valid burn proof");
 
     proof
@@ -466,7 +473,12 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     )
     .unwrap();
     assert!(matches!(
-        proof.verify(&other, DEFAULT_CHAIN_ID),
+        proof.verify(
+            &other,
+            &RotationParams::default(),
+            DEFAULT_CHAIN_ID,
+            &Libp2pPeerVerifier
+        ),
         Err(DomainError::CommitteeHashMismatch { .. })
     ));
     // A burn proof cannot be built with a committee that did not sign the block.
@@ -479,7 +491,12 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     let mut bad_amt = proof.clone();
     bad_amt.receipt.amount_sats += 1;
     assert!(matches!(
-        bad_amt.verify(&committee, DEFAULT_CHAIN_ID),
+        bad_amt.verify(
+            &committee,
+            &RotationParams::default(),
+            DEFAULT_CHAIN_ID,
+            &Libp2pPeerVerifier
+        ),
         Err(DomainError::InvalidPegOutProof(_))
     ));
 
@@ -487,7 +504,12 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     let mut bad_merkle = proof.clone();
     bad_merkle.merkle_proof.steps[0].sibling[0] ^= 0xff;
     assert_eq!(
-        bad_merkle.verify(&committee, DEFAULT_CHAIN_ID),
+        bad_merkle.verify(
+            &committee,
+            &RotationParams::default(),
+            DEFAULT_CHAIN_ID,
+            &Libp2pPeerVerifier
+        ),
         Err(DomainError::InvalidMerkleProof)
     );
 
@@ -495,7 +517,12 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     let mut low_quorum = proof;
     low_quorum.committee_votes.pop();
     assert!(matches!(
-        low_quorum.verify(&committee, DEFAULT_CHAIN_ID),
+        low_quorum.verify(
+            &committee,
+            &RotationParams::default(),
+            DEFAULT_CHAIN_ID,
+            &Libp2pPeerVerifier
+        ),
         Err(DomainError::InsufficientQuorum {
             actual: 2,
             required: 3
@@ -914,8 +941,36 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
     assert_eq!(status, 200, "proof body={proof_body}");
     let proof: PegOutBurnProof = serde_json::from_str(&proof_body).expect("burn proof json");
     proof
-        .verify(&CommitteeConfig::open_test(), DEFAULT_CHAIN_ID)
+        .verify(
+            &CommitteeConfig::open_test(),
+            &RotationParams::default(),
+            DEFAULT_CHAIN_ID,
+            &Libp2pPeerVerifier,
+        )
         .expect("verify HTTP-returned burn proof");
+    assert!(proof.epoch_chain.is_empty(), "no rotation: no epoch chain");
+
+    // `?from_epoch=` picks where the epoch chain starts; past the signer it is rejected.
+    let (status, body) = http_request(
+        rpc.local_addr,
+        "GET",
+        &format!("{proof_path}?from_epoch=0"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "body={body}");
+    assert_eq!(
+        serde_json::from_str::<PegOutBurnProof>(&body).unwrap(),
+        proof
+    );
+    let (status, _) = http_request(
+        rpc.local_addr,
+        "GET",
+        &format!("{proof_path}?from_epoch=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
 
     let (status_404, _) = http_request(
         rpc.local_addr,

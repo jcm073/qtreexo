@@ -1315,6 +1315,8 @@ async fn live_bft_committee_key_swap_activates_and_new_member_votes() {
         cfg.propose_interval_ms = 100;
         cfg.base_timeout_ms = 600;
         cfg.max_timeout_ms = 2_400;
+        // Rewards fund the Peg-Out burned after the rotation (R4 proof).
+        cfg.reward_to = Some(seeds[0].public_key().to_pubkey_hash());
         drivers.push(Some(
             spawn_bft_driver(cfg, nodes[i].clone(), p2ps[i].clone())
                 .await
@@ -1433,6 +1435,73 @@ async fn live_bft_committee_key_swap_activates_and_new_member_votes() {
         assert_eq!(pkg.block.header.committee_hash, expected.committee_hash);
         assert_eq!(pkg.block.committee_votes.len(), expected.quorum_threshold);
     }
+
+    // R4: a Peg-Out burned under epoch 1 is provable to a verifier that only knows the
+    // genesis committee, through the epoch chain built from the stored inclusion block.
+    let burn = nodes[0]
+        .build_and_submit_pegout(seeds[0].clone(), vec![0x51, 0x20, 0xaa], 10_000, 500, false)
+        .await
+        .unwrap();
+    let burn_txid = burn.txid().unwrap();
+    let mut receipt = None;
+    for _ in 0..200 {
+        let receipts = nodes[0].list_pegouts(0).await.unwrap();
+        if let Some(r) = receipts.into_iter().find(|r| r.l2_txid == burn_txid) {
+            receipt = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let receipt = receipt.expect("the burn is finalized");
+    assert!(receipt.l2_block_height >= activation);
+    let proof = nodes[0]
+        .get_pegout_proof(burn_txid, 0, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(proof.committee, new_committee.epoch().clone());
+    assert_eq!(proof.epoch_chain.len(), 1);
+    assert_eq!(proof.epoch_chain[0].inclusion_header.height, scheduled_at);
+    proof
+        .verify(
+            &genesis_committee,
+            &rotation,
+            DEFAULT_CHAIN_ID,
+            &blockchain::adapters::peer_identity::Libp2pPeerVerifier,
+        )
+        .expect("verifiable from the genesis committee");
+    let recent = nodes[0]
+        .get_pegout_proof(burn_txid, 0, Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(recent.epoch_chain.is_empty());
+    recent
+        .verify(
+            &new_committee,
+            &rotation,
+            DEFAULT_CHAIN_ID,
+            &blockchain::adapters::peer_identity::Libp2pPeerVerifier,
+        )
+        .expect("verifiable from a trusted recent epoch");
+    assert!(
+        recent
+            .verify(
+                &genesis_committee,
+                &rotation,
+                DEFAULT_CHAIN_ID,
+                &blockchain::adapters::peer_identity::Libp2pPeerVerifier,
+            )
+            .is_err(),
+        "without the chain the genesis verifier rejects the rotated signer"
+    );
+    assert!(
+        nodes[0]
+            .get_pegout_proof(burn_txid, 0, Some(2))
+            .await
+            .is_err(),
+        "from_epoch after the signer is rejected"
+    );
 
     // Stop the departed validator 3 and the old member 2: the remaining quorum (0, 1, spare)
     // can only finalize if the spare votes.

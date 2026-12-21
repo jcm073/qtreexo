@@ -241,6 +241,7 @@ qtreexo committee status --rpc-url http://127.0.0.1:8080   # épocas vigente, pe
   - ela ativa `rotation.activation_delay` blocos depois do bloco que a inclui.
 - Quem entra começa a votar e quem sai vira observador **sem reiniciar**; allowlist e builder clients seguem o comitê.
 - O nó novo deve estar sincronizado antes das aprovações: rode-o como validador fora do comitê (observador) até a ativação.
+- Provas de Peg-Out de blocos assinados por um comitê rotacionado levam a **cadeia de épocas**: cada passo traz o update, o cabeçalho do bloco que o incluiu e o quorum do comitê anterior sobre ele, então quem conhece só a gênese consegue verificá-las (`verify-peg-out-proof`). Limite de 64 passos por prova; use `--from-epoch` / `?from_epoch=` para partir de uma época recente.
 
 ### 5. Liquidação Bitcoin L1: Peg-Out, Prova de Queima & Âncora Taproot (`anchor-l1`)
 ```bash
@@ -255,8 +256,13 @@ cargo run -- peg-out \
   --fee 1000 \
   --mine-now
 
-# Exporta a prova criptográfica autossuficiente (Merkle + quórum BFT) do Peg-Out
-cargo run -- peg-out-proof --db-path ./pql2_bridge.redb --txid <L2_TXID_HEX> --vout 0
+# Exporta a prova criptográfica autossuficiente (Merkle + quórum BFT + cadeia de épocas) do Peg-Out.
+# Depois de rotações do comitê, a prova leva a cadeia de épocas desde a gênese; com
+# `--from-epoch N` ela parte de uma época que quem verifica já confia (prova menor).
+cargo run -- peg-out-proof --db-path ./pql2_bridge.redb --txid <L2_TXID_HEX> --vout 0 > proof.json
+
+# Verifica a prova contra o comitê da gênese (ou `--trusted-epoch epoca.json`, no formato de `GET /committee`)
+cargo run -- verify-peg-out-proof --proof proof.json --genesis genesis.json
 
 # Inspeciona o compromisso Taproot BIP-341 (ou BIP-360 P2MR com `--l1-output-mode p2mr`) sem transmitir
 cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network regtest --l1-output-mode p2mr --dry-run
@@ -370,7 +376,7 @@ O workflow [`release.yml`](.github/workflows/release.yml) compila cada arquitetu
 | `GET /kem/pubkey` | Retorna a chave pública **ML-KEM-768** do nó (`ML-KEM-768+BLAKE3-KDF+ChaCha20Poly1305`) |
 | `POST /tx/sealed` | Recebe envelope cifrado `PqSealedEnvelope` (`{"envelope_hex": "..."}`), decapsula em memória e submete a transação |
 | `GET /l1/pegouts` | Lista os recibos de queima Peg-Out (`PegOutReceipt`) persistidos |
-| `GET /l1/pegouts/{txid}/{vout}/proof` | Exporta a prova criptográfica `PegOutBurnProof` (Merkle + quórum BFT) |
+| `GET /l1/pegouts/{txid}/{vout}/proof` | Exporta a prova criptográfica `PegOutBurnProof` (Merkle + quórum BFT + cadeia de épocas do comitê; `?from_epoch=N` parte de uma época confiável) |
 | `GET /l1/anchors` | Lista os registros de ancoragem Taproot L1 (`L1AnchorRecord`) persistidos |
 | `POST /l1/anchor` | Assina e transmite âncora **BIP-341 P2TR / BIP-360 P2MR** (`--l1-output-mode`) da ponta atual via Esplora (`503` se L1 não configurada) |
 | `GET /blocks/{height}/zk-proof` | Verifica e retorna a prova ZK-STARK (`Plonky3`) persistida para o bloco (`404` se inexistente) |

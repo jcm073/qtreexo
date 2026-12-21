@@ -24,8 +24,8 @@ use crate::domain::model::{
     MIN_PEGOUT_SATS, OutPoint, Transaction, TxOut, UndoData, UtxoEntry, block_subsidy,
 };
 use crate::domain::rotation::{
-    CommitteeSchedule, CommitteeUpdate, PeerSignatureVerifier, RotationParams,
-    validate_included_update, verify_update_authorization,
+    CommitteeSchedule, CommitteeTransition, CommitteeUpdate, MAX_EPOCH_CHAIN_STEPS,
+    PeerSignatureVerifier, RotationParams, validate_included_update, verify_update_authorization,
 };
 use crate::domain::state::StumpValidator;
 use crate::ports::proof_provider::{ProofService, ProofServiceError};
@@ -256,6 +256,7 @@ enum NodeCommand {
     GetPegOutProof {
         l2_txid: Hash256,
         l2_vout: u32,
+        from_epoch: Option<u32>,
         reply: oneshot::Sender<Result<Option<PegOutBurnProof>, NodeError>>,
     },
     BuildAnchorCommitment {
@@ -596,15 +597,19 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
+    /// Peg-Out proof whose epoch chain starts at `from_epoch` (the epoch the verifier trusts;
+    /// `None` = the genesis committee).
     pub async fn get_pegout_proof(
         &self,
         l2_txid: Hash256,
         l2_vout: u32,
+        from_epoch: Option<u32>,
     ) -> Result<Option<PegOutBurnProof>, NodeError> {
         let (reply, rx) = oneshot::channel();
         self.send_cmd(NodeCommand::GetPegOutProof {
             l2_txid,
             l2_vout,
+            from_epoch,
             reply,
         })
         .await?;
@@ -1295,9 +1300,10 @@ impl NodeActor {
             NodeCommand::GetPegOutProof {
                 l2_txid,
                 l2_vout,
+                from_epoch,
                 reply,
             } => {
-                let _ = reply.send(self.get_pegout_proof(l2_txid, l2_vout));
+                let _ = reply.send(self.get_pegout_proof(l2_txid, l2_vout, from_epoch));
             }
             NodeCommand::BuildAnchorCommitment { height, reply } => {
                 let _ = reply.send(self.build_anchor_commitment(height));
@@ -1617,6 +1623,7 @@ impl NodeActor {
         &self,
         l2_txid: Hash256,
         l2_vout: u32,
+        from_epoch: Option<u32>,
     ) -> Result<Option<PegOutBurnProof>, NodeError> {
         let Some(receipt) = self.store.find_pegout(&l2_txid, l2_vout)? else {
             return Ok(None);
@@ -1635,9 +1642,57 @@ impl NodeActor {
             return Ok(None);
         };
         let committee = self.committee_for_block(&pkg.block.header)?;
-        Ok(Some(PegOutBurnProof::build_from_block(
-            &pkg.block, &committee, tx_index, l2_vout,
-        )?))
+        let epoch_chain = self.epoch_chain(from_epoch.unwrap_or(0), committee.epoch().epoch)?;
+        Ok(Some(
+            PegOutBurnProof::build_from_block(&pkg.block, &committee, tx_index, l2_vout)?
+                .with_epoch_chain(epoch_chain),
+        ))
+    }
+
+    /// Transitions `from -> from + 1 -> ... -> to`, each with the block that included it.
+    fn epoch_chain(&self, from: u32, to: u32) -> Result<Vec<CommitteeTransition>, NodeError> {
+        if from > to {
+            return Err(NodeError::InvalidPegOut(format!(
+                "from_epoch {from} is after epoch {to}, which signed the burn block"
+            )));
+        }
+        let steps = (to - from) as usize;
+        if steps > MAX_EPOCH_CHAIN_STEPS {
+            return Err(NodeError::InvalidPegOut(format!(
+                "epoch chain {from}..{to} has {steps} steps, above the limit \
+                 {MAX_EPOCH_CHAIN_STEPS}; request it from a more recent from_epoch"
+            )));
+        }
+        let mut chain = Vec::with_capacity(steps);
+        for epoch in from + 1..=to {
+            let config = self
+                .schedule
+                .epochs()
+                .get(epoch as usize)
+                .filter(|c| c.epoch().epoch == epoch)
+                .ok_or(DomainError::InvalidCommitteeConfig(
+                    "committee epoch missing from the schedule",
+                ))?;
+            let inclusion_height = config
+                .epoch()
+                .activation_height
+                .checked_sub(self.rotation.activation_delay)
+                .ok_or(DomainError::ArithmeticOverflow)?;
+            let pkg = self.store.get_block_package(inclusion_height)?.ok_or(
+                DomainError::InvalidCommitteeConfig("inclusion block of a committee epoch missing"),
+            )?;
+            let step = CommitteeTransition::from_inclusion_block(&pkg.block)?;
+            if step.update.new_epoch != epoch
+                || step.update.activation_height != config.epoch().activation_height
+            {
+                return Err(DomainError::InvalidCommitteeConfig(
+                    "stored inclusion block does not schedule the expected epoch",
+                )
+                .into());
+            }
+            chain.push(step);
+        }
+        Ok(chain)
     }
 
     /// Committee that signed a stored block: the one in force, or a persisted older epoch.

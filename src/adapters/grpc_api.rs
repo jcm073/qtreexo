@@ -732,7 +732,7 @@ impl QtreexoNode for QtreexoGrpcService {
             let proof = self
                 .state
                 .handle
-                .get_pegout_proof(txid, req.l2_vout)
+                .get_pegout_proof(txid, req.l2_vout, req.from_epoch)
                 .await
                 .map_err(map_node_error)?
                 .ok_or_else(|| {
@@ -752,6 +752,8 @@ impl QtreexoNode for QtreexoGrpcService {
                 forced_exit_timelock_blocks: u32::from(proof.forced_exit_timelock_blocks),
                 committee_vote_count: proof.committee_votes.len() as u32,
                 proof_bytes,
+                committee_epoch: proof.committee.epoch,
+                epoch_chain_steps: proof.epoch_chain.len() as u32,
             }))
         })
         .await

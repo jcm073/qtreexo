@@ -130,7 +130,8 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
   - [x] R1: `genesis.json` (chain id, rede Bitcoin, comitê com PeerIds, cofre) como fonte única no lugar de `--committee-pk`/`--l1-vault-address`/`--validator-index`; `CommitteeEpoch` e `committee_hash` no cabeçalho e nos digests BFT; tabela `committees`; banco preso à gênese; prova de Peg-Out com a época; gênese no identify; `MAX_COMMITTEE_SIZE = 32`
   - [x] R2: `CommitteeUpdate` no bloco (amarrado por `committee_update_hash`) com aprovações de exatamente o quorum vigente (D1), piso de continuidade + limite opcional `rotation.max_member_changes_per_update` na gênese (D2), `rotation.activation_delay` na gênese (D3, padrão 64, mínimo 16), prova de posse ML-DSA + libp2p, época gravada e desfeita atomicamente com o bloco, CLI `qtreexo committee propose/pop/approve/show/submit/status` e `GET /committee`
   - [x] R3: rede acompanhando o comitê (verificação BFT por altura com horizonte `tip + activation_delay`, allowlist e builder clients seguindo os PeerIds vigentes e pendentes, desconexão de quem sai) e motor BFT trocando de índice sem reiniciar; testnet com validador reserva e `smoke.sh --rotate`
-  - [ ] R4: cadeia de épocas na prova de Peg-Out
+  - [x] R4: cadeia de épocas na prova de Peg-Out (cada passo com o bloco de inclusão; `from_epoch`; `verify-peg-out-proof`)
+  - [ ] Peg-Out remoto e e2e da R4 na testnet: cliente que monta e assina o burn fora do nó (UTXOs por `GET /address/{pk_hash}/balance`, assinatura ML-DSA local, envio por `POST /tx`), já que `qtreexo peg-out` abre o banco local, travado pelo Bridge em execução; `smoke.sh --rotate` passa a queimar depois da rotação, buscar a prova (`?from_epoch=`) e conferi-la com `verify-peg-out-proof` contra o `genesis.json`
   - [ ] R5: cofres L1 na cadeia (`VaultUpdate`)
   - [ ] R6: sync e provas conferidos contra âncoras L1 ou checkpoints
 - [ ] Transporte P2P pós-quântico (handshake híbrido X25519 + `ML-KEM-768`)

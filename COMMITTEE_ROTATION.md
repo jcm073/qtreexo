@@ -166,8 +166,23 @@ Uma chave **comprometida** segue esse mesmo fluxo (troca 1 de N). Enquanto a tro
 - `verify()` confere:
   1. `H(epoch) == block_header.committee_hash`;
   2. o quorum dos votos contra essa época.
-- Para quem paga na L1 confiar que aquela época é legítima, a prova pode incluir a **cadeia de épocas** desde uma época que quem verifica já conhece. Cada passo é um `CommitteeUpdate` com as aprovações do comitê anterior (§5.2), conferíveis sem o bloco inteiro.
-- O tamanho da prova cresce com o número de rotações: cerca de N × 1,9 KB de chaves mais quorum × 3,3 KB de aprovações por passo, uns 18 KB com N = 4. Quem paga deve fixar uma época recente já ancorada, em vez de partir sempre da gênese.
+- Para quem paga na L1 confiar que aquela época é legítima, a prova leva a **cadeia de épocas** (`epoch_chain`) desde uma época que quem verifica já conhece: a gênese por padrão, ou a época pedida com `from_epoch`. ✅ R4.
+- Cada passo (`CommitteeTransition`) leva:
+  1. o `CommitteeUpdate` completo;
+  2. o **cabeçalho do bloco que o incluiu**;
+  3. os votos do quorum do comitê anterior sobre esse cabeçalho.
+- O bloco de inclusão é o que torna o passo confiável. As aprovações só mostram que o comitê anterior concordou com o update, não que a cadeia o adotou. Uma proposta A pode ser aprovada, expirar sem entrar num bloco, e a proposta B da mesma época ser incluída. Sem o bloco, A geraria uma época paralela verificável. Com o bloco, forjar um passo exige que o quorum do comitê anterior assine um bloco conflitante, o que já está fora do modelo (mais de f bizantinos).
+- `verify(trusted, rotation_params, chain_id, peer_verifier)` refaz, para cada passo, as regras de inclusão a partir do cabeçalho:
+  - o cabeçalho é da rede e compromete exatamente aquele update (`committee_update_hash`);
+  - foi incluído depois da ativação do comitê anterior (nenhuma mudança pendente) e dentro do `valid_until_height`;
+  - `activation_height = altura de inclusão + activation_delay`;
+  - autorização completa do update (D1, D2, provas de posse);
+  - quorum de votos do comitê anterior sobre o cabeçalho.
+
+  No fim, o comitê alcançado precisa ser o que assinou o bloco do burn, e o burn não pode ser anterior à ativação desse comitê. Os parâmetros de rotação vêm da gênese de quem verifica.
+- **Limite:** `MAX_EPOCH_CHAIN_STEPS = 64` passos por prova, conferidos antes de qualquer assinatura. Quem precisar de mais parte de uma época mais recente.
+- **Tamanho medido de um passo** (N = 4, uma troca): 31,5 KB em postcard (gRPC `proof_bytes`) e cerca de 64 KB em JSON (REST). Com N = 32, mais de 200 KB por passo. Quem paga deve fixar uma época recente já ancorada, em vez de partir sempre da gênese.
+- **Formato:** o campo novo quebra a compatibilidade binária (postcard) da `PegOutBurnProof`, o que é aceitável antes da produção. Em JSON, provas sem o campo decodificam com a cadeia vazia.
 - **O bloco da prova precisa estar ancorado** (`QTRX`/`QTRZ`), ou ser ancestral de um bloco ancorado, e quem paga confere a âncora no Bitcoin. Só a cadeia de épocas não basta contra chaves aposentadas (§14.2).
 
 ## 9. Camada de rede
@@ -231,7 +246,7 @@ Decisão D4.
 | R1 ✅ | `CommitteeEpoch`/`CommitteeMember`, tabela `committees` com cache, `committee_at(h)`, `committee_hash` no cabeçalho e nos digests, `MAX_COMMITTEE_SIZE`, gênese com PeerIds e cofres, `PegOutBurnProof` com a época; ainda sem updates (cadeia nova) | blocos assinados por outro comitê são rejeitados; prova de Peg-Out com época errada falha; teste de ida e volta da gênese |
 | R2 ✅ | `CommitteeUpdate` com aprovações assinadas (`qtreexo committee propose/approve`), regras §5.3, ativação com atraso, índice de validador dinâmico | troca de chave 1 de 4 em rede de 4 nós em processo; update sem quorum de aprovações, expirado ou de outra época rejeitado; update que deixaria o comitê sem quorum rejeitado; prova de posse inválida (ML-DSA ou libp2p) rejeitada; validador que sai para de votar e o que entra começa |
 | R3 ✅ | `NodeEvent::CommitteeChanged` e rede acompanhando o comitê (verificação BFT por altura, horizonte, allowlist, builder clients, explicit peers) | membro removido perde a allowlist e é desconectado; membro novo é aceito sem reiniciar; **votos da altura de ativação vindos de um peer um bloco à frente não penalizam ninguém** |
-| R4 (parcial) | API `/committee` ✅ e rollback da época ✅ (entregues com R2/R3); falta a cadeia de épocas na prova de Peg-Out | reorg desfaz a época; prova com cadeia de épocas verificável a partir da gênese |
+| R4 ✅ | API `/committee` e rollback da época (entregues com R2/R3); cadeia de épocas na prova de Peg-Out, cada passo com o bloco de inclusão (§8, §14.7) | reorg desfaz a época; prova com cadeia de épocas verificável a partir da gênese ou de uma época confiável; proposta aprovada e não incluída não forja época |
 | R5 | Cofres L1 na cadeia (`VaultUpdate`) com janelas de validade e ferramentas de migração (§10 A) | depósito no cofre antigo dentro e fora da janela; nós sem `--l1-vault-address` concordam com os demais; smoke L1 com troca de cofre |
 | R6 | Sync e provas conferidos contra âncoras L1 ou checkpoints (§14.2) | cadeia alternativa assinada por chaves aposentadas rejeitada por um nó novo |
 | Testnet ✅ | `smoke.sh --rotate`: troca a chave de um validador com a rede no ar | consenso contínuo durante a troca e na ativação |
@@ -281,7 +296,7 @@ Hoje um nó novo aceita qualquer cadeia que tenha quorum do comitê da gênese, 
 | P2 | O custo das assinaturas cresce com o quorum e domina o tamanho dos blocos vazios. A 1 bloco/s, só de votos: N = 4 (q = 3) ≈ 0,86 GB/dia; N = 7 (q = 5) ≈ 1,4 GB/dia; N = 21 (q = 15) ≈ 4,3 GB/dia; N = 100 (q = 67) ≈ 19 GB/dia. O `CompactBlock` repete os votos, então o gossip paga o mesmo | disco, banda e sync crescem linearmente com N | `MAX_COMMITTEE_SIZE = 32` (D7). Mais adiante: podar votos de blocos antigos já ancorados, já que a âncora L1 passa a ser a prova, ou reduzir a frequência de blocos sem transações |
 | P3 | Verificação: quorum verificações ML-DSA por bloco (em paralelo com rayon) mais uma verificação por mensagem BFT no gossip, em cada salto | baixo: ML-DSA-65 verifica em ~0,1 ms; com N = 32, cerca de 22 verificações por bloco | só exige o cache em memória (P4) |
 | P4 | `committee_at(h)` no caminho quente (cada voto no gossip, cada bloco) não pode ler o redb | latência no loop P2P e no ator | §7: época vigente e pendente em memória; redb só para alturas antigas |
-| P5 | A prova de Peg-Out cresce com o número de rotações desde a época de referência (cerca de 18 KB por passo com N = 4; cerca de 200 KB com N = 32) | provas grandes para quem parte da gênese | §8: quem paga fixa uma época recente já ancorada |
+| P5 | A prova de Peg-Out cresce com o número de rotações desde a época de referência (medido: 31,5 KB por passo com N = 4 em postcard, com o bloco de inclusão; mais de 200 KB com N = 32) | provas grandes para quem parte da gênese | ✅ R4: `from_epoch` (quem paga fixa uma época recente já ancorada) e teto de 64 passos por prova |
 | P6 | O bloco com update carrega N' chaves (1,9 KB cada), quorum aprovações e até f provas de posse | com N' = 32: cerca de 62 KB + 22 × 3,3 KB + provas de posse ≈ 150 KB, raro e bem abaixo do limite de 4 MiB | nenhum, só o limite de tamanho do comitê |
 
 ### 14.4 R0 implementada
@@ -349,3 +364,24 @@ Em todos esses casos algum teste falha. O sobrevivente (tirar o chain id do dige
 **Testnet:** `gen-keys.sh` gera um validador reserva (`validator-4`, fora do comitê, roda como observador) e a gênese com `activation_delay = 16`; `smoke.sh --rotate` troca o validador 3 pelo 4 com a rede no ar e prova que o 4 vota parando os validadores 2 e 3.
 
 **Cadeia nova:** o cabeçalho ganhou `committee_update_hash`; bancos existentes precisam ser recriados.
+
+### 14.7 R4 implementada
+
+| Mudança | Onde | Teste |
+|---|---|---|
+| `CommitteeTransition { update, inclusion_header, inclusion_votes }` e `verify_epoch_chain(trusted, steps, params, chain_id, peer_verifier)`: refaz as regras de inclusão a partir do cabeçalho (rede, `committee_update_hash`, comitê anterior já ativo, validade, ativação = altura + atraso), a autorização completa do update e o quorum do comitê anterior sobre o cabeçalho; `MAX_EPOCH_CHAIN_STEPS = 64` (`EpochChainTooLong`) antes de qualquer assinatura | `domain/rotation.rs` | `epoch_chain_links_genesis_to_the_latest_committee`, `epoch_chain_replays_the_inclusion_rules`, `epoch_chain_must_be_contiguous_and_bounded`, `quorum_signed_inclusion_does_not_replace_the_update_rules`, `epoch_chain_rejects_invalid_rotation_params` |
+| Ataque da proposta aprovada e não incluída: trocar o update dentro do bloco real de inclusão (`CommitteeUpdateHashMismatch`), forjar votos com a chave aposentada mais a chave do intruso (`InvalidValidatorSignature`), ou só os votos que o atacante tem (`InsufficientQuorum`) | `domain/rotation.rs` | `approved_but_unincluded_update_cannot_fork_the_epoch_chain` |
+| `PegOutBurnProof.epoch_chain` (`#[serde(default)]`), `with_epoch_chain`; `verify(trusted, params, chain_id, peer_verifier)` percorre a cadeia e exige que o comitê alcançado assine o bloco; `verify_self_contained` recusa burn anterior à ativação do comitê | `domain/l1.rs` | `pegout_proof_after_rotations_verifies_from_genesis_or_a_trusted_epoch`, `burn_block_cannot_predate_its_committee` |
+| Montagem no nó: para cada época de `from_epoch + 1` até a que assinou o burn, o bloco em `activation_height - activation_delay` vem do store e precisa agendar exatamente aquela época | `node_actor.rs` (`epoch_chain`) | teste ao vivo: burn finalizado pela época 1 em rede real de 5 nós, prova com 1 passo verificada a partir da gênese; `from_epoch=1` sem passos; `from_epoch=2` recusado |
+| `GET /l1/pegouts/{txid}/{vout}/proof?from_epoch=N`; gRPC `GetPegOutProofRequest.from_epoch` com `committee_epoch` e `epoch_chain_steps` na resposta; CLI `peg-out-proof --from-epoch` e `verify-peg-out-proof --proof --genesis [--trusted-epoch]` | `rest_api.rs`, `grpc_api.rs`, `proto/qtreexo.proto`, `main.rs` | `l1_settlement_tests` (REST 200/400), `grpc_tests` |
+
+Mutação conferida (14 mutantes, 14 mortos):
+
+- sem cada uma das checagens do passo: rede, `committee_update_hash`, comitê anterior ativo, validade, ativação, autorização do update, quorum sobre o cabeçalho;
+- sem o teto de passos, sem validar os parâmetros, passos ignorados no laço;
+- sem a checagem final do comitê que assinou o burn, burn antes da ativação aceito;
+- nó que monta a prova sem a cadeia ou ignorando `from_epoch`.
+
+Os dois primeiros sobreviventes (autorização do update dentro de um bloco assinado pelo quorum, e parâmetros inválidos) apontaram lacunas de teste, fechadas com os dois últimos testes da primeira linha da tabela.
+
+**Fica para a R6:** a cadeia de épocas sozinha não protege contra chaves aposentadas (§14.2). Os passos já trazem as alturas reais de inclusão, então exigir âncoras L1 desses blocos não muda o formato da prova.

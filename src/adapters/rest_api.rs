@@ -16,7 +16,7 @@ use crate::ports::zk_prover::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, Path, Request, State},
+    extract::{ConnectInfo, Path, Query, Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -576,16 +576,28 @@ async fn get_l1_pegouts(
     Ok(Json(state.handle.list_pegouts(0).await?))
 }
 
+/// `?from_epoch=N`: start the proof's epoch chain at an epoch the verifier already trusts
+/// (default: the genesis committee).
+#[derive(Debug, Default, Deserialize)]
+struct PegOutProofQuery {
+    from_epoch: Option<u32>,
+}
+
 async fn get_l1_pegout_proof(
     State(state): State<RpcState>,
     Path((txid_hex, vout)): Path<(String, u32)>,
+    Query(query): Query<PegOutProofQuery>,
 ) -> Result<Json<PegOutBurnProof>, ApiError> {
     let bytes = hex::decode(&txid_hex)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid hex txid"))?;
     let txid: [u8; 32] = bytes
         .try_into()
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "txid must be a 32-byte hex string"))?;
-    match state.handle.get_pegout_proof(txid, vout).await? {
+    match state
+        .handle
+        .get_pegout_proof(txid, vout, query.from_epoch)
+        .await?
+    {
         Some(proof) => Ok(Json(proof)),
         None => Err(ApiError::new(
             StatusCode::NOT_FOUND,

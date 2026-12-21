@@ -4,7 +4,9 @@ use blockchain::adapters::bitcoin_taproot::{
     BitcoinNetwork, L1OutputMode, TaprootKeypair, derive_anchor_p2mr_output,
     derive_anchor_taproot_output, parse_bitcoin_address_script,
 };
-use blockchain::adapters::committee_file::{CommitteeScheduleJson, CommitteeUpdateJson};
+use blockchain::adapters::committee_file::{
+    CommitteeEpochJson, CommitteeScheduleJson, CommitteeUpdateJson,
+};
 use blockchain::adapters::genesis_file::{genesis_to_json, load_genesis_file, parse_genesis_json};
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::keystore::EncryptedKeystore;
@@ -26,6 +28,7 @@ use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::genesis::{Genesis, GenesisVault};
+use blockchain::domain::l1::PegOutBurnProof;
 use blockchain::domain::model::{CommitteeConfig, CommitteeMember, DEFAULT_CHAIN_ID};
 use blockchain::domain::rotation::{
     CommitteeUpdate, DEFAULT_ACTIVATION_DELAY, MembershipDelta, PossessionProof, RotationParams,
@@ -507,6 +510,24 @@ enum Commands {
         /// Output index within the L2 burn transaction
         #[arg(long, default_value_t = 0)]
         vout: u32,
+        /// Start the epoch chain at this committee epoch (one the verifier already trusts).
+        /// Default: the genesis committee.
+        #[arg(long)]
+        from_epoch: Option<u32>,
+    },
+    /// Verify a Peg-Out Burn Proof (JSON from `peg-out-proof` or the REST API) against the
+    /// genesis committee, following its committee epoch chain
+    VerifyPegOutProof {
+        /// Proof JSON file ("-" = stdin)
+        #[arg(long)]
+        proof: PathBuf,
+        /// Network genesis.json (chain id, genesis committee, rotation parameters)
+        #[arg(long)]
+        genesis: PathBuf,
+        /// Trust this committee epoch (JSON as listed by `GET /committee`) instead of the
+        /// genesis committee; the proof's epoch chain must start there
+        #[arg(long)]
+        trusted_epoch: Option<PathBuf>,
     },
     /// Build or broadcast a BIP-341 Taproot checkpoint anchor transaction onto Bitcoin L1
     AnchorL1 {
@@ -1864,10 +1885,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             db_path,
             txid,
             vout,
+            from_epoch,
         } => {
             let txid_hash = parse_hash32(&txid, "txid")?;
             let handle = spawn_node_actor(NodeConfig::validator(db_path).with_chain_id(chain_id))?;
-            match handle.get_pegout_proof(txid_hash, vout).await? {
+            match handle.get_pegout_proof(txid_hash, vout, from_epoch).await? {
                 Some(proof) => {
                     println!("{}", serde_json::to_string_pretty(&proof)?);
                 }
@@ -1877,6 +1899,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             handle.shutdown().await;
+        }
+        Commands::VerifyPegOutProof {
+            proof,
+            genesis,
+            trusted_epoch,
+        } => {
+            let text = if proof.as_os_str() == "-" {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                s
+            } else {
+                std::fs::read_to_string(&proof)?
+            };
+            let proof: PegOutBurnProof = serde_json::from_str(&text)?;
+            let genesis = load_genesis_file(&genesis)?;
+            let trusted = match trusted_epoch {
+                Some(path) => {
+                    let json: CommitteeEpochJson =
+                        serde_json::from_str(&std::fs::read_to_string(path)?)?;
+                    json.to_config(genesis.chain_id)?
+                }
+                None => genesis.committee_config()?,
+            };
+            proof
+                .verify(
+                    &trusted,
+                    &genesis.rotation,
+                    genesis.chain_id,
+                    &Libp2pPeerVerifier,
+                )
+                .map_err(|e| format!("INVALID peg-out proof: {e}"))?;
+            println!(
+                "valid: burn of {} sats ({}:{}) at L2 height {}, signed by committee epoch {}, \
+                 chain from trusted epoch {} ({} step(s))",
+                proof.receipt.amount_sats,
+                hex::encode(proof.receipt.l2_txid),
+                proof.receipt.l2_vout,
+                proof.receipt.l2_block_height,
+                proof.committee.epoch,
+                trusted.epoch().epoch,
+                proof.epoch_chain.len()
+            );
         }
         Commands::AnchorL1 {
             db_path,
