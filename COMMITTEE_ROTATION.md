@@ -1,0 +1,283 @@
+# Rotação do Comitê BFT On-Chain — Desenho
+
+Status: **proposta de desenho, sem código**, revisada quanto a segurança e performance (§14). Corresponde ao item "Rotação do comitê BFT on-chain" da Etapa 7 do [ROADMAP](ROADMAP.MD). As decisões em aberto estão na §13.
+
+## 1. Estado atual
+
+O comitê é uma lista fixa de chaves ML-DSA-65 (`CommitteeConfig { members, quorum_threshold }`, `src/domain/model.rs`). Ela é lida de `--committee-pk` na inicialização e gravada numa única chave da tabela `meta` do redb (`META_KEY_COMMITTEE`). Hoje a mesma lista é usada em:
+
+| Onde | Uso |
+|---|---|
+| `StumpValidator::verify_committee_quorum` (`state.rs`) | todo bloco precisa de ≥ `quorum_threshold` votos válidos, sem repetição, sobre `header.vote_digest()` |
+| `ValidatorVote { validator_index: u16, signature }` | o voto guarda o **índice** do membro (2 bytes), não a chave de 1.952 bytes |
+| `BftEngine` / `bft_driver.rs` | verificação de propostas e votos; `proposer_for(committee, height, round) = (height + round) % N` |
+| `--validator-index` (`main.rs`) | o validador declara o próprio índice, fixo |
+| `PegOutBurnProof::verify(committee)` (`l1.rs`) | a prova carrega os votos do bloco, e quem verifica fornece o comitê |
+| P2P (`p2p_network.rs`) | `bft_committee` (verificação antes do repasse), allowlist `--p2p-allow-peer` e `--block-builder-client`, estes em **PeerIds libp2p**, não em chaves ML-DSA |
+
+Consequências:
+- trocar um membro, ou a chave de um membro comprometido, exige uma cadeia nova;
+- um `validator_index` só tem sentido junto com o comitê que o emitiu, então uma prova de Peg-Out antiga fica ambígua depois de uma troca.
+
+**Custódia na L1:** os BTC de Peg-In ficam num endereço Taproot/P2MR configurado por `--l1-vault-address`, controlado por uma chave **secp256k1** gerada com `qtreexo l1-keygen`. O nó só observa os depósitos. O pagamento dos Peg-Outs na L1 é feito fora do nó por quem detém essa chave, usando a `PegOutBurnProof`. **O comitê ML-DSA da L2 e a chave do cofre L1 são independentes no código atual** (§10).
+
+As provas ZK-STARK de época não são afetadas: as assinaturas ML-DSA ficam fora da aritmetização (ZK_STARK_GUIDE).
+
+## 2. Objetivos e não-objetivos
+
+**Objetivos:**
+1. Trocar a chave de um membro (rotação por comprometimento ou rotina) sem cadeia nova.
+2. Entrada e saída de membros, mantendo N ≥ 4 e a tolerância f < N/3 em todo momento.
+3. Toda altura tem exatamente um comitê, que qualquer nó deriva só da cadeia: determinístico, e válido também para quem sincroniza do zero.
+4. Provas e votos autodescritivos: um bloco diz por qual comitê foi assinado.
+5. A rede (verificação BFT no gossip, allowlist e builder clients) acompanha o comitê vigente sem reconfiguração manual.
+
+**Não-objetivos (por enquanto):**
+- Seleção de validadores por stake ou eleição: a entrada continua permissionada, decidida pelo próprio comitê.
+- Custódia L1 por limiar (MuSig2/FROST) amarrada ao comitê (§10, opção B).
+- Mudar o protocolo BFT (Tendermint, quorum 2N/3+1).
+
+## 3. Modelo: épocas de comitê
+
+```text
+CommitteeEpoch {
+    epoch: u32,                 // 0 = gênese
+    activation_height: u64,     // primeiro bloco assinado por este comitê
+    members: Vec<CommitteeMember>,
+    quorum_threshold: usize,    // floor(2N/3) + 1
+}
+CommitteeMember {
+    ml_dsa_pk: MlDsaPublicKey,  // chave de consenso
+    p2p_peer_id: PeerId,        // identidade libp2p (allowlist, builder clients)
+}
+committee_hash = H("qtreexo/committee/v1" || chain_id || epoch || activation_height || members || quorum)
+```
+
+- O comitê da altura h é a época de maior `activation_height` ≤ h.
+- A época 0 vem da configuração de gênese (hoje `--committee-pk`; depois, um arquivo de gênese que também traga os PeerIds).
+- `CommitteeMember` passa a incluir o `PeerId` para que a camada de rede derive a allowlist e os builder clients da cadeia (§9). Esse é o único dado novo por membro.
+- **Tamanho máximo:** `MAX_COMMITTEE_SIZE = 32`, não `u16::MAX`. O tamanho do comitê multiplica o custo de cada bloco (§14.3) e o tamanho das provas de Peg-Out.
+- O `chain_id` entra no `committee_hash` e em todos os digests deste documento (aprovação, prova de posse), para que nada assinado na testnet valha na mainnet quando um operador reutiliza a mesma chave.
+
+## 4. Compromisso no cabeçalho
+
+Acrescentar ao `BlockHeader`:
+
+```text
+chain_id: u32             // hoje o cabeçalho não tem chain id (§14.1)
+committee_hash: Hash256   // hash da época que assina ESTE bloco
+```
+
+Isso dá três garantias:
+- o `vote_digest` de cada voto passa a cobrir o comitê, então um voto não pode ser reaproveitado com outro comitê;
+- uma `PegOutBurnProof` mostra qual comitê a assinou: quem verifica confere `H(comitê fornecido) == header.committee_hash`;
+- as âncoras L1 (`QTRX`/`QTRZ`) gravam o hash do bloco e, por transitividade, o comitê.
+
+A mudança altera o formato do cabeçalho e o hash dos blocos, então **exige uma cadeia nova**, o que é aceitável antes de produção (decisão D5).
+
+## 5. A mudança de comitê (`CommitteeUpdate`)
+
+### 5.1 Onde fica
+
+**Proposta (recomendada): um campo do bloco**, fora das transações de valor:
+
+```text
+Block { header, transactions, committee_votes, committee_update: Option<CommitteeUpdate> }
+BlockHeader { …, committee_update_hash: Hash256 }   // zero se ausente
+CommitteeUpdate {
+    new_epoch: u32,
+    activation_height: u64,
+    members: Vec<CommitteeMember>,
+    possession_proofs: Vec<MlDsaSignature>,  // 1 por membro NOVO (§5.3)
+}
+```
+
+```text
+CommitteeUpdate { …, valid_until_height: u64, approvals: Vec<(u16, MlDsaSignature)> }   // §5.2
+```
+
+Motivo: uma mudança de comitê não move valor e não precisa de UTXO nem de taxa.
+
+Alternativa descartada: um novo tipo de transação. Exigiria um campo `kind` no `TxBody`, que mudaria a serialização e as regras de toda transação, além de um caminho especial na mempool só para um evento raro.
+
+### 5.2 Autorização: aprovações assinadas e registradas no bloco
+
+Cada operador do comitê **atual** aprova o update assinando com a sua chave de consenso ML-DSA (a do keystore, com senha):
+
+```text
+approval_digest = H("qtreexo/committee/approve/v1" || chain_id || parent_committee_hash
+                    || H(new_epoch || members) || valid_until_height)
+```
+
+As aprovações circulam pelo gossip num tópico próprio, ou são trocadas por fora. Um proponente só inclui o update quando já tem `quorum_threshold` aprovações distintas e válidas do comitê atual, e elas vão no bloco. A validade passa a ser **determinista**: qualquer nó, inclusive quem verifica uma prova de Peg-Out (§8), confere as assinaturas.
+
+Por que não usar só os votos do bloco como autorização (a primeira versão deste desenho):
+- **Liveness:** um proponente que inclui um update ainda não aprovado pela maioria derruba a rodada (os outros votam nil). Com aprovações explícitas, um update sem quorum de aprovações é inválido e nunca chega a ser votado.
+- **Auditoria:** o registro diz quem aprovou. O voto num bloco só diz que o validador aceitou o bloco, não que conferiu o update.
+- **Credencial certa:** aprovar exige a chave de consenso, não o token da API REST. Uma "aprovação local" gravada via API tornaria o token uma credencial de consenso.
+
+Proteções no digest:
+- `parent_committee_hash` impede reaproveitar uma aprovação numa época posterior;
+- `valid_until_height` impede que um update aprovado e esquecido seja incluído meses depois;
+- `chain_id` impede reaproveitar entre redes.
+
+Fluxo operacional:
+1. Um operador gera o update (`qtreexo committee propose …`).
+2. O operador do membro novo sobe e sincroniza o nó **antes** de as aprovações começarem (§5.3, liveness).
+3. Cada operador confere e assina (`qtreexo committee approve`).
+4. O proponente seguinte com quorum de aprovações inclui o update.
+
+### 5.3 Regras de validade (deterministas, checadas por todos os nós)
+
+- `new_epoch = época atual + 1`, e **no máximo uma mudança pendente** (nenhuma época com `activation_height` > altura atual).
+- `activation_height = altura do bloco + ACTIVATION_DELAY` (proposta: 64 blocos; decisão D3).
+- 4 ≤ N' ≤ `MAX_COMMITTEE_SIZE`; chaves ML-DSA e PeerIds sem repetição.
+- **Aprovações:** pelo menos `quorum_threshold` (do comitê atual) assinaturas válidas e distintas sobre o `approval_digest`, e altura do bloco ≤ `valid_until_height`.
+- **Continuidade com liveness:** os membros que permanecem (presentes no comitê atual e no novo, com a mesma chave) precisam ser **≥ quorum do comitê novo**. Assim os membros que já estão assinando conseguem, sozinhos, finalizar blocos depois da ativação, mesmo que os membros novos não apareçam. Sem essa regra, ativar um comitê que não alcança quorum **para a cadeia de vez**: nenhum comitê consegue assinar o bloco que corrigiria o problema, e a saída seria uma cadeia nova. Com N = 3f+1 e N' = N, isso equivale a no máximo f trocas; adicionar membros conta, porque aumenta o quorum (4 → 5 membros faz o quorum ir de 3 para 4).
+- **Prova de posse:** cada membro **novo** assina `H("qtreexo/committee/pop/v1" || chain_id || committee_hash_novo || p2p_peer_id)` com a chave ML-DSA **e** com a chave libp2p do `PeerId`. Isso impede incluir uma chave que ninguém controla (erro de digitação) e impede registrar o `PeerId` de outra pessoa, que ganharia acesso à allowlist e ao serviço de candidatos.
+
+### 5.4 Troca de chave de emergência
+
+Uma chave **comprometida** segue esse mesmo fluxo (troca 1 de N). Enquanto a troca não ativa, a chave vazada sozinha não decide nada (é uma de N, f < N/3). Com ela, o atacante consegue assinar uma aprovação, que conta como uma só, e votos contraditórios, que a tolerância f absorve. O atraso de ativação (D3) é o tempo de exposição. Como o nó novo já precisa estar sincronizado antes das aprovações (§5.2), o atraso não precisa cobrir o tempo de subir nós.
+
+## 6. Ativação e o motor BFT
+
+- No bloco `activation_height`, todos os nós passam a validar com a nova época. A troca acontece **entre alturas**, nunca no meio de uma rodada: o `BftEngine` recebe o comitê junto com a altura (`committee_at(h)`).
+- `proposer_for` passa a usar o comitê de h; a rotação de proponentes recomeça na nova composição.
+- **Índice do validador dinâmico:** `--validator-index` sai. O nó descobre o próprio índice procurando a chave pública do keystore no comitê de h:
+  - se não encontra, atua como observador (valida, mas não vota);
+  - um validador que entrou passa a votar sozinho na altura de ativação;
+  - um que saiu para de votar sozinho.
+- Votos e evidências de equivocação de uma altura são verificados contra o comitê **daquela altura**. Uma evidência da época anterior continua verificável porque carrega a altura.
+- **Horizonte de comitê conhecido:** como todo update ativa no mínimo `ACTIVATION_DELAY` blocos depois de incluído, um nó na altura h conhece com certeza o comitê de qualquer altura ≤ h + `ACTIVATION_DELAY`. Mensagens BFT de alturas além disso não podem ser julgadas e são **ignoradas, não rejeitadas** (§9).
+
+## 7. Armazenamento e sincronização
+
+- A chave única `META_KEY_COMMITTEE` vira a tabela redb `committees` (`epoch → CommitteeEpoch`), com índice por `activation_height`.
+- **Cache em memória:** a época vigente e a pendente ficam em memória no `NodeActor`, no motor BFT e no loop P2P. Nenhuma verificação de voto ou bloco no caminho quente lê o redb; a tabela só é consultada para alturas antigas (provas, API).
+- Gravar uma época faz parte da **mesma transação ACID do bloco** que a contém. O `UndoData` do bloco registra a época criada, para o rollback numa reorganização. Com finalidade BFT imediata isso é raro, mas o caminho de reorg existe e precisa ficar consistente.
+- **Nó novo:** começa com a época 0 da gênese e aplica as mudanças à medida que valida os blocos. Não precisa confiar em ninguém para saber o comitê atual, **desde que** confira a cadeia contra as âncoras L1 ou um checkpoint confiável (§14.2). Sem isso, chaves aposentadas poderiam forjar um histórico alternativo.
+- **Sync rápido (futuro):** um checkpoint pode trazer a época vigente, junto com a cadeia de `committee_hash` desde a gênese, cada passo assinado pelo comitê anterior.
+- Uma nova API `GET /committee` (e `/committee/{height}`), com o equivalente gRPC, mostra a época vigente, a pendente e o histórico.
+
+## 8. Provas de Peg-Out
+
+- `PegOutBurnProof` passa a carregar a `CommitteeEpoch` que assinou o bloco, cerca de N × 2 KB, o que mantém a prova autossuficiente.
+- `verify()` confere:
+  1. `H(epoch) == block_header.committee_hash`;
+  2. o quorum dos votos contra essa época.
+- Para quem paga na L1 confiar que aquela época é legítima, a prova pode incluir a **cadeia de épocas** desde uma época que quem verifica já conhece. Cada passo é um `CommitteeUpdate` com as aprovações do comitê anterior (§5.2), conferíveis sem o bloco inteiro.
+- O tamanho da prova cresce com o número de rotações: cerca de N × 1,9 KB de chaves mais quorum × 3,3 KB de aprovações por passo, uns 18 KB com N = 4. Quem paga deve fixar uma época recente já ancorada, em vez de partir sempre da gênese.
+- **O bloco da prova precisa estar ancorado** (`QTRX`/`QTRZ`), ou ser ancestral de um bloco ancorado, e quem paga confere a âncora no Bitcoin. Só a cadeia de épocas não basta contra chaves aposentadas (§14.2).
+
+## 9. Camada de rede
+
+Hoje a rede recebe listas fixas na inicialização (`bft_committee`, `allowed_peers`, `block_builder_clients`). Proposta:
+- o `NodeActor` emite `NodeEvent::CommitteeChanged { current, pending }` quando um update é incluído, na ativação e na partida;
+- a verificação BFT antes do repasse usa o comitê **da altura da mensagem** (`committee_at(msg.height)`), com a época pendente já carregada. Mensagens além do horizonte conhecido (§6) recebem `Ignore`. **Sem isso, na troca de época um nó um bloco atrás rejeitaria votos honestos da altura de ativação e penalizaria peers honestos (P4) até a graylist;**
+- o loop P2P atualiza em tempo real:
+  - o comitê usado na verificação BFT antes do repasse;
+  - a allowlist dos validadores: PeerIds do comitê mais os configurados à mão, como o do Bridge;
+  - os builder clients do Bridge;
+  - os *explicit peers* do gossipsub;
+- membros que saíram perdem o acesso, com desconexão, na ativação seguinte;
+- as flags manuais continuam valendo como **acréscimo**, para peers fora do comitê como o Bridge.
+
+Com isso o `PeerId` entra no `CommitteeMember` (§3): sem ele, a allowlist dos validadores, que é por identidade libp2p, não teria como acompanhar o comitê.
+
+## 10. Custódia L1 (o cofre de Peg-In)
+
+Como está hoje: endereço de cofre configurado, chave secp256k1 fora do nó, pagamentos de Peg-Out feitos fora do nó. Trocar o comitê da L2 não move nada na L1.
+
+**O endereço do cofre já afeta o consenso hoje:** cada nó confere os Peg-Ins de um bloco contra o próprio `--l1-vault-address` (`verify_block_pegin_outputs` → `verify_pegin_output` → `scan_vault_pegins`). Dois nós com cofres diferentes discordam sobre a validade do mesmo bloco. Qualquer troca de cofre precisa, portanto, ser **on-chain** e não uma flag por nó.
+
+**Opção A (recomendada agora): custódia separada, cofres registrados na cadeia**
+- A lista de cofres vai para a gênese e para um `VaultUpdate` com o mesmo mecanismo de aprovações (§5.2): `endereço, altura_inicial, altura_final`. O observador de Peg-In reconhece depósitos no cofre antigo durante uma janela de transição e depois só no novo; `--l1-vault-address` deixa de ser fonte de verdade.
+- Depósitos que chegam ao cofre antigo depois da janela ficam sob a chave antiga: é preciso um procedimento de devolução documentado, e o nó emite um alerta.
+- A migração de fundos (transação que move os UTXOs do cofre antigo para o novo) continua sendo um procedimento dos detentores da chave L1, agora documentado e com suporte do nó:
+  - listagem dos UTXOs a migrar;
+  - aviso se chegar depósito no cofre antigo fora da janela.
+- O Forced Exit continua funcionando: cada cofre tem seu próprio script de saída por timelock.
+
+**Opção B (futuro): custódia por limiar amarrada ao comitê**
+- Cada membro também tem uma chave secp256k1, e o cofre é um agregado t-de-n (FROST/MuSig2) do comitê. A rotação do comitê dispara a migração do cofre para o novo agregado.
+- É um projeto grande: geração distribuída de chaves, cerimônia de nonces, sweep automático e falhas parciais. Além disso a criptografia é **clássica** (secp256k1), não pós-quântica, porque o Bitcoin ainda não tem assinaturas PQ.
+
+Decisão D4.
+
+## 11. Ameaças
+
+| Ameaça | Defesa |
+|---|---|
+| Proponente malicioso troca o comitê | o update só é válido com quorum de aprovações assinadas pelo comitê atual (§5.2) |
+| Minoria corrompida toma o comitê | no máximo f trocas por época, mais o atraso de ativação; tomar o comitê exige várias épocas seguidas com aprovação da maioria honesta |
+| Chave ML-DSA vazada | troca de chave 1 de N pelo fluxo normal; até a ativação, a chave vazada é uma de N < N/3 |
+| Chave nova que ninguém controla (erro) derruba a tolerância | prova de posse obrigatória para membros novos (§5.3) |
+| Nós divergem sobre o comitê vigente | regra determinista (época de maior `activation_height` ≤ h), aplicada só pela cadeia; troca entre alturas; `committee_hash` no cabeçalho detecta divergência no primeiro bloco |
+| Voto ou prova reaproveitados com outro comitê | `committee_hash` coberto pelo `vote_digest` (§4) |
+| Ataque de longo alcance: chaves aposentadas assinam uma cadeia alternativa | sync e provas de Peg-Out conferidos contra âncoras L1 ou checkpoints (§14.2); operadores destroem chaves aposentadas |
+| Voto nil reaproveitado de outra rede ou época para forjar equivocação | `chain_id` e `committee_hash` em todos os digests BFT (§14.1) |
+| Update que ativa um comitê sem quorum para a cadeia | regra de continuidade com liveness (§5.3) |
+| `PeerId` de terceiro registrado num membro | prova de posse também com a chave libp2p (§5.3) |
+| Votos honestos rejeitados na troca de época, peers honestos na graylist | verificação por `committee_at(altura)` + `Ignore` além do horizonte (§6, §9) |
+| Nós com cofres L1 diferentes discordam | cofres registrados na cadeia (§10) |
+| Cofre L1 antigo continua recebendo depósitos depois da migração | janela de validade por endereço e alerta (§10 A) |
+
+## 12. Fases de implementação
+
+| Fase | Conteúdo | Testes |
+|---|---|---|
+| R0 | Correções que valem já, independentes da rotação (§14.1, §14.3): `chain_id` no cabeçalho e em todos os digests BFT; bloco com exatamente `quorum_threshold` votos | voto nil de outra rede rejeitado; bloco com votos a mais rejeitado; tamanho do bloco reduzido |
+| R1 | `CommitteeEpoch`/`CommitteeMember`, tabela `committees` com cache, `committee_at(h)`, `committee_hash` no cabeçalho e nos digests, `MAX_COMMITTEE_SIZE`, gênese com PeerIds e cofres, `PegOutBurnProof` com a época; ainda sem updates (cadeia nova) | blocos assinados por outro comitê são rejeitados; prova de Peg-Out com época errada falha; teste de ida e volta da gênese |
+| R2 | `CommitteeUpdate` com aprovações assinadas (`qtreexo committee propose/approve`), regras §5.3, ativação com atraso, índice de validador dinâmico | troca de chave 1 de 4 em rede de 4 nós em processo; update sem quorum de aprovações, expirado ou de outra época rejeitado; update que deixaria o comitê sem quorum rejeitado; prova de posse inválida (ML-DSA ou libp2p) rejeitada; validador que sai para de votar e o que entra começa |
+| R3 | `NodeEvent::CommitteeChanged` e rede acompanhando o comitê (verificação BFT por altura, horizonte, allowlist, builder clients, explicit peers) | membro removido perde a allowlist e é desconectado; membro novo é aceito sem reiniciar; **votos da altura de ativação vindos de um peer um bloco à frente não penalizam ninguém** |
+| R4 | API `/committee`, cadeia de épocas na prova de Peg-Out, rollback no `UndoData` | reorg desfaz a época; prova com cadeia de épocas verificável a partir da gênese |
+| R5 | Cofres L1 na cadeia (`VaultUpdate`) com janelas de validade e ferramentas de migração (§10 A) | depósito no cofre antigo dentro e fora da janela; nós sem `--l1-vault-address` concordam com os demais; smoke L1 com troca de cofre |
+| R6 | Sync e provas conferidos contra âncoras L1 ou checkpoints (§14.2) | cadeia alternativa assinada por chaves aposentadas rejeitada por um nó novo |
+| Testnet | `smoke.sh --rotate`: troca a chave de um validador com a rede no ar | consenso contínuo durante a troca e na ativação |
+
+## 13. Decisões em aberto
+
+| # | Decisão | Proposta |
+|---|---|---|
+| D1 | Autorização | aprovações assinadas com a chave de consenso, quorum do comitê atual, registradas no bloco (§5.2) |
+| D2 | Trocas por update | membros que permanecem ≥ quorum do comitê novo (no máximo f trocas com N fixo) |
+| D3 | `ACTIVATION_DELAY` | 64 blocos, cerca de 1 min com 1 bloco/s; o nó novo já está sincronizado antes das aprovações |
+| D4 | Custódia L1 | opção A agora; B como item futuro do ROADMAP |
+| D5 | Compatibilidade | cadeia nova (mudança de formato do cabeçalho), aceitável antes de produção |
+| D6 | Gênese | arquivo de gênese (`genesis.json`: chain id, comitê com PeerIds, cofres L1, parâmetros) em vez de `--committee-pk` e `--l1-vault-address` |
+| D7 | `MAX_COMMITTEE_SIZE` | 32 (§14.3) |
+| D8 | R0 antes da rotação | sim: as correções de §14.1 e §14.3 valem para a cadeia atual |
+
+## 14. Revisão de segurança e performance
+
+Revisão da primeira versão deste desenho, conferida contra o código. As correções já estão incorporadas nas seções acima; aqui ficam o problema, a gravidade e onde foi tratado.
+
+### 14.1 Falhas de segurança
+
+| # | Achado | Gravidade | Tratamento |
+|---|---|---|---|
+| S1 | **Já existe hoje:** os digests BFT não têm `chain_id` nem comitê. `bft_prevote(h, r, None)` e `bft_precommit_nil(h, r)` (`crypto.rs`) são idênticos em qualquer rede e época. Um voto nil da testnet, de um operador que reusa a chave, pode ser reaproveitado na mainnet na mesma `(altura, rodada)`; somado a um voto real, vira uma "equivocação" forjada contra um validador honesto. O `BlockHeader` também não tem `chain_id` | alta (forja de evidência), pré-existente | R0: `chain_id` no cabeçalho e em todos os digests BFT; R1: `committee_hash` também |
+| S2 | Autorização pelos votos do bloco: rodadas derrubadas por proponentes com update ainda sem maioria (liveness), sem registro auditável de quem aprovou, e uma "aprovação local" via API transformaria o token REST em credencial de consenso | média | §5.2: aprovações assinadas com a chave de consenso, registradas no bloco |
+| S3 | A regra "no máximo f trocas" não garantia liveness quando o comitê cresce: adicionar membros aumenta o quorum, e um comitê novo sem quorum disponível **para a cadeia de vez** | alta (parada permanente) | §5.3: membros que permanecem ≥ quorum do comitê novo; nó novo sincronizado antes das aprovações |
+| S4 | Prova de posse não amarrava o `PeerId`: um membro poderia registrar o `PeerId` de terceiros e dar a eles acesso à allowlist e aos candidatos do Bridge | baixa | §5.3: prova de posse também com a chave libp2p |
+| S5 | Aprovações sem validade nem época de origem: um update aprovado e esquecido poderia ser incluído muito depois, ou numa época posterior | média | §5.2: `valid_until_height` e `parent_committee_hash` no digest |
+| S6 | Na troca de época, um nó um bloco atrás verificaria votos da altura de ativação com o comitê antigo e os **rejeitaria**; com a pontuação P4 que já está ativa, peers honestos iriam para a graylist exatamente na troca | alta (partição na troca) | §6 e §9: verificação por `committee_at(altura)`, horizonte de `ACTIVATION_DELAY` e `Ignore` além dele |
+| S7 | **Ataque de longo alcance:** chaves aposentadas não têm mais nada a perder e podem assinar um histórico alternativo a partir de uma altura antiga. O desenho citava as âncoras L1 como defesa, mas **hoje o sync não confere as âncoras**, e uma prova de Peg-Out com cadeia de épocas forjada enganaria quem paga na L1 | alta | §7 e §8: sync e provas conferidos contra âncoras ou checkpoints (fase R6); bloco da prova de Peg-Out precisa estar ancorado. Limite: a âncora é publicada por uma única chave L1 do Bridge, então a confiança nela é a confiança nessa chave |
+| S8 | **Já existe hoje:** o cofre L1 afeta o consenso (cada nó confere Peg-Ins contra o próprio `--l1-vault-address`), mas é configurado por flag em cada nó. Na opção A original, a janela de cofres também seria por flag, o que dividiria a rede numa troca mal coordenada | alta, pré-existente | §10: cofres na gênese e em `VaultUpdate` com aprovações |
+| S9 | Depósitos no cofre antigo depois da janela ficam presos sob a chave antiga | média (fundos de usuário) | §10: alerta e procedimento de devolução |
+
+### 14.2 Requisito que a rotação torna obrigatório
+
+Hoje um nó novo aceita qualquer cadeia que tenha quorum do comitê da gênese, e isso é seguro enquanto as chaves da gênese são as chaves ativas. Com rotação, chaves que saíram continuam podendo assinar alturas antigas. Por isso, **conferir a cadeia contra âncoras L1 (ou checkpoints assinados e distribuídos com o software) passa a ser obrigatório** no sync e na verificação de provas de Peg-Out (fase R6).
+
+### 14.3 Gargalos de performance
+
+| # | Achado | Impacto | Tratamento |
+|---|---|---|---|
+| P1 | O bloco leva **todos** os precommits coletados para o bloco (`bft.rs`: filtra só por `block_hash`), não só o quorum. Assinatura ML-DSA-65 = 3.309 bytes | com N = 4, 4 votos = 13,2 KB por bloco em vez de 9,9 KB (+33%) | R0: exatamente `quorum_threshold` votos, os de menor índice, de forma determinista |
+| P2 | O custo das assinaturas cresce com o quorum e domina o tamanho dos blocos vazios. A 1 bloco/s, só de votos: N = 4 (q = 3) ≈ 0,86 GB/dia; N = 7 (q = 5) ≈ 1,4 GB/dia; N = 21 (q = 15) ≈ 4,3 GB/dia; N = 100 (q = 67) ≈ 19 GB/dia. O `CompactBlock` repete os votos, então o gossip paga o mesmo | disco, banda e sync crescem linearmente com N | `MAX_COMMITTEE_SIZE = 32` (D7). Mais adiante: podar votos de blocos antigos já ancorados, já que a âncora L1 passa a ser a prova, ou reduzir a frequência de blocos sem transações |
+| P3 | Verificação: quorum verificações ML-DSA por bloco (em paralelo com rayon) mais uma verificação por mensagem BFT no gossip, em cada salto | baixo: ML-DSA-65 verifica em ~0,1 ms; com N = 32, cerca de 22 verificações por bloco | só exige o cache em memória (P4) |
+| P4 | `committee_at(h)` no caminho quente (cada voto no gossip, cada bloco) não pode ler o redb | latência no loop P2P e no ator | §7: época vigente e pendente em memória; redb só para alturas antigas |
+| P5 | A prova de Peg-Out cresce com o número de rotações desde a época de referência (cerca de 18 KB por passo com N = 4; cerca de 200 KB com N = 32) | provas grandes para quem parte da gênese | §8: quem paga fixa uma época recente já ancorada |
+| P6 | O bloco com update carrega N' chaves (1,9 KB cada), quorum aprovações e até f provas de posse | com N' = 32: cerca de 62 KB + 22 × 3,3 KB + provas de posse ≈ 150 KB, raro e bem abaixo do limite de 4 MiB | nenhum, só o limite de tamanho do comitê |
