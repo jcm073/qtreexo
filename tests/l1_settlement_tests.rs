@@ -224,6 +224,7 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
     );
     let mut bad_block = Block {
         header: BlockHeader {
+            chain_id: DEFAULT_CHAIN_ID,
             height: 2,
             prev_block_hash: pkg1.block.hash(),
             merkle_root: compute_merkle_root(std::slice::from_ref(&bad_cb)).expect("mr"),
@@ -405,6 +406,7 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     let merkle_root = compute_merkle_root(&txs).expect("merkle root");
     let mut block = Block {
         header: BlockHeader {
+            chain_id: DEFAULT_CHAIN_ID,
             height: 2,
             prev_block_hash: [0x99; 32],
             merkle_root,

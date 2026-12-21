@@ -561,7 +561,15 @@ async fn forged_bft_votes_are_dropped_and_graylist_the_sender() {
     let committee = CommitteeConfig::bft(seeds.iter().map(|s| s.public_key()).collect()).unwrap();
     let line = ScoreLine::start("bft_score", Some(committee)).await;
 
-    let valid = BftVote::sign(7, 0, VoteKind::Prevote, 1, None, &seeds[1]);
+    let valid = BftVote::sign(
+        DEFAULT_CHAIN_ID,
+        7,
+        0,
+        VoteKind::Prevote,
+        1,
+        None,
+        &seeds[1],
+    );
     line.publish_from_attacker(
         TOPIC_BFT,
         WireMessage::Bft(Box::new(BftMessage::Vote(Box::new(valid)))),
@@ -580,7 +588,15 @@ async fn forged_bft_votes_are_dropped_and_graylist_the_sender() {
     // Claims to be validator 2 but is signed with a key outside the committee.
     let outsider = MlDsaSecretSeed::from_bytes(&[9; 32]).unwrap();
     for height in 0..3u64 {
-        let forged = BftVote::sign(100 + height, 0, VoteKind::Prevote, 2, None, &outsider);
+        let forged = BftVote::sign(
+            DEFAULT_CHAIN_ID,
+            100 + height,
+            0,
+            VoteKind::Prevote,
+            2,
+            None,
+            &outsider,
+        );
         line.publish_from_attacker(
             TOPIC_BFT,
             WireMessage::Bft(Box::new(BftMessage::Vote(Box::new(forged)))),

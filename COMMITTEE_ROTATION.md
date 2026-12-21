@@ -227,7 +227,7 @@ Decisão D4.
 
 | Fase | Conteúdo | Testes |
 |---|---|---|
-| R0 | Correções que valem já, independentes da rotação (§14.1, §14.3): `chain_id` no cabeçalho e em todos os digests BFT; bloco com exatamente `quorum_threshold` votos | voto nil de outra rede rejeitado; bloco com votos a mais rejeitado; tamanho do bloco reduzido |
+| R0 ✅ | Correções que valem já, independentes da rotação (§14.1, §14.3): `chain_id` no cabeçalho e em todos os digests BFT; bloco com exatamente `quorum_threshold` votos | voto nil de outra rede rejeitado; bloco com votos a mais rejeitado; tamanho do bloco reduzido |
 | R1 | `CommitteeEpoch`/`CommitteeMember`, tabela `committees` com cache, `committee_at(h)`, `committee_hash` no cabeçalho e nos digests, `MAX_COMMITTEE_SIZE`, gênese com PeerIds e cofres, `PegOutBurnProof` com a época; ainda sem updates (cadeia nova) | blocos assinados por outro comitê são rejeitados; prova de Peg-Out com época errada falha; teste de ida e volta da gênese |
 | R2 | `CommitteeUpdate` com aprovações assinadas (`qtreexo committee propose/approve`), regras §5.3, ativação com atraso, índice de validador dinâmico | troca de chave 1 de 4 em rede de 4 nós em processo; update sem quorum de aprovações, expirado ou de outra época rejeitado; update que deixaria o comitê sem quorum rejeitado; prova de posse inválida (ML-DSA ou libp2p) rejeitada; validador que sai para de votar e o que entra começa |
 | R3 | `NodeEvent::CommitteeChanged` e rede acompanhando o comitê (verificação BFT por altura, horizonte, allowlist, builder clients, explicit peers) | membro removido perde a allowlist e é desconectado; membro novo é aceito sem reiniciar; **votos da altura de ativação vindos de um peer um bloco à frente não penalizam ninguém** |
@@ -257,7 +257,7 @@ Revisão da primeira versão deste desenho, conferida contra o código. As corre
 
 | # | Achado | Gravidade | Tratamento |
 |---|---|---|---|
-| S1 | **Já existe hoje:** os digests BFT não têm `chain_id` nem comitê. `bft_prevote(h, r, None)` e `bft_precommit_nil(h, r)` (`crypto.rs`) são idênticos em qualquer rede e época. Um voto nil da testnet, de um operador que reusa a chave, pode ser reaproveitado na mainnet na mesma `(altura, rodada)`; somado a um voto real, vira uma "equivocação" forjada contra um validador honesto. O `BlockHeader` também não tem `chain_id` | alta (forja de evidência), pré-existente | R0: `chain_id` no cabeçalho e em todos os digests BFT; R1: `committee_hash` também |
+| S1 | **Já existe hoje:** os digests BFT não têm `chain_id` nem comitê. `bft_prevote(h, r, None)` e `bft_precommit_nil(h, r)` (`crypto.rs`) são idênticos em qualquer rede e época. Um voto nil da testnet, de um operador que reusa a chave, pode ser reaproveitado na mainnet na mesma `(altura, rodada)`; somado a um voto real, vira uma "equivocação" forjada contra um validador honesto. O `BlockHeader` também não tem `chain_id` | alta (forja de evidência), pré-existente | ✅ R0: `chain_id` no cabeçalho e em todos os digests BFT (contextos `blockchain v2`); R1: `committee_hash` também |
 | S2 | Autorização pelos votos do bloco: rodadas derrubadas por proponentes com update ainda sem maioria (liveness), sem registro auditável de quem aprovou, e uma "aprovação local" via API transformaria o token REST em credencial de consenso | média | §5.2: aprovações assinadas com a chave de consenso, registradas no bloco |
 | S3 | A regra "no máximo f trocas" não garantia liveness quando o comitê cresce: adicionar membros aumenta o quorum, e um comitê novo sem quorum disponível **para a cadeia de vez** | alta (parada permanente) | §5.3: membros que permanecem ≥ quorum do comitê novo; nó novo sincronizado antes das aprovações |
 | S4 | Prova de posse não amarrava o `PeerId`: um membro poderia registrar o `PeerId` de terceiros e dar a eles acesso à allowlist e aos candidatos do Bridge | baixa | §5.3: prova de posse também com a chave libp2p |
@@ -275,9 +275,22 @@ Hoje um nó novo aceita qualquer cadeia que tenha quorum do comitê da gênese, 
 
 | # | Achado | Impacto | Tratamento |
 |---|---|---|---|
-| P1 | O bloco leva **todos** os precommits coletados para o bloco (`bft.rs`: filtra só por `block_hash`), não só o quorum. Assinatura ML-DSA-65 = 3.309 bytes | com N = 4, 4 votos = 13,2 KB por bloco em vez de 9,9 KB (+33%) | R0: exatamente `quorum_threshold` votos, os de menor índice, de forma determinista |
+| P1 | O bloco leva **todos** os precommits coletados para o bloco (`bft.rs`: filtra só por `block_hash`), não só o quorum. Assinatura ML-DSA-65 = 3.309 bytes | com N = 4, 4 votos = 13,2 KB por bloco em vez de 9,9 KB (+33%) | ✅ R0: exatamente `quorum_threshold` votos, os de menor índice, de forma determinista; bloco com votos a mais é rejeitado (`ExcessCommitteeVotes`) |
 | P2 | O custo das assinaturas cresce com o quorum e domina o tamanho dos blocos vazios. A 1 bloco/s, só de votos: N = 4 (q = 3) ≈ 0,86 GB/dia; N = 7 (q = 5) ≈ 1,4 GB/dia; N = 21 (q = 15) ≈ 4,3 GB/dia; N = 100 (q = 67) ≈ 19 GB/dia. O `CompactBlock` repete os votos, então o gossip paga o mesmo | disco, banda e sync crescem linearmente com N | `MAX_COMMITTEE_SIZE = 32` (D7). Mais adiante: podar votos de blocos antigos já ancorados, já que a âncora L1 passa a ser a prova, ou reduzir a frequência de blocos sem transações |
 | P3 | Verificação: quorum verificações ML-DSA por bloco (em paralelo com rayon) mais uma verificação por mensagem BFT no gossip, em cada salto | baixo: ML-DSA-65 verifica em ~0,1 ms; com N = 32, cerca de 22 verificações por bloco | só exige o cache em memória (P4) |
 | P4 | `committee_at(h)` no caminho quente (cada voto no gossip, cada bloco) não pode ler o redb | latência no loop P2P e no ator | §7: época vigente e pendente em memória; redb só para alturas antigas |
 | P5 | A prova de Peg-Out cresce com o número de rotações desde a época de referência (cerca de 18 KB por passo com N = 4; cerca de 200 KB com N = 32) | provas grandes para quem parte da gênese | §8: quem paga fixa uma época recente já ancorada |
 | P6 | O bloco com update carrega N' chaves (1,9 KB cada), quorum aprovações e até f provas de posse | com N' = 32: cerca de 62 KB + 22 × 3,3 KB + provas de posse ≈ 150 KB, raro e bem abaixo do limite de 4 MiB | nenhum, só o limite de tamanho do comitê |
+
+### 14.4 R0 implementada
+
+| Mudança | Onde | Teste |
+|---|---|---|
+| `BlockHeader.chain_id`, coberto pelo hash do cabeçalho (e portanto por todo voto de bloco); bloco com chain id diferente é rejeitado (`InvalidChainId`) | `model.rs`, `state.rs::validate_block_stateless` | `blocks_carry_exactly_a_quorum_and_are_chain_scoped`: bloco de outra rede e bloco só com o cabeçalho trocado são rejeitados |
+| `chain_id` em `bft_proposal`, `bft_prevote` e `bft_precommit_nil`; contextos BLAKE3 passam a `blockchain v2`; `BftProposal::verify` também confere o chain id do bloco proposto | `crypto.rs`, `bft.rs` | `bft_votes_and_proposals_are_chain_scoped`: votos nil de outra rede não verificam, a evidência de equivocação forjada com um voto de outra rede é rejeitada, e uma proposta de bloco de outra rede é recusada |
+| `BftEngine::new`, `BftDriverConfig::new`, `sign`/`verify` recebem o chain id **explicitamente**, sem valor padrão | `bft.rs`, `bft_driver.rs`, `p2p_network.rs`, `main.rs` | compilação |
+| Commit com exatamente `quorum_threshold` votos (menores índices); `ExcessCommitteeVotes` na validação (e conta como culpa do remetente no gossip); `mine` com votantes também corta no quorum | `bft.rs`, `state.rs`, `node_actor.rs` | `late_committing_engine_keeps_exactly_a_quorum_of_votes`: nó que recebe os 4 precommits antes de validar a proposta commita com os votos 0, 1, 2 |
+
+Os testes foram conferidos por mutação: sem o corte no quorum, e sem a checagem do chain id do cabeçalho, os testes correspondentes falham.
+
+**Cadeia nova:** o formato do cabeçalho e os digests mudaram, então blocos e votos anteriores não são mais válidos. Bancos de testnet existentes precisam ser recriados.

@@ -992,7 +992,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
                 let seed = load_ml_dsa_seed(validator_wallet, validator_password, validator_sk)?
                     .ok_or("provide --validator-wallet + --validator-password or --validator-sk")?;
-                let mut bft_cfg = BftDriverConfig::new(committee, Some((val_idx, seed)));
+                let mut bft_cfg = BftDriverConfig::new(chain_id, committee, Some((val_idx, seed)));
                 bft_cfg.propose_interval_ms = block_interval_ms;
                 bft_cfg.base_timeout_ms = bft_timeout_ms;
                 bft_cfg.block_builder_timeout_ms = block_builder_timeout_ms;

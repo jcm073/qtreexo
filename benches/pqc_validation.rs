@@ -145,6 +145,7 @@ fn build_stateless_block_fixture(
     let utreexo_root_hash = compute_stump_hash(&next_stump).map_err(bench_error)?;
     let mut block = Block {
         header: BlockHeader {
+            chain_id: DEFAULT_CHAIN_ID,
             height: 2,
             prev_block_hash: prev_tip.tip_hash,
             merkle_root,

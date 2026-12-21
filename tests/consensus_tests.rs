@@ -207,6 +207,88 @@ fn bft_committee_quorum_4_validators_and_fault_rejection() {
     assert_eq!(transition.new_tip.height, 1);
 }
 
+/// R0 of COMMITTEE_ROTATION.md: blocks carry exactly a quorum of votes and are bound to their
+/// chain id, so neither blocks nor votes can be replayed across networks.
+#[test]
+fn blocks_carry_exactly_a_quorum_and_are_chain_scoped() {
+    let seeds = test_seeds();
+    let pks = test_pks();
+    let committee = CommitteeConfig::bft(pks[0..4].to_vec()).unwrap();
+    let stump = Stump::new();
+    let tip = ChainTip::default();
+    let build = |chain_id: u32| {
+        let cb = Transaction::coinbase(
+            chain_id,
+            1,
+            vec![TxOut::standard(5_000, pks[4].to_pubkey_hash())],
+        );
+        StumpValidator::build_candidate_block(
+            &stump,
+            &tip,
+            chain_id,
+            100,
+            vec![cb],
+            &[],
+            &Proof::default(),
+            [0u8; 32],
+            1_000,
+        )
+        .unwrap()
+    };
+    let validate = |block: &Block, chain_id: u32| {
+        StumpValidator::validate_block_stateless(
+            &stump,
+            &tip,
+            &committee,
+            chain_id,
+            100,
+            block,
+            &[],
+            &Proof::default(),
+        )
+    };
+
+    // All 4 votes: one more than the quorum of 3.
+    let mut all_votes = build(DEFAULT_CHAIN_ID);
+    for (i, seed) in seeds.iter().take(4).enumerate() {
+        all_votes.add_validator_vote(i as u16, seed);
+    }
+    assert!(matches!(
+        validate(&all_votes, DEFAULT_CHAIN_ID),
+        Err(DomainError::ExcessCommitteeVotes { actual: 4, max: 3 })
+    ));
+    all_votes.committee_votes.truncate(3);
+    validate(&all_votes, DEFAULT_CHAIN_ID).expect("exactly a quorum is valid");
+
+    // The header chain id is part of the hash: a valid block of another network is rejected,
+    // and the same committee's votes for it say nothing about this network's blocks.
+    let other_chain = 0x5154_5354;
+    let mut foreign = build(other_chain);
+    for (i, seed) in seeds.iter().take(3).enumerate() {
+        foreign.add_validator_vote(i as u16, seed);
+    }
+    validate(&foreign, other_chain).expect("valid on its own network");
+    assert!(matches!(
+        validate(&foreign, DEFAULT_CHAIN_ID),
+        Err(DomainError::InvalidChainId { .. })
+    ));
+    assert_ne!(foreign.hash(), all_votes.hash());
+
+    // Only the header chain id differs (transactions are this network's): still rejected.
+    let mut relabeled = build(DEFAULT_CHAIN_ID);
+    relabeled.header.chain_id = other_chain;
+    for (i, seed) in seeds.iter().take(3).enumerate() {
+        relabeled.add_validator_vote(i as u16, seed);
+    }
+    assert!(matches!(
+        validate(&relabeled, DEFAULT_CHAIN_ID),
+        Err(DomainError::InvalidChainId {
+            expected: DEFAULT_CHAIN_ID,
+            actual: 0x5154_5354
+        })
+    ));
+}
+
 #[test]
 fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
     let seeds = test_seeds();
@@ -334,6 +416,7 @@ fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
 
     // L1 anchor height regression in Block 2 fails!
     let regressed_header = BlockHeader {
+        chain_id: DEFAULT_CHAIN_ID,
         height: 2,
         prev_block_hash: t1.new_tip.tip_hash,
         merkle_root: [0u8; 32],
@@ -467,6 +550,7 @@ fn consensus_resource_bounds_enforced() {
     let dummy_tx = Transaction::coinbase(DEFAULT_CHAIN_ID, 1, vec![TxOut::standard(10, h)]);
     let oversized_block = Block {
         header: BlockHeader {
+            chain_id: DEFAULT_CHAIN_ID,
             height: 1,
             prev_block_hash: [0u8; 32],
             merkle_root: [0u8; 32],

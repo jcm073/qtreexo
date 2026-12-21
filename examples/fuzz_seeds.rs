@@ -69,6 +69,7 @@ fn sample_package(tx_count: usize) -> Result<(BlockPackage, Vec<Transaction>), B
     let pkg = BlockPackage {
         block: Block {
             header: BlockHeader {
+                chain_id: DEFAULT_CHAIN_ID,
                 height: 2,
                 prev_block_hash: [0x11; 32],
                 merkle_root,
@@ -124,9 +125,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let compact = CompactBlock::from_package(&pkg)?;
     let block_hash = pkg.block.hash();
     let v0 = seed_from(0x01)?;
-    let vote = |kind, bh: Option<[u8; 32]>| BftVote::sign(2, 0, kind, 0, bh, &v0);
+    let vote = |kind, bh: Option<[u8; 32]>| BftVote::sign(DEFAULT_CHAIN_ID, 2, 0, kind, 0, bh, &v0);
     let prevote = vote(VoteKind::Prevote, Some(block_hash));
-    let proposal = BftProposal::sign(2, 0, 0, None, pkg.clone(), &v0);
+    let proposal = BftProposal::sign(DEFAULT_CHAIN_ID, 2, 0, 0, None, pkg.clone(), &v0);
     let equivocation = EquivocationEvidence {
         height: 2,
         round: 0,

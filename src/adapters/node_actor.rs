@@ -2227,6 +2227,13 @@ impl NodeActor {
         }
         let mut package =
             self.build_candidate_package(reward_to, extra_txs, anchor_txid, max_txs)?;
+        // Blocks carry exactly a quorum of votes (lowest indices first).
+        let mut voters: Vec<&(u16, MlDsaSecretSeed)> = voters.iter().collect();
+        voters.sort_by_key(|(idx, _)| *idx);
+        voters.dedup_by_key(|(idx, _)| *idx);
+        if self.committee.is_enforced() {
+            voters.truncate(self.committee.quorum_threshold);
+        }
         for (validator_index, seed) in voters {
             package.block.add_validator_vote(*validator_index, seed);
         }

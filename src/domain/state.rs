@@ -120,6 +120,13 @@ impl StumpValidator {
                 required: committee.quorum_threshold,
             });
         }
+        // Exactly a quorum: more signatures add no safety, only ~3.3 KB each to every block.
+        if block.committee_votes.len() > committee.quorum_threshold {
+            return Err(DomainError::ExcessCommitteeVotes {
+                actual: block.committee_votes.len(),
+                max: committee.quorum_threshold,
+            });
+        }
 
         // O(1) duplicate validator detection via bitset.
         let mut seen = vec![false; n];
@@ -298,6 +305,12 @@ impl StumpValidator {
         spent_utxos: &[SpentUtxo],
         proof: &Proof<BitcoinNodeHash>,
     ) -> Result<ValidatedBlockTransition, DomainError> {
+        if block.header.chain_id != expected_chain_id {
+            return Err(DomainError::InvalidChainId {
+                expected: expected_chain_id,
+                actual: block.header.chain_id,
+            });
+        }
         let expected_height = prev_tip
             .height
             .checked_add(1)
@@ -746,6 +759,7 @@ impl StumpValidator {
         // Dry-run stateless validation with an open committee to compute the exact new stump hash.
         let merkle_root = compute_merkle_root(&transactions)?;
         let placeholder_header = BlockHeader {
+            chain_id: expected_chain_id,
             height: next_height,
             prev_block_hash: prev_tip.tip_hash,
             merkle_root,

@@ -482,6 +482,9 @@ pub struct ValidatorVote {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlockHeader {
+    /// L2 network this block belongs to; covered by the header hash and therefore by every
+    /// committee vote, so votes and blocks cannot be replayed across networks.
+    pub chain_id: u32,
     pub height: u64,
     pub prev_block_hash: Hash256,
     pub merkle_root: Hash256,
@@ -495,14 +498,15 @@ pub struct BlockHeader {
 impl BlockHeader {
     /// Canonical domain-separated BLAKE3 hash of the block header.
     pub fn hash(&self) -> Hash256 {
-        let mut buf = [0u8; 8 + 32 * 4 + 8 + 8];
-        buf[0..8].copy_from_slice(&self.height.to_le_bytes());
-        buf[8..40].copy_from_slice(&self.prev_block_hash);
-        buf[40..72].copy_from_slice(&self.merkle_root);
-        buf[72..104].copy_from_slice(&self.utreexo_root_hash);
-        buf[104..136].copy_from_slice(&self.bitcoin_anchor_txid);
-        buf[136..144].copy_from_slice(&self.l1_anchor_height.to_le_bytes());
-        buf[144..152].copy_from_slice(&self.timestamp.to_le_bytes());
+        let mut buf = [0u8; 4 + 8 + 32 * 4 + 8 + 8];
+        buf[0..4].copy_from_slice(&self.chain_id.to_le_bytes());
+        buf[4..12].copy_from_slice(&self.height.to_le_bytes());
+        buf[12..44].copy_from_slice(&self.prev_block_hash);
+        buf[44..76].copy_from_slice(&self.merkle_root);
+        buf[76..108].copy_from_slice(&self.utreexo_root_hash);
+        buf[108..140].copy_from_slice(&self.bitcoin_anchor_txid);
+        buf[140..148].copy_from_slice(&self.l1_anchor_height.to_le_bytes());
+        buf[148..156].copy_from_slice(&self.timestamp.to_le_bytes());
         hash::block_header(&buf)
     }
 

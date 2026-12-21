@@ -74,6 +74,7 @@ fn build_compact_fixture(tx_count: usize) -> Result<CompactFixture, std::io::Err
     let pkg = BlockPackage {
         block: Block {
             header: BlockHeader {
+                chain_id: DEFAULT_CHAIN_ID,
                 height: 2,
                 prev_block_hash: [0x11; 32],
                 merkle_root,

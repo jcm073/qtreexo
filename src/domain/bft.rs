@@ -39,6 +39,7 @@ pub struct BftProposal {
 
 impl BftProposal {
     pub fn sign(
+        chain_id: u32,
         height: u64,
         round: u32,
         proposer_index: u16,
@@ -47,7 +48,7 @@ impl BftProposal {
         seed: &MlDsaSecretSeed,
     ) -> Self {
         let block_hash = package.block.hash();
-        let digest = hash::bft_proposal(height, round, &block_hash, valid_round);
+        let digest = hash::bft_proposal(chain_id, height, round, &block_hash, valid_round);
         let signature = seed.sign(&digest);
         Self {
             height,
@@ -59,7 +60,13 @@ impl BftProposal {
         }
     }
 
-    pub fn verify(&self, committee: &CommitteeConfig) -> Result<(), DomainError> {
+    pub fn verify(&self, committee: &CommitteeConfig, chain_id: u32) -> Result<(), DomainError> {
+        if self.package.block.header.chain_id != chain_id {
+            return Err(DomainError::InvalidChainId {
+                expected: chain_id,
+                actual: self.package.block.header.chain_id,
+            });
+        }
         let expected = proposer_for(committee, self.height, self.round).ok_or(
             DomainError::InvalidCommitteeConfig("committee has no members"),
         )?;
@@ -82,6 +89,7 @@ impl BftProposal {
             });
         }
         let digest = hash::bft_proposal(
+            chain_id,
             self.height,
             self.round,
             &self.package.block.hash(),
@@ -107,21 +115,24 @@ impl BftVote {
     ///
     /// Crucial invariant: a `Precommit` for `Some(bh)` signs `hash::block_vote(&bh)`
     /// (matching `BlockHeader::vote_digest()`), allowing `2f+1` Precommit signatures
-    /// to assemble directly into `Block.committee_votes` without double-signing.
+    /// to assemble directly into `Block.committee_votes` without double-signing. The block
+    /// hash covers `BlockHeader::chain_id`, so that digest is chain-scoped too.
     pub fn signing_digest(
+        chain_id: u32,
         height: u64,
         round: u32,
         kind: VoteKind,
         block_hash: Option<&Hash256>,
     ) -> Hash256 {
         match (kind, block_hash) {
-            (VoteKind::Prevote, bh) => hash::bft_prevote(height, round, bh),
+            (VoteKind::Prevote, bh) => hash::bft_prevote(chain_id, height, round, bh),
             (VoteKind::Precommit, Some(bh)) => hash::block_vote(bh),
-            (VoteKind::Precommit, None) => hash::bft_precommit_nil(height, round),
+            (VoteKind::Precommit, None) => hash::bft_precommit_nil(chain_id, height, round),
         }
     }
 
     pub fn sign(
+        chain_id: u32,
         height: u64,
         round: u32,
         kind: VoteKind,
@@ -129,7 +140,7 @@ impl BftVote {
         block_hash: Option<Hash256>,
         seed: &MlDsaSecretSeed,
     ) -> Self {
-        let digest = Self::signing_digest(height, round, kind, block_hash.as_ref());
+        let digest = Self::signing_digest(chain_id, height, round, kind, block_hash.as_ref());
         let signature = seed.sign(&digest);
         Self {
             height,
@@ -141,15 +152,20 @@ impl BftVote {
         }
     }
 
-    pub fn verify(&self, committee: &CommitteeConfig) -> Result<(), DomainError> {
+    pub fn verify(&self, committee: &CommitteeConfig, chain_id: u32) -> Result<(), DomainError> {
         let pk = committee.members.get(self.validator_index as usize).ok_or(
             DomainError::InvalidValidatorIndex {
                 index: self.validator_index,
                 committee_size: committee.members.len(),
             },
         )?;
-        let digest =
-            Self::signing_digest(self.height, self.round, self.kind, self.block_hash.as_ref());
+        let digest = Self::signing_digest(
+            chain_id,
+            self.height,
+            self.round,
+            self.kind,
+            self.block_hash.as_ref(),
+        );
         pk.verify(&digest, &self.signature)
             .map_err(|_| DomainError::InvalidValidatorSignature(self.validator_index))
     }
@@ -167,7 +183,7 @@ pub struct EquivocationEvidence {
 }
 
 impl EquivocationEvidence {
-    pub fn verify(&self, committee: &CommitteeConfig) -> Result<(), DomainError> {
+    pub fn verify(&self, committee: &CommitteeConfig, chain_id: u32) -> Result<(), DomainError> {
         if self.vote_a.height != self.height
             || self.vote_b.height != self.height
             || self.vote_a.round != self.round
@@ -180,8 +196,8 @@ impl EquivocationEvidence {
         {
             return Err(DomainError::InvalidValidatorSignature(self.validator_index));
         }
-        self.vote_a.verify(committee)?;
-        self.vote_b.verify(committee)?;
+        self.vote_a.verify(committee, chain_id)?;
+        self.vote_b.verify(committee, chain_id)?;
         Ok(())
     }
 }
@@ -204,6 +220,7 @@ pub enum BftAction {
 
 /// 100% pure, I/O-free Tendermint-style BFT state machine (`Propose -> Prevote -> Precommit`).
 pub struct BftEngine {
+    chain_id: u32,
     committee: CommitteeConfig,
     local_validator: Option<(u16, MlDsaSecretSeed)>,
     height: u64,
@@ -227,11 +244,13 @@ pub struct BftEngine {
 
 impl BftEngine {
     pub fn new(
+        chain_id: u32,
         committee: CommitteeConfig,
         local_validator: Option<(u16, MlDsaSecretSeed)>,
         next_height: u64,
     ) -> Self {
         Self {
+            chain_id,
             committee,
             local_validator,
             height: next_height,
@@ -256,6 +275,11 @@ impl BftEngine {
 
     pub fn committee(&self) -> &CommitteeConfig {
         &self.committee
+    }
+
+    /// L2 chain id scoping every digest this engine signs and verifies.
+    pub fn chain_id(&self) -> u32 {
+        self.chain_id
     }
 
     pub fn height(&self) -> u64 {
@@ -348,7 +372,15 @@ impl BftEngine {
         }
 
         let r = self.round;
-        let proposal = BftProposal::sign(self.height, r, idx, valid_round, pkg_to_propose, &seed);
+        let proposal = BftProposal::sign(
+            self.chain_id,
+            self.height,
+            r,
+            idx,
+            valid_round,
+            pkg_to_propose,
+            &seed,
+        );
         let bh = proposal.package.block.hash();
 
         self.sent_proposal.insert(r);
@@ -368,7 +400,7 @@ impl BftEngine {
         if proposal.height != self.height || self.committed_height == Some(self.height) {
             return actions;
         }
-        if proposal.verify(&self.committee).is_err() {
+        if proposal.verify(&self.committee, self.chain_id).is_err() {
             return actions;
         }
         if self.proposals.contains_key(&proposal.round) {
@@ -446,7 +478,7 @@ impl BftEngine {
         if vote.height != self.height || self.committed_height == Some(self.height) {
             return;
         }
-        if vote.verify(&self.committee).is_err() {
+        if vote.verify(&self.committee, self.chain_id).is_err() {
             return;
         }
 
@@ -572,7 +604,15 @@ impl BftEngine {
         let Some((idx, ref seed)) = self.local_validator else {
             return;
         };
-        let vote = BftVote::sign(self.height, round, VoteKind::Prevote, idx, block_hash, seed);
+        let vote = BftVote::sign(
+            self.chain_id,
+            self.height,
+            round,
+            VoteKind::Prevote,
+            idx,
+            block_hash,
+            seed,
+        );
         actions.push(BftAction::Broadcast(BftMessage::Vote(Box::new(
             vote.clone(),
         ))));
@@ -598,6 +638,7 @@ impl BftEngine {
             return;
         };
         let vote = BftVote::sign(
+            self.chain_id,
             self.height,
             round,
             VoteKind::Precommit,
@@ -682,7 +723,10 @@ impl BftEngine {
                                 signature: v.signature.clone(),
                             })
                             .collect();
+                        // Exactly a quorum, lowest indices first: extra signatures add no
+                        // safety, only ~3.3 KB each to every block (and its CompactBlock).
                         votes.sort_by_key(|v| v.validator_index);
+                        votes.truncate(self.committee.quorum_threshold);
                         pkg.block.committee_votes = votes;
                         self.committed_height = Some(self.height);
                         actions.push(BftAction::CommitBlock(pkg));

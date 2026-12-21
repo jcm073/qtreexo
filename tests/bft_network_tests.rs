@@ -155,7 +155,14 @@ fn bft_engine_quorum_rotation_and_commit_produces_valid_block() {
     assert_eq!(proposer_for(&committee, 2, 0), Some(2));
 
     let mut engines: Vec<BftEngine> = (0u16..4)
-        .map(|i| BftEngine::new(committee.clone(), Some((i, seeds[i as usize].clone())), 1))
+        .map(|i| {
+            BftEngine::new(
+                DEFAULT_CHAIN_ID,
+                committee.clone(),
+                Some((i, seeds[i as usize].clone())),
+                1,
+            )
+        })
         .collect();
 
     let candidate = build_test_candidate(1, &ChainTip::default(), &seeds[1], 1_000);
@@ -170,7 +177,11 @@ fn bft_engine_quorum_rotation_and_commit_produces_valid_block() {
     assert_eq!(commits.len(), 4, "all 4 validators must commit height 1");
     for (_, pkg) in &commits {
         assert_eq!(pkg.block.header.height, 1);
-        assert!(pkg.block.committee_votes.len() >= 3);
+        assert_eq!(
+            pkg.block.committee_votes.len(),
+            3,
+            "exactly the quorum of votes"
+        );
     }
 
     // Advance all engines to height 2 -> proposer rotates to validator 2!
@@ -201,10 +212,30 @@ fn bft_engine_timeout_view_change_and_safety_lock() {
 
     // Only validators 0, 2, 3 are online; validator 1 (proposer for height 1, round 0) is offline!
     let mut engines: Vec<BftEngine> = vec![
-        BftEngine::new(committee.clone(), Some((0, seeds[0].clone())), 1),
-        BftEngine::new(committee.clone(), Some((1, seeds[1].clone())), 1),
-        BftEngine::new(committee.clone(), Some((2, seeds[2].clone())), 1),
-        BftEngine::new(committee.clone(), Some((3, seeds[3].clone())), 1),
+        BftEngine::new(
+            DEFAULT_CHAIN_ID,
+            committee.clone(),
+            Some((0, seeds[0].clone())),
+            1,
+        ),
+        BftEngine::new(
+            DEFAULT_CHAIN_ID,
+            committee.clone(),
+            Some((1, seeds[1].clone())),
+            1,
+        ),
+        BftEngine::new(
+            DEFAULT_CHAIN_ID,
+            committee.clone(),
+            Some((2, seeds[2].clone())),
+            1,
+        ),
+        BftEngine::new(
+            DEFAULT_CHAIN_ID,
+            committee.clone(),
+            Some((3, seeds[3].clone())),
+            1,
+        ),
     ];
 
     // Online validators 0, 2, 3 hit Propose timeout in round 0 -> Nil Prevotes -> Nil Polka -> Nil Precommits -> auto view-change to round 1!
@@ -235,15 +266,29 @@ fn bft_engine_timeout_view_change_and_safety_lock() {
 
     // Safety lock test: if validator 0 locked on block A in round 0, it will refuse to prevote conflicting block B
     // in round 1 if block B has valid_round = None!
-    let mut lock_engine = BftEngine::new(committee.clone(), Some((0, seeds[0].clone())), 1);
+    let mut lock_engine = BftEngine::new(
+        DEFAULT_CHAIN_ID,
+        committee.clone(),
+        Some((0, seeds[0].clone())),
+        1,
+    );
     let pkg_a = build_test_candidate(1, &ChainTip::default(), &seeds[1], 2_000);
     let bh_a = pkg_a.block.hash();
-    let prop_a = blockchain::domain::bft::BftProposal::sign(1, 0, 1, None, pkg_a, &seeds[1]);
+    let prop_a = blockchain::domain::bft::BftProposal::sign(
+        DEFAULT_CHAIN_ID,
+        1,
+        0,
+        1,
+        None,
+        pkg_a,
+        &seeds[1],
+    );
     let _ = lock_engine.on_proposal(prop_a);
     let _ = lock_engine.on_proposal_validated(0, bh_a, true);
     // Feed 3 Prevotes for A in round 0 -> lock_engine locks on A!
     for v_idx in [1u16, 2, 3] {
         let v = BftVote::sign(
+            DEFAULT_CHAIN_ID,
             1,
             0,
             VoteKind::Prevote,
@@ -265,7 +310,15 @@ fn bft_engine_timeout_view_change_and_safety_lock() {
     let pkg_b = build_test_candidate(1, &ChainTip::default(), &seeds[2], 2_999);
     let bh_b = pkg_b.block.hash();
     assert_ne!(bh_a, bh_b);
-    let prop_b = blockchain::domain::bft::BftProposal::sign(1, 1, 2, None, pkg_b, &seeds[2]);
+    let prop_b = blockchain::domain::bft::BftProposal::sign(
+        DEFAULT_CHAIN_ID,
+        1,
+        1,
+        2,
+        None,
+        pkg_b,
+        &seeds[2],
+    );
     let _ = lock_engine.on_proposal(prop_b);
     let out_b = lock_engine.on_proposal_validated(1, bh_b, true);
     let prevote_nil_emitted = out_b.iter().any(|a| {
@@ -289,9 +342,30 @@ fn bft_engine_detects_byzantine_equivocation() {
     let pks: Vec<_> = seeds.iter().map(|s| s.public_key()).collect();
     let committee = CommitteeConfig::bft(pks).unwrap();
 
-    let mut observer = BftEngine::new(committee.clone(), Some((0, seeds[0].clone())), 1);
-    let v_a = BftVote::sign(1, 0, VoteKind::Prevote, 2, Some([0xAA; 32]), &seeds[2]);
-    let v_b = BftVote::sign(1, 0, VoteKind::Prevote, 2, Some([0xBB; 32]), &seeds[2]);
+    let mut observer = BftEngine::new(
+        DEFAULT_CHAIN_ID,
+        committee.clone(),
+        Some((0, seeds[0].clone())),
+        1,
+    );
+    let v_a = BftVote::sign(
+        DEFAULT_CHAIN_ID,
+        1,
+        0,
+        VoteKind::Prevote,
+        2,
+        Some([0xAA; 32]),
+        &seeds[2],
+    );
+    let v_b = BftVote::sign(
+        DEFAULT_CHAIN_ID,
+        1,
+        0,
+        VoteKind::Prevote,
+        2,
+        Some([0xBB; 32]),
+        &seeds[2],
+    );
 
     assert!(observer.on_vote(v_a).is_empty());
     let actions = observer.on_vote(v_b);
@@ -303,7 +377,7 @@ fn bft_engine_detects_byzantine_equivocation() {
     assert_eq!(ev.validator_index, 2);
     assert_eq!(ev.height, 1);
     assert_eq!(ev.round, 0);
-    ev.verify(&committee)
+    ev.verify(&committee, DEFAULT_CHAIN_ID)
         .expect("cryptographic equivocation evidence must verify");
     assert_eq!(observer.equivocations().len(), 1);
 }
@@ -466,8 +540,11 @@ async fn live_four_node_bft_network_consensus_and_crash_view_change() {
     // Spawn live BFT drivers with fast test timers
     let mut drivers = Vec::new();
     for i in 0..4 {
-        let mut bft_cfg =
-            BftDriverConfig::new(committee.clone(), Some((i as u16, seeds[i].clone())));
+        let mut bft_cfg = BftDriverConfig::new(
+            DEFAULT_CHAIN_ID,
+            committee.clone(),
+            Some((i as u16, seeds[i].clone())),
+        );
         bft_cfg.reward_to = Some(pks[i].to_pubkey_hash());
         bft_cfg.propose_interval_ms = 120;
         bft_cfg.base_timeout_ms = 600;
@@ -624,8 +701,11 @@ async fn live_four_node_bft_consensus_over_quic_v1() {
 
     let mut drivers = Vec::new();
     for i in 0..4 {
-        let mut bft_cfg =
-            BftDriverConfig::new(committee.clone(), Some((i as u16, seeds[i].clone())));
+        let mut bft_cfg = BftDriverConfig::new(
+            DEFAULT_CHAIN_ID,
+            committee.clone(),
+            Some((i as u16, seeds[i].clone())),
+        );
         bft_cfg.reward_to = Some(pks[i].to_pubkey_hash());
         bft_cfg.propose_interval_ms = 120;
         bft_cfg.base_timeout_ms = 600;
@@ -778,8 +858,11 @@ async fn stateless_proposers_include_bridge_built_pegin() {
 
     let mut drivers = Vec::new();
     for v in 0..4usize {
-        let mut bft_cfg =
-            BftDriverConfig::new(committee.clone(), Some((v as u16, seeds[v].clone())));
+        let mut bft_cfg = BftDriverConfig::new(
+            DEFAULT_CHAIN_ID,
+            committee.clone(),
+            Some((v as u16, seeds[v].clone())),
+        );
         bft_cfg.reward_to = Some(pks[v].to_pubkey_hash());
         bft_cfg.propose_interval_ms = 150;
         bft_cfg.base_timeout_ms = 1_500;
@@ -949,4 +1032,128 @@ async fn proposer_flags_censored_pegins_and_fallback_keeps_l1_window() {
     );
 
     node.shutdown().await;
+}
+
+/// R0 of COMMITTEE_ROTATION.md: BFT digests are chain-scoped. Nil votes used to be identical
+/// on every network, so a validator reusing its key on a testnet could have a nil vote replayed
+/// on mainnet and combined with its real vote into forged equivocation evidence.
+#[test]
+fn bft_votes_and_proposals_are_chain_scoped() {
+    let seeds: Vec<MlDsaSecretSeed> = (0..4u8)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i + 1; 32]).unwrap())
+        .collect();
+    let committee = CommitteeConfig::bft(seeds.iter().map(|s| s.public_key()).collect()).unwrap();
+    let testnet = 0x5154_5354;
+
+    for kind in [VoteKind::Prevote, VoteKind::Precommit] {
+        let nil = BftVote::sign(testnet, 7, 0, kind, 1, None, &seeds[1]);
+        nil.verify(&committee, testnet)
+            .expect("valid on the network it was signed for");
+        assert!(
+            nil.verify(&committee, DEFAULT_CHAIN_ID).is_err(),
+            "{kind:?} nil vote must not verify on another network"
+        );
+    }
+
+    // Two votes of the same validator at the same (height, round, kind), one per network,
+    // are not equivocation evidence on either network.
+    let real = BftVote::sign(
+        DEFAULT_CHAIN_ID,
+        7,
+        0,
+        VoteKind::Prevote,
+        1,
+        Some([0xAA; 32]),
+        &seeds[1],
+    );
+    let replayed = BftVote::sign(testnet, 7, 0, VoteKind::Prevote, 1, None, &seeds[1]);
+    let forged = blockchain::domain::bft::EquivocationEvidence {
+        height: 7,
+        round: 0,
+        kind: VoteKind::Prevote,
+        validator_index: 1,
+        vote_a: real,
+        vote_b: replayed,
+    };
+    assert!(forged.verify(&committee, DEFAULT_CHAIN_ID).is_err());
+
+    // A proposal whose block belongs to another network is rejected even if correctly signed.
+    let engine = BftEngine::new(DEFAULT_CHAIN_ID, committee.clone(), None, 1);
+    assert_eq!(engine.chain_id(), DEFAULT_CHAIN_ID);
+    let pkg = BlockPackage {
+        block: blockchain::domain::model::Block {
+            header: blockchain::domain::model::BlockHeader {
+                chain_id: testnet,
+                height: 1,
+                prev_block_hash: [0; 32],
+                merkle_root: [0; 32],
+                utreexo_root_hash: [0; 32],
+                bitcoin_anchor_txid: [0; 32],
+                l1_anchor_height: 0,
+                timestamp: 0,
+            },
+            transactions: Vec::new(),
+            committee_votes: Vec::new(),
+        },
+        spent_utxos: Vec::new(),
+        proof_bytes: Vec::new(),
+    };
+    // Height 1, round 0 -> proposer index 1.
+    let proposal =
+        blockchain::domain::bft::BftProposal::sign(testnet, 1, 0, 1, None, pkg, &seeds[1]);
+    proposal
+        .verify(&committee, testnet)
+        .expect("valid on its own network");
+    assert!(matches!(
+        proposal.verify(&committee, DEFAULT_CHAIN_ID),
+        Err(blockchain::domain::error::DomainError::InvalidChainId { .. })
+    ));
+}
+
+/// A node that receives all N precommits before it finishes validating the proposal commits
+/// with exactly the quorum (lowest indices), not every signature it collected.
+#[test]
+fn late_committing_engine_keeps_exactly_a_quorum_of_votes() {
+    let seeds: Vec<MlDsaSecretSeed> = (1u8..=4)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let committee = CommitteeConfig::bft(seeds.iter().map(|s| s.public_key()).collect()).unwrap();
+    let mut observer = BftEngine::new(DEFAULT_CHAIN_ID, committee.clone(), None, 1);
+
+    let pkg = build_test_candidate(1, &ChainTip::default(), &seeds[1], 3_000);
+    let bh = pkg.block.hash();
+    let proposal =
+        blockchain::domain::bft::BftProposal::sign(DEFAULT_CHAIN_ID, 1, 0, 1, None, pkg, &seeds[1]);
+    let _ = observer.on_proposal(proposal);
+
+    // All four precommits arrive while validation is still pending: no commit yet.
+    for idx in 0u16..4 {
+        let v = BftVote::sign(
+            DEFAULT_CHAIN_ID,
+            1,
+            0,
+            VoteKind::Precommit,
+            idx,
+            Some(bh),
+            &seeds[idx as usize],
+        );
+        let early = observer.on_vote(v);
+        assert!(!early.iter().any(|a| matches!(a, BftAction::CommitBlock(_))));
+    }
+
+    let committed = observer
+        .on_proposal_validated(0, bh, true)
+        .into_iter()
+        .find_map(|a| match a {
+            BftAction::CommitBlock(pkg) => Some(pkg),
+            _ => None,
+        })
+        .expect("validation completes the commit");
+    let indices: Vec<u16> = committed
+        .block
+        .committee_votes
+        .iter()
+        .map(|v| v.validator_index)
+        .collect();
+    assert_eq!(indices, vec![0, 1, 2], "quorum of 3, lowest indices first");
 }

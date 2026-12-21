@@ -268,6 +268,7 @@ fn domain_error_is_peer_fault(err: &DomainError) -> bool {
             | DomainError::SignatureVerificationFailed { .. }
             | DomainError::InvalidValidatorIndex { .. }
             | DomainError::DuplicateValidatorVote { .. }
+            | DomainError::ExcessCommitteeVotes { .. }
             | DomainError::InvalidValidatorSignature { .. }
             | DomainError::MerkleRootMismatch { .. }
             | DomainError::SerializationError { .. }
@@ -280,14 +281,15 @@ fn domain_error_is_peer_fault(err: &DomainError) -> bool {
 fn bft_validation_outcome(
     msg: &BftMessage,
     committee: &CommitteeConfig,
+    chain_id: u32,
 ) -> gossipsub::MessageAcceptance {
     if committee.members.is_empty() {
         return gossipsub::MessageAcceptance::Ignore;
     }
     let verified = match msg {
-        BftMessage::Proposal(p) => p.verify(committee),
-        BftMessage::Vote(v) => v.verify(committee),
-        BftMessage::Equivocation(e) => e.verify(committee),
+        BftMessage::Proposal(p) => p.verify(committee, chain_id),
+        BftMessage::Vote(v) => v.verify(committee, chain_id),
+        BftMessage::Equivocation(e) => e.verify(committee, chain_id),
     };
     match verified {
         Ok(()) => gossipsub::MessageAcceptance::Accept,
@@ -1993,7 +1995,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                             remote_ctx,
                                             &mut pending_sync,
                                             &metrics,
-                                            bft_committee.as_ref(),
+                                            bft_committee.as_ref().map(|c| (c, chain_id)),
                                             topic,
                                             wire_msg,
                                         )
@@ -2570,7 +2572,7 @@ fn handle_wire_message<'a>(
     remote_ctx: Option<WireTraceContext>,
     pending_sync: &'a mut HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)>,
     metrics: &'a QtreexoMetrics,
-    bft_committee: Option<&'a CommitteeConfig>,
+    bft_committee: Option<(&'a CommitteeConfig, u32)>,
     topic: GossipTopic,
     msg: WireMessage,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = gossipsub::MessageAcceptance> + Send + 'a>>
@@ -2584,8 +2586,8 @@ fn handle_wire_message<'a>(
             WireMessage::Bft(bft_msg) => {
                 // With a committee configured, forged or misattributed messages are dropped and
                 // penalise the sender before they reach the BFT engine (which re-verifies).
-                let acceptance = bft_committee.map_or(MessageAcceptance::Accept, |c| {
-                    bft_validation_outcome(&bft_msg, c)
+                let acceptance = bft_committee.map_or(MessageAcceptance::Accept, |(c, chain)| {
+                    bft_validation_outcome(&bft_msg, c, chain)
                 });
                 if matches!(acceptance, MessageAcceptance::Accept) {
                     let _ = bft_tx.send((*bft_msg, remote_ctx));

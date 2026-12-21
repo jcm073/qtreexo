@@ -18,6 +18,8 @@ const MAX_FUTURE_MSGS_PER_HEIGHT: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct BftDriverConfig {
+    /// L2 chain id scoping every BFT digest (`--chain-id`).
+    pub chain_id: u32,
     pub committee: CommitteeConfig,
     pub local_validator: Option<(u16, MlDsaSecretSeed)>,
     pub reward_to: Option<Hash256>,
@@ -40,10 +42,12 @@ pub struct BftDriverConfig {
 
 impl BftDriverConfig {
     pub fn new(
+        chain_id: u32,
         committee: CommitteeConfig,
         local_validator: Option<(u16, MlDsaSecretSeed)>,
     ) -> Self {
         Self {
+            chain_id,
             committee,
             local_validator,
             reward_to: None,
@@ -386,6 +390,7 @@ pub async fn spawn_bft_driver(
 ) -> Result<BftDriverHandle, NodeError> {
     let status = node_handle.status().await?;
     let mut engine = BftEngine::new(
+        config.chain_id,
         config.committee.clone(),
         config.local_validator.clone(),
         status.height + 1,
@@ -636,7 +641,7 @@ fn dispatch_bft_msg(
         BftMessage::Proposal(p) => engine.on_proposal(*p),
         BftMessage::Vote(v) => engine.on_vote(*v),
         BftMessage::Equivocation(ev) => {
-            if ev.verify(engine.committee()).is_ok()
+            if ev.verify(engine.committee(), engine.chain_id()).is_ok()
                 && let Ok(mut guard) = equivocations_store.lock()
                 && !guard.contains(&*ev)
             {
@@ -708,7 +713,7 @@ mod tests {
     fn cfg(propose_ms: u64, builder_ms: u64, base_timeout_ms: u64) -> BftDriverConfig {
         let seed = MlDsaSecretSeed::from_bytes(&[1; 32]).unwrap();
         let committee = CommitteeConfig::single_dev(seed.public_key());
-        let mut c = BftDriverConfig::new(committee, None);
+        let mut c = BftDriverConfig::new(DEFAULT_CHAIN_ID, committee, None);
         c.propose_interval_ms = propose_ms;
         c.block_builder_timeout_ms = builder_ms;
         c.base_timeout_ms = base_timeout_ms;
@@ -747,6 +752,7 @@ mod tests {
         let b = tx(vec![a_out], &[870], None); // spends a's 900 in-block -> fee 30
         let block = Block {
             header: BlockHeader {
+                chain_id: DEFAULT_CHAIN_ID,
                 height: 1,
                 prev_block_hash: [0; 32],
                 merkle_root: [0; 32],

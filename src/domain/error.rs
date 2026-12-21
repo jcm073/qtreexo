@@ -140,6 +140,8 @@ pub enum DomainError {
     // --- BFT Committee Quorum ---
     #[error("invalid BFT committee configuration: {0}")]
     InvalidCommitteeConfig(&'static str),
+    #[error("block carries {actual} committee votes, more than the quorum {max}")]
+    ExcessCommitteeVotes { actual: usize, max: usize },
     #[error("insufficient BFT quorum: got {actual} valid votes, required {required}")]
     InsufficientQuorum { actual: usize, required: usize },
     #[error("validator index {index} out of bounds for committee of size {committee_size}")]
