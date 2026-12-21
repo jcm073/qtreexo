@@ -13,11 +13,12 @@
 | **Hashing & Anti-Replay** | `blake3::derive_key` com contextos de domínio dedicados (separação estrita `SingleKey` / `P2MR` / `PegOutBurn`), `TxBody` separado de `InputWitness` (`txid` não-maleável), `wtxid`, sighash BIP-143 & `mast_sighash` vinculado ao `leaf_hash` e Merkle root imune a CVE-2012-2459 |
 | **Escalabilidade de Estado (Utreexo)** | **Validator Node** 100% *stateless* (`Stump` em KB, `0` registros na `UTXO_TABLE`) + **Bridge Node** (`MemForest` persistido atomicamente + filtro anti-DoS $O(1)$ pré-assinatura + `Batch Proof Cache`) |
 | **Consenso & Performance** | **Protocolo BFT Distribuído ao Vivo** ($N \ge 4$, $f < N/3$, quórum $\ge \lfloor 2N/3 \rfloor + 1$): `Propose → Prevote → Precommit`, rotação *round-robin*, *locking/unlocking* estilo Tendermint, *view-change* exponencial, `EquivocationEvidence` e verificação paralela via **`rayon`** |
-| **Persistência ACID & Reorgs** | **`redb`** Copy-on-Write em transação atômica única por bloco + **`UndoData`** com poda deslizante (`MAX_UNDO_HISTORY = 128`), índice **`ADDRESS_UTXO_TABLE`** ($O(\log N + k)$), checkpoints periódicos de `MemForest` (`FOREST_CHECKPOINT_INTERVAL = 32`) e tabelas `pegouts` e `l1_anchors` com rollback ACID |
+| **Governança on-chain & Defesa de Longo Alcance** | Gênese única (`genesis.json`), rotação do comitê BFT por `CommitteeUpdate` com cadeia de épocas nas provas de Peg-Out (R2–R4), cofres Peg-In trocados na cadeia com caminhos normal e de emergência (R5), e **âncoras L1 autorizadas** (`anchoring.keys`, `OP_RETURN` v2 de 80 B): em cada altura ancorada vale a primeira âncora confirmada; sync recusa cadeia forjada com chaves aposentadas, checkpoints `--checkpoint` (R6a) |
+| **Persistência ACID & Reorgs** | **`redb`** Copy-on-Write em transação atômica única por bloco + **`UndoData`** com poda deslizante (`MAX_UNDO_HISTORY = 128`), índice **`ADDRESS_UTXO_TABLE`** ($O(\log N + k)$), checkpoints periódicos de `MemForest` (`FOREST_CHECKPOINT_INTERVAL = 32`) e tabelas `pegouts` e `l1_anchors` com rollback ACID, além da tabela `anchors` (âncoras L1 autorizadas, R6) |
 | **Liquidação Bitcoin L1 (Peg-In, Peg-Out, BIP-341 & BIP-360)** | **`BitcoinEsploraSettlement`** (`rust-bitcoin` + `esplora-client`), auto-descoberta de depósitos `OP_RETURN "QPI1"` com `MIN_L1_CONFIRMATIONS = 6`, anti-replay *stateless* via `l1_anchor_height`, **`TxOut::pegout`** (`MIN_PEGOUT_SATS = 546`), **`PegOutBurnProof`**, modo dual **Taproot BIP-341 (`TaprootVault`)** / **P2MR BIP-360 (`P2mrVault`, `OP_2 <32B>` `bc1z...`, `--l1-output-mode`)** com trava contra P2MR em `Mainnet`, e limites anti-DoS (`MAX_TXS_PER_BLOCK = 2048`, `MAX_INPUTS_PER_BLOCK = 4000` assinaturas/bloco) |
 | **Rede P2P** | **`libp2p`** (`tcp` + `noise` + `yamux` + `gossipsub` + `request_response` unicast `/qtreexo/<chain_id>/sync/1.0.0` + `identify` + descoberta Kademlia `/qtreexo/<chain_id>/kad/1.0.0` (`--kad`) + `autonat` + bootstraps DNS/`dnsaddr` + Circuit Relay v2/DCUtR + `connection_limits` + `mdns` opt-in via `--mdns`), tópico BFT `qtreexo/<chain_id>/bft/v1`, isolamento entre redes por `--chain-id` em todos os tópicos e protocolos, `PeerId` Ed25519 persistente (`--p2p-key`, `0o600`), **`CompactBlock` Relay** (short txids 8 B, cache limitado `MAX_PENDING_COMPACT_BLOCKS = 16`) e `zstd` streaming anti-zip-bomb (4 MiB) |
 | **Keystore Local CLI** | `wallet.key` cifrado com **`Argon2id` (64 MiB, 3 iterações, 1 thread)** + **`ChaCha20-Poly1305`**, formato **v2**: versão, KDF, parâmetros, salt, endereço e `has_kem` autenticados no AAD (`qtreexo/keystore/v2`), Argon2id limitado a 19 MiB–1 GiB / t 2–16, gravação atômica `0o600`; isolado fora do consenso. Keystores v1 precisam ser recriados com `keygen` |
-| **Provas ZK-STARK (`Plonky3`)** | **`Plonky3 0.8.0`** (`BabyBear` + `Poseidon2` + `TwoAdicFriPcs` ~100 bits FRI): `QtreexoBlockAir` (bloco) + **`QtreexoEpochStateAir`** (épocas `1..=64` blocos com árvore Merkle sequencial `Poseidon2UtxoTree` de profundidade 32, inclusão/*tombstone* anti-*double-spend* in-circuit, `tx_io_commitment` *stateless* e estado verificador de **40 B**), worker `--zk-prover --zk-epoch-blocks 64`, ancoragem Bitcoin L1 dual `QTRX` (112 B) / `QTRZ` (224 B Tapscript/P2MR + 48 B `OP_RETURN`), REST e gRPC |
+| **Provas ZK-STARK (`Plonky3`)** | **`Plonky3 0.8.0`** (`BabyBear` + `Poseidon2` + `TwoAdicFriPcs` ~100 bits FRI): `QtreexoBlockAir` (bloco) + **`QtreexoEpochStateAir`** (épocas `1..=64` blocos com árvore Merkle sequencial `Poseidon2UtxoTree` de profundidade 32, inclusão/*tombstone* anti-*double-spend* in-circuit, `tx_io_commitment` *stateless* e estado verificador de **40 B**), worker `--zk-prover --zk-epoch-blocks 64`, ancoragem Bitcoin L1 dual `QTRX` (112 B) / `QTRZ` (224 B Tapscript/P2MR + 80 B `OP_RETURN` v2), REST e gRPC |
 
 ---
 
@@ -34,21 +35,31 @@
     │   ├── mast.rs             # Árvores MAST P2MR L2 + Mini-Tapscript VM (Multisig, CLTV/CSV, HTLC SHA256/BLAKE3)
     │   ├── l1.rs               # PegOutReceipt, PegOutBurnProof, L2AnchorCommitment (QTRX 112B / QTRZ 224B), L1AnchorRecord
     │   ├── state.rs            # StumpValidator 100% stateless + verificação paralela via rayon
-    │   └── bft.rs              # Máquina de estados BFT pura (Propose/Prevote/Precommit, locking, equivocação)
+    │   ├── bft.rs              # Máquina de estados BFT pura (Propose/Prevote/Precommit, locking, equivocação)
+    │   ├── genesis.rs          # Genesis (chain id, rede L1, comitê, cofre, rotação, anchoring) + genesis_hash
+    │   ├── rotation.rs         # CommitteeUpdate/CommitteeSchedule e cadeia de épocas (R2–R4)
+    │   ├── vault.rs            # VaultDescriptor, VaultUpdate normal/emergência, VaultSchedule em altura L1 (R5)
+    │   ├── anchor.rs           # AnchoringParams, AnchorIndex (primeira âncora autorizada vence) e checkpoints (R6)
+    │   └── wallet.rs           # Montagem e assinatura de transferências
     ├── ports/                  # Contratos (Traits de entrada/saída)
     │   ├── storage.rs          # Trait StateRepository (commits ACID + rollback UndoData + zk_proofs/zk_epoch_proofs)
     │   ├── proof_provider.rs   # Trait ProofService (filtro O(1) + Batch Proof Cache)
-    │   ├── settlement.rs       # Trait L1Settlement (observação Bitcoin L1)
+    │   ├── settlement.rs       # Trait L1Settlement (observação Bitcoin L1, cofres vigiados, log de âncoras autorizadas)
     │   └── zk_prover.rs        # Trait ZkStateProver (bloco + época) & tipos do acumulador dual Poseidon2
     ├── adapters/               # Infraestrutura concreta
-    │   ├── redb_store.rs       # Persistência ACID em redb (blocks, undo, forest_checkpoints, utxos, address_utxos, pegouts, l1_anchors, zk_*, meta)
+    │   ├── redb_store.rs       # Persistência ACID em redb (blocks, undo, forest_checkpoints, utxos, address_utxos, pegouts, l1_anchors, anchors, committees, vaults, zk_*, meta)
     │   ├── poseidon2_accumulator.rs # Poseidon2UtxoTree (profundidade 32, tombstones, tx_io_commitment stateless, checkpoints zstd)
     │   ├── plonky3_prover.rs   # Provador Plonky3 0.8.0 (QtreexoBlockAir + integração ZkStateProver bloco/época)
     │   ├── plonky3_epoch_air.rs # QtreexoEpochStateAir (511 cols, grau 3: Poseidon2 in-circuit + Merkle 32 níveis + épocas 1..=64)
     │   ├── bridge_service.rs   # Bridge Utreexo (MemForest + filtro anti-DoS O(1) + Batch Proof Cache)
     │   ├── mempool.rs          # Mempool ordenada por fee/byte + reconstrução de CompactBlock
     │   ├── bitcoin_taproot.rs  # Motor L1 dual-mode: BIP-341 TaprootVault e BIP-360 P2mrVault (OP_2 + CB 1+32m) + âncoras Schnorr
-    │   ├── l1_settlement.rs    # BitcoinEsploraSettlement (rust-bitcoin + esplora-client) + StaticL1Settlement
+    │   ├── l1_settlement.rs    # BitcoinEsploraSettlement (rust-bitcoin + esplora-client, poller de Peg-Ins e âncoras) + StaticL1Settlement
+    │   ├── genesis_file.rs     # genesis.json (GenesisJson ↔ Genesis, inclusive a seção anchoring)
+    │   ├── committee_file.rs   # Propostas de CommitteeUpdate em JSON (qtreexo committee)
+    │   ├── vault_file.rs       # /vaults e propostas de VaultUpdate em JSON (qtreexo vault)
+    │   ├── checkpoint_file.rs  # checkpoints.json (genesis_hash + altura → hash) para --checkpoints-file
+    │   ├── peer_identity.rs    # Verificação da metade libp2p das provas de posse do comitê
     │   ├── node_actor.rs       # NodeActor em thread dedicada + NodeHandle (Clone + Send + Sync)
     │   ├── bft_driver.rs       # Driver assíncrono BFT (rodadas temporizadas, view-change exponencial, sync catch-up)
     │   ├── p2p_network.rs      # libp2p (Gossipsub + request_response unicast /qtreexo/<chain_id>/sync/1.0.0 + PeerId persistente + CompactBlock + zstd)
@@ -275,6 +286,26 @@ qtreexo vault deposit-address --rpc-url http://127.0.0.1:8080 # recusa se a jane
 - Depósito num cofre fechado não é cunhado: o nó registra um aviso e a métrica `qtreexo.l1.pegin.expired_vault`. A devolução e a varredura do cofre antigo para o novo são transações L1 feitas por quem guarda as chaves, fora do nó.
 - Updates de cofre não são propagados por gossip: envie ao Bridge, que monta os blocos.
 
+#### 4.3 Âncoras L1 que ordenam o histórico (R6) e checkpoints
+
+Depois de uma rotação, as chaves que saíram do comitê continuam capazes de assinar blocos das épocas antigas. Para que um nó que entra depois não aceite uma cadeia forjada com elas, **vale, em cada altura ancorada, o bloco da primeira âncora autorizada confirmada no Bitcoin** (desenho em [COMMITTEE_ROTATION.md §15](COMMITTEE_ROTATION.md)).
+
+```bash
+# Gênese com a chave de âncora do Bridge (até 3 chaves; qualquer uma pode ancorar)
+qtreexo genesis init ... --anchor-key <x-only hex> --anchor-max-gap-blocks 4096
+# Nó sem acesso ao Bitcoin: checkpoints confiáveis (repetível) ou arquivo da release
+qtreexo start ... --checkpoint 4096:<hash do bloco> --checkpoints-file checkpoints.json
+```
+
+- **Âncora autorizada:** a transação gasta uma saída P2TR (key-path) de uma chave de `anchoring.keys` e traz o `OP_RETURN` v2 de 80 bytes `MAGIC || chain_id || altura L2 || hash do bloco || commitment_hash`. Só contam âncoras com 6 confirmações. Empate entre duas âncoras da mesma altura: menor `(altura L1, txid)`.
+- **A âncora ordena, não valida:** todo bloco continua exigindo o quorum do comitê. Uma chave de âncora vazada sozinha não cria blocos nem moedas.
+- **Índice:** o poller do Esplora lê o histórico do endereço de cada chave (`/address/{addr}/txs`, paginado) e o nó persiste a âncora vencedora de cada altura (tabela `anchors`). A validação de bloco não faz I/O.
+- **Sync:** um bloco que contradiz a âncora da sua altura é recusado (`AnchorConflict`) e o peer de sync vai para a graylist. Se o bloco ancorado não estende o topo local, o nó desfaz os blocos não ancorados recebidos de outro histórico e volta a sincronizar a partir do peer honesto. Antes, confere o quorum do bloco ancorado, para que uma chave de âncora vazada sozinha não provoque esse retrocesso.
+- **Âncora que chega depois do bloco:** se contradiz um bloco já finalizado, o nó **não reverte**. Ele entra em estado de conflito: `GET /health` mostra `anchor_conflict`, a métrica `qtreexo.l1.anchor.conflicts` sobe e o nó para de servir sync a partir daquela altura. `anchored_height` mostra a altura ancorada mais recente.
+- **Lacuna:** se a altura ancorada mais recente ficar mais de `anchoring.max_gap_blocks` atrás do topo, o nó registra um aviso (`qtreexo.l1.anchor.gap_blocks`). O aviso só volta a disparar depois que a lacuna cai à metade. É monitoramento, não consenso. O padrão, 4096, cobre o intervalo de ancoragem mais as 6 confirmações L1 (cerca de 1 h na mainnet, ~1800 blocos L2 de 2 s).
+- **Checkpoints** (`--checkpoint`, `checkpoints.json` com `genesis_hash`) seguem a mesma regra e têm precedência sobre as âncoras. É assim que se recupera de uma chave de âncora vazada.
+- **Validador de rede com `anchoring.keys`** não inicia se a leitura das âncoras no Esplora falhar e não houver checkpoint. Antes de desistir, ele tenta de novo com backoff por até `--l1-startup-timeout-secs` (padrão 120), pois o Esplora pode estar subindo junto. Os demais nós iniciam com um aviso de sync sem proteção contra ataque de longo alcance.
+
 ### 5. Liquidação Bitcoin L1: Peg-Out, Prova de Queima & Âncora Taproot (`anchor-l1`)
 ```bash
 # Submete transação Peg-Out burn na L2 para endereço Bitcoin destino (opcional: --forced-exit)
@@ -345,7 +376,7 @@ docker build -t qtreexo:local .
 cd deploy/testnet
 ./gen-keys.sh                 # + chave P2P do Bridge, signer de âncora e 2 cofres de Peg-In (regtest)
 docker compose -f docker-compose.yml -f docker-compose.l1.yml up -d --wait   # Esplora em 127.0.0.1:3002
-./smoke-l1.sh --pegin         # topo L1 nos 5 nós, âncoras QTRX/QTRZ confirmadas, prova de época, Peg-In QPI1
+./smoke-l1.sh --pegin         # topo L1 nos 5 nós, âncoras QTRX/QTRZ confirmadas e indexadas (R6), prova de época, Peg-In QPI1
 ./smoke-l1.sh --vault-rotate  # + troca do cofre na cadeia (cadeia nova): depósitos no cofre novo e no antigo dentro e fora da janela
 docker compose -f docker-compose.yml -f docker-compose.l1.yml down
 ```
@@ -464,7 +495,7 @@ grpcurl -plaintext 127.0.0.1:50051 qtreexo.v1.QtreexoNode/GetStatus
 
 - **OTLP / APM (`--otlp-endpoint`, `--otel-service-name`, `--log-format pretty|json`)**: exporta **Traces** distribuídos (com propagação **W3C `traceparent`** do HTTP/gRPC até a thread `blockchain-actor`), **Métricas** e **Logs** via OTLP/gRPC (`:4317`, compressão `zstd`), compatível com **Jaeger**, **Grafana LGTM**, **SigNoz** e **Datadog**.
 - **Telemetria & Transporte P2P Dual-Stack (`--p2p-listen`, `--p2p-quic-listen`, `--p2p-trace-propagation`, padrão `false`)**: opera em **Dual-Stack (`TCP nodelay + Noise + Yamux` + `QUIC-v1 UDP` sem *Head-of-Line Blocking* para consenso BFT e sync unicast)** com fallback automático para TCP. Mantém métricas locais sempre ativas e, com `--p2p-trace-propagation`, propaga `WireTraceContext` (25B) rejeitando envelopes aninhados. HTTP/3 das APIs externas é recomendado no proxy reverso de borda (Caddy/NGINX) mantendo `axum`/`tonic` compatíveis com HTTP/1.1 e gRPC HTTP/2.
-- **Prometheus (`--metrics-listen` / `GET /metrics`)**: expõe `qtreexo_chain_height`, `qtreexo_utxo_count`, `qtreexo_mempool_txs`, `qtreexo_block_commit_duration_seconds`, `qtreexo_tx_submitted_total`, `qtreexo_bft_*`, `qtreexo_l1_*`, `qtreexo_p2p_peers_connected`, `qtreexo_p2p_connections_active`, `qtreexo_p2p_messages_total`, `qtreexo_p2p_wire_bytes_total`, `qtreexo_p2p_sync_rtt_seconds`, `qtreexo_zk_prove_duration_seconds`, `qtreexo_zk_verify_duration_seconds`, `qtreexo_zk_proof_bytes`, `qtreexo_zk_epoch_prove_duration_seconds`, `qtreexo_zk_epoch_proof_bytes`, `qtreexo_zk_accumulator_leaves`, `qtreexo_zk_proofs_total`, `qtreexo_zk_verifications_total`, `qtreexo_zk_verification_duration_seconds`, `qtreexo_zk_gate_wait_seconds`, `qtreexo_zk_gate_waiters`, `qtreexo_zk_prover_inflight`, `qtreexo_zk_last_proven_height`, `qtreexo_zk_worker_lagged_total`, `qtreexo_zk_trace_rows`, `qtreexo_zk_accumulator_live_utxos`, `qtreexo_zk_accumulator_apply_duration_seconds`, `qtreexo_zk_checkpoint_bytes`, `qtreexo_l1_anchors_total` (`format=qtrx|qtrz`), `qtreexo_actor_command_duration_seconds`, `qtreexo_api_requests_total`, `qtreexo_api_request_duration_seconds` e `qtreexo_api_rejected_total`.
+- **Prometheus (`--metrics-listen` / `GET /metrics`)**: expõe `qtreexo_chain_height`, `qtreexo_utxo_count`, `qtreexo_mempool_txs`, `qtreexo_block_commit_duration_seconds`, `qtreexo_tx_submitted_total`, `qtreexo_bft_*`, `qtreexo_l1_*`, `qtreexo_p2p_peers_connected`, `qtreexo_p2p_connections_active`, `qtreexo_p2p_messages_total`, `qtreexo_p2p_wire_bytes_total`, `qtreexo_p2p_sync_rtt_seconds`, `qtreexo_zk_prove_duration_seconds`, `qtreexo_zk_verify_duration_seconds`, `qtreexo_zk_proof_bytes`, `qtreexo_zk_epoch_prove_duration_seconds`, `qtreexo_zk_epoch_proof_bytes`, `qtreexo_zk_accumulator_leaves`, `qtreexo_zk_proofs_total`, `qtreexo_zk_verifications_total`, `qtreexo_zk_verification_duration_seconds`, `qtreexo_zk_gate_wait_seconds`, `qtreexo_zk_gate_waiters`, `qtreexo_zk_prover_inflight`, `qtreexo_zk_last_proven_height`, `qtreexo_zk_worker_lagged_total`, `qtreexo_zk_trace_rows`, `qtreexo_zk_accumulator_live_utxos`, `qtreexo_zk_accumulator_apply_duration_seconds`, `qtreexo_zk_checkpoint_bytes`, `qtreexo_l1_anchors_total` (`format=qtrx|qtrz`), `qtreexo_l1_anchor_conflicts_total`, `qtreexo_l1_anchor_gap_blocks`, `qtreexo_l1_anchors_indexed`, `qtreexo_actor_command_duration_seconds`, `qtreexo_api_requests_total`, `qtreexo_api_request_duration_seconds` e `qtreexo_api_rejected_total`.
 - **Observabilidade ZK-STARK (Marco 4C)**: spans `zk.block.*`, `zk.epoch.*`, `zk.accumulator.*`, `zk.l1.pre_anchor_verify` propagados através de `spawn_blocking`; o worker assíncrono abre um trace próprio com *span link* para o commit do bloco; labels Prometheus em conjuntos fechados (`kind`, `result`, `reason`, `format`, `command`). Spans por bloco do acumulador ficam em nível `debug` (`RUST_LOG=blockchain=debug`).
 - **Proteção de API (`--api-token`, `--api-rate-limit-rps`, `--api-rate-limit-burst`)**: verificação `Authorization: Bearer <token>` em tempo constante (`BLAKE3`) + Token-Bucket por IP (`HTTP 429` / gRPC `ResourceExhausted`), mantendo `GET /health` e `grpc.health.v1.Health` acessíveis para probes.
 
@@ -499,7 +530,7 @@ No CI, o job `fuzz` roda cada alvo por 60 s (nightly fixada) e publica os *crash
 
 No CI, a cada push:
 - **`testnet`:** `smoke.sh --crash --rotate`, com consenso BFT, queda de um validador, catch-up e rotação on-chain do comitê (troca do validador 3 pelo 4 com a rede no ar). Depois da rotação, o validador 0 queima parte das recompensas num Peg-Out remoto (`peg-out --rpc-url` contra o Bridge), e a prova desse burn, assinada pela época 1, precisa levar 1 passo de cadeia de épocas e passar no `verify-peg-out-proof` só com a gênese.
-- **`testnet-l1`:** `smoke-l1.sh --pegin`, com Bitcoin L1 regtest, âncoras `QTRX`/`QTRZ`, prova de época ZK e Peg-In `QPI1`.
+- **`testnet-l1`:** `smoke-l1.sh --pegin`, com Bitcoin L1 regtest, âncoras `QTRX`/`QTRZ` (indexadas por todos os nós, sem conflito), prova de época ZK e Peg-In `QPI1`.
 
 Veja as [seções 6 e 6.1](#6-testnet-multi-nó-com-docker-1-bridge--4-validadores-bft).
 

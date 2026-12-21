@@ -1037,7 +1037,7 @@ async fn epoch_proving_worker_rest_grpc_l1_qtrz_anchor_and_rollback() {
         .expect_err("gRPC VerifyEpochZkProof must reject trailing bytes");
     assert_eq!(trailing_err.code(), tonic::Code::InvalidArgument);
 
-    // Bitcoin L1 QTRZ Dual Anchor Commitment (224B Tapscript/P2MR + 48B OP_RETURN)
+    // Bitcoin L1 QTRZ Dual Anchor Commitment (224B Tapscript/P2MR + 80B OP_RETURN v2)
     let commitment = handle
         .build_anchor_commitment(Some(3))
         .await

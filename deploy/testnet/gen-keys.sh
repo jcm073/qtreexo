@@ -147,7 +147,7 @@ echo "l1 anchor: $(json_field p2tr_address "$anchor")"
 
 # Network genesis: the committee (validator index = position in this list) and, for the L1
 # overlay, the first Peg-In vault (descriptor; the address is derived and written to the
-# file). Short vault windows (in L1 blocks) keep `smoke-l1.sh --vault-rotate` fast.
+# file) and the Bridge's anchor key (only its L1 anchors order competing histories, R6). Short vault windows (in L1 blocks) keep `smoke-l1.sh --vault-rotate` fast.
 # Nodes refuse a database created under another genesis.
 VAULT_GRACE_L1_BLOCKS="${VAULT_GRACE_L1_BLOCKS:-24}"
 rm -f "$KEYS/genesis.json" "$KEYS/genesis-l1.json"
@@ -159,6 +159,7 @@ run --chain-id "$CHAIN_ID" genesis init --btc-network regtest --timestamp "$GENE
   --vault-recovery-key "$(json_field x_only_pubkey_hex "$v1r")" \
   --vault-grace-l1-blocks "$VAULT_GRACE_L1_BLOCKS" \
   --vault-emergency-delay-l1-blocks "$VAULT_GRACE_L1_BLOCKS" \
+  --anchor-key "$(json_field x_only_pubkey_hex "$anchor")" --anchor-max-gap-blocks 32 \
   --out "$KEY_DIR/genesis-l1.json"
 echo "l1 vault:  $(sed -n 's/.*"address": "\([^"]*\)".*/\1/p' "$KEYS/genesis-l1.json")"
 # Not secret, but the keys directory is private (umask 077); containers run as this user.

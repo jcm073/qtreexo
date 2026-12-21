@@ -12,6 +12,7 @@ use crate::adapters::poseidon2_accumulator::{
     Poseidon2UtxoTree, compute_stateless_epoch_io_commitment,
 };
 use crate::adapters::redb_store::RedbStore;
+use crate::domain::anchor::{AnchorIndex, AnchorSource, AnchoringParams};
 use crate::domain::crypto::{Hash256, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
 use crate::domain::l1::{
@@ -46,7 +47,7 @@ use rustreexo::node_hash::BitcoinNodeHash;
 use rustreexo::proof::Proof;
 use rustreexo::stump::Stump;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -84,6 +85,11 @@ pub enum NodeError {
     ThreadSpawn(#[from] std::io::Error),
     #[error("genesis mismatch: {0}")]
     GenesisMismatch(String),
+    #[error(
+        "the L1-anchored block at height {height} does not extend the local chain: rewound \
+         the unanchored blocks down to height {rewound_to}"
+    )]
+    AnchoredForkRewound { height: u64, rewound_to: u64 },
 }
 
 /// Operating mode of a node (mirroring the hexagonal Bridge vs. Stateless Validator topology).
@@ -114,6 +120,10 @@ pub struct NodeConfig {
     pub vault_rotation: VaultRotationParams,
     /// Bitcoin network of the vaults (for addresses served by the API).
     pub btc_network: crate::adapters::bitcoin_taproot::BitcoinNetwork,
+    /// Keys whose L1 anchors order competing histories (from the genesis, R6).
+    pub anchoring: AnchoringParams,
+    /// Operator-trusted `height -> block hash` checkpoints (take precedence over anchors).
+    pub checkpoints: BTreeMap<u64, Hash256>,
     /// Verifies the libp2p half of committee possession proofs.
     pub peer_verifier: Arc<dyn PeerSignatureVerifier>,
     pub mempool_config: MempoolConfig,
@@ -135,6 +145,8 @@ impl NodeConfig {
             vault: None,
             vault_rotation: VaultRotationParams::default(),
             btc_network: Default::default(),
+            anchoring: AnchoringParams::default(),
+            checkpoints: BTreeMap::new(),
             peer_verifier: Arc::new(Libp2pPeerVerifier),
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
@@ -155,6 +167,8 @@ impl NodeConfig {
             vault: None,
             vault_rotation: VaultRotationParams::default(),
             btc_network: Default::default(),
+            anchoring: AnchoringParams::default(),
+            checkpoints: BTreeMap::new(),
             peer_verifier: Arc::new(Libp2pPeerVerifier),
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
@@ -205,6 +219,23 @@ pub struct NodeStatus {
     pub committee_quorum: usize,
     pub l1_anchor_height: u64,
     pub latest_bitcoin_anchor_txid: String,
+    /// Highest L2 height with an authorized, mature L1 anchor (R6).
+    pub anchored_height: Option<u64>,
+    /// Set when an anchor (or checkpoint) contradicts a block this node holds: the node keeps
+    /// its chain (no automatic revert) and stops serving sync from that height.
+    pub anchor_conflict: Option<AnchorConflictInfo>,
+}
+
+/// A block this node holds that an authorized L1 anchor or a checkpoint contradicts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnchorConflictInfo {
+    pub height: u64,
+    /// Block hash the anchor/checkpoint commits to (hex).
+    pub anchored: String,
+    /// Block hash this node holds at that height (hex).
+    pub actual: String,
+    /// `checkpoint` or `l1:<l1 height>:<txid>`.
+    pub source: String,
 }
 
 /// A confirmed coin of an address, flagged when a mempool transaction already spends it.
@@ -1263,6 +1294,15 @@ struct NodeActor {
     pending_compact: HashMap<Hash256, CompactBlock>,
     pending_compact_order: VecDeque<Hash256>,
     block_hash_index: HashMap<Hash256, u64>,
+    /// Earliest authorized L1 anchor per height plus checkpoints (R6).
+    anchors: AnchorIndex,
+    /// Position in the settlement's anchor log already merged into `anchors`.
+    anchor_cursor: usize,
+    anchoring: AnchoringParams,
+    /// Lowest height where an anchor contradicts the local chain.
+    anchor_conflict: Option<AnchorConflictInfo>,
+    /// The gap warning was logged and the gap has not halved since.
+    anchor_gap_alerted: bool,
     events: broadcast::Sender<NodeEvent>,
     metrics: Arc<QtreexoMetrics>,
 }
@@ -1295,6 +1335,8 @@ impl NodeActor {
     fn handle_command(&mut self, cmd: NodeCommand) -> Option<oneshot::Sender<()>> {
         match cmd {
             NodeCommand::GetStatus { reply } => {
+                // An idle node still notices late anchors (`/health` is polled).
+                self.refresh_anchor_index();
                 let res = (|| -> Result<NodeStatus, NodeError> {
                     let utxo_count = self.store.utxo_count()?;
                     let latest_txid = self.l1_settlement.latest_anchor_txid();
@@ -1317,6 +1359,8 @@ impl NodeActor {
                         committee_quorum: self.current_committee().quorum_threshold,
                         l1_anchor_height: self.tip.l1_anchor_height,
                         latest_bitcoin_anchor_txid,
+                        anchored_height: self.anchors.latest_anchored_height(),
+                        anchor_conflict: self.anchor_conflict.clone(),
                     })
                 })();
                 let _ = reply.send(res);
@@ -1575,9 +1619,13 @@ impl NodeActor {
     ) -> Result<Vec<BlockPackage>, NodeError> {
         let mut out = Vec::new();
         let start = from_height.max(1);
-        let end = self
-            .tip
-            .height
+        // Never serve a history an anchor contradicts (from the conflict height on).
+        let servable = self
+            .anchor_conflict
+            .as_ref()
+            .map_or(self.tip.height, |c| c.height.saturating_sub(1));
+        let end = servable
+            .min(self.tip.height)
             .min(start.saturating_add(max_blocks as u64).saturating_sub(1));
         for h in start..=end {
             if let Some(pkg) = self.store.get_block_package(h)? {
@@ -2105,6 +2153,16 @@ impl NodeActor {
                 .map_err(|e| DomainError::InvalidUtreexoProof(format!("{e:?}")))?
         };
 
+        // Cheapest check first: a block an anchor contradicts is rejected before any
+        // signature or L1 verification.
+        self.refresh_anchor_index();
+        self.anchors.check(height, &package.block.hash())?;
+        if height == self.tip.height + 1
+            && package.block.header.prev_block_hash != self.tip.tip_hash
+            && self.anchors.expected(height).is_some()
+        {
+            return Err(self.rewind_unanchored_suffix(&package.block));
+        }
         self.verify_block_pegin_outputs(&package.block)?;
         let current_l1_height = self.observed_l1_height_for(package.block.header.l1_anchor_height);
         let scheduled = self.check_committee_update(&package.block)?;
@@ -2213,6 +2271,7 @@ impl NodeActor {
         self.sync_watched_vaults();
         self.block_hash_index
             .insert(self.tip.tip_hash, self.tip.height);
+        self.update_anchor_gap();
 
         if self.mode == NodeMode::Bridge {
             let store_ref = &self.store;
@@ -2419,6 +2478,157 @@ impl NodeActor {
         });
         if stale {
             self.pending_vault_update = None;
+        }
+    }
+
+    /// Merges anchors the L1 observer found since the last call (no I/O: the observer scans
+    /// in the background), persists the new winners and checks them against the local chain.
+    fn refresh_anchor_index(&mut self) {
+        let (records, next) = self.l1_settlement.anchor_records_since(self.anchor_cursor);
+        self.anchor_cursor = next;
+        let mut changed = Vec::new();
+        for rec in records {
+            if self.anchors.insert(rec) {
+                if let Err(e) = self.store.save_anchor(&rec) {
+                    tracing::error!(error = %e, l2_height = rec.l2_height, "failed to persist L1 anchor");
+                }
+                changed.push(rec.l2_height);
+            }
+        }
+        for height in changed {
+            self.check_local_block_against_index(height);
+        }
+        if self.anchoring.enforced() {
+            self.update_anchor_gap();
+        }
+    }
+
+    /// An anchor arriving after the block (the normal live case): compares it with the block
+    /// held at that height and enters the conflict state on a mismatch, without reverting.
+    fn check_local_block_against_index(&mut self, height: u64) {
+        if height == 0 || height > self.tip.height {
+            return;
+        }
+        let Some(expected) = self.anchors.expected(height) else {
+            return;
+        };
+        if self.block_hash_index.get(&expected.block_hash) == Some(&height) {
+            return;
+        }
+        let actual = self
+            .store
+            .get_block_package(height)
+            .ok()
+            .flatten()
+            .map(|p| p.block.hash())
+            .unwrap_or([0u8; 32]);
+        let source = match expected.source {
+            AnchorSource::Checkpoint => "checkpoint".to_string(),
+            AnchorSource::L1 { l1_height, l1_txid } => {
+                let mut display = l1_txid;
+                display.reverse();
+                format!("l1:{l1_height}:{}", hex::encode(display))
+            }
+        };
+        tracing::error!(
+            height,
+            anchored = %hex::encode(expected.block_hash),
+            actual = %hex::encode(actual),
+            source,
+            "L1 anchor contradicts the local chain: not serving sync from this height; \
+             operator decision required (no automatic revert)"
+        );
+        self.metrics.record_anchor_conflict();
+        if self
+            .anchor_conflict
+            .as_ref()
+            .is_none_or(|c| height < c.height)
+        {
+            self.anchor_conflict = Some(AnchorConflictInfo {
+                height,
+                anchored: hex::encode(expected.block_hash),
+                actual: hex::encode(actual),
+                source,
+            });
+        }
+    }
+
+    /// The anchored block for the next height does not extend our tip: the blocks since the
+    /// last height we hold that matches an anchor (or checkpoint) came from another history
+    /// (typically a sync peer serving a chain forged with retired keys). Those blocks are
+    /// unprotected by construction, so they are rolled back and re-synced.
+    ///
+    /// The block must carry the quorum of the committee scheduled at its height: a leaked
+    /// anchor key alone cannot make nodes rewind. A forged committee cannot be active there
+    /// yet, since activation takes at least 16 blocks and anchors come every few blocks.
+    fn rewind_unanchored_suffix(&mut self, block: &crate::domain::model::Block) -> NodeError {
+        let height = block.header.height;
+        if let Err(e) = StumpValidator::verify_committee_quorum(self.schedule.at(height), block) {
+            return e.into();
+        }
+        let target = (1..height)
+            .rev()
+            .find(|&h| {
+                self.anchors
+                    .expected(h)
+                    .is_some_and(|e| self.block_hash_index.get(&e.block_hash) == Some(&h))
+            })
+            .unwrap_or(0);
+        let steps = self.tip.height - target;
+        if steps > crate::ports::storage::MAX_UNDO_HISTORY {
+            tracing::error!(
+                height,
+                target,
+                steps,
+                "anchored block conflicts with more unanchored blocks than the undo window"
+            );
+            return DomainError::AnchorConflict {
+                height,
+                anchored: block.hash(),
+                actual: self.tip.tip_hash,
+            }
+            .into();
+        }
+        tracing::warn!(
+            height,
+            rewound_to = target,
+            blocks = steps,
+            "L1-anchored block does not extend the local chain; rolling back unanchored blocks"
+        );
+        for _ in 0..steps {
+            if let Err(e) = self.rollback_tip() {
+                return e;
+            }
+        }
+        NodeError::AnchoredForkRewound {
+            height,
+            rewound_to: self.tip.height,
+        }
+    }
+
+    /// Gap between the tip and the newest anchored height (monitoring, not consensus).
+    fn update_anchor_gap(&mut self) {
+        if !self.anchoring.enforced() {
+            return;
+        }
+        let anchored = self.anchors.latest_anchored_height().unwrap_or(0);
+        let gap = self.tip.height.saturating_sub(anchored);
+        self.metrics
+            .set_anchor_index(self.anchors.len() as u64, gap);
+        // Hysteresis: warn once per excursion; re-arm only after the gap halves.
+        if gap > self.anchoring.max_gap_blocks {
+            if !self.anchor_gap_alerted {
+                tracing::warn!(
+                    tip = self.tip.height,
+                    anchored_height = anchored,
+                    gap,
+                    max_gap_blocks = self.anchoring.max_gap_blocks,
+                    "newest L1 anchor lags the tip beyond anchoring.max_gap_blocks"
+                );
+                self.anchor_gap_alerted = true;
+            }
+        } else if gap <= self.anchoring.max_gap_blocks / 2 {
+            self.anchor_gap_alerted = false;
         }
     }
 
@@ -2752,6 +2962,8 @@ impl NodeActor {
             Proof::<BitcoinNodeHash>::deserialize(Cursor::new(&package.proof_bytes))
                 .map_err(|e| DomainError::InvalidUtreexoProof(format!("{e:?}")))?
         };
+        self.anchors
+            .check(package.block.header.height, &package.block.hash())?;
         self.verify_block_pegin_outputs(&package.block)?;
         let current_l1_height = self.observed_l1_height_for(package.block.header.l1_anchor_height);
         let expected = self.schedule.at(package.block.header.height);
@@ -2849,6 +3061,13 @@ impl NodeActor {
             self.zk_tree = Some(recover_zk_tree_at_height(&self.store, self.tip.height)?);
         }
 
+        if self
+            .anchor_conflict
+            .as_ref()
+            .is_some_and(|c| c.height > self.tip.height)
+        {
+            self.anchor_conflict = None;
+        }
         self.metrics.clamp_zk_last_proven_height(self.tip.height);
         tracing::warn!(
             mode = self.mode_label(),
@@ -3178,6 +3397,14 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     }
                 }
 
+                let mut anchors = AnchorIndex::new(config.checkpoints);
+                for rec in store.load_anchors()? {
+                    anchors.insert(rec);
+                }
+                config
+                    .l1_settlement
+                    .set_anchor_keys(config.anchoring.keys.clone());
+
                 Ok(NodeActor {
                     mode: config.mode,
                     chain_id: config.chain_id,
@@ -3201,6 +3428,11 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     pending_compact: HashMap::new(),
                     pending_compact_order: VecDeque::new(),
                     block_hash_index,
+                    anchors,
+                    anchor_cursor: 0,
+                    anchoring: config.anchoring,
+                    anchor_conflict: None,
+                    anchor_gap_alerted: false,
                     events: events_clone,
                     metrics: config.metrics,
                 })
@@ -3210,6 +3442,19 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                 Ok(mut actor) => {
                     actor.refresh_chain_gauges();
                     actor.sync_watched_vaults();
+                    // Persisted anchors and checkpoints against the stored chain, then
+                    // whatever the observer already found.
+                    let known: Vec<u64> = actor
+                        .anchors
+                        .checkpoints()
+                        .keys()
+                        .copied()
+                        .chain(actor.anchors.anchors().map(|a| a.l2_height))
+                        .collect();
+                    for height in known {
+                        actor.check_local_block_against_index(height);
+                    }
+                    actor.refresh_anchor_index();
                     let _ = init_tx.send(Ok(()));
                     let mut shutdown_reply = None;
                     while let Some(traced) = cmd_rx.blocking_recv() {

@@ -2,6 +2,7 @@ pub mod api_guard;
 pub mod bft_driver;
 pub mod bitcoin_taproot;
 pub mod bridge_service;
+pub mod checkpoint_file;
 pub mod committee_file;
 pub mod genesis_file;
 pub mod grpc_api;

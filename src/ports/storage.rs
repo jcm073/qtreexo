@@ -72,6 +72,13 @@ pub trait StateRepository {
         &self,
         epoch: &crate::domain::vault::VaultEpoch,
     ) -> Result<(), RepositoryError>;
+    /// Winning L1 anchor per L2 height (R6; ascending height).
+    fn load_anchors(&self) -> Result<Vec<crate::domain::anchor::AnchorRecord>, RepositoryError>;
+    /// Stores (or replaces, when an earlier anchor wins) the anchor of its L2 height.
+    fn save_anchor(
+        &self,
+        anchor: &crate::domain::anchor::AnchorRecord,
+    ) -> Result<(), RepositoryError>;
     fn load_genesis_hash(&self) -> Result<Option<Hash256>, RepositoryError>;
     fn save_genesis_hash(&self, genesis_hash: &Hash256) -> Result<(), RepositoryError>;
 

@@ -4,7 +4,8 @@
 #      all nodes agree on the same block,
 #   2. the Bridge publishes anchors at every L1_ANCHOR_INTERVAL blocks: a plain `QTRX`
 #      anchor and, at a ZK epoch boundary, a `QTRZ` anchor embedding the epoch proof;
-#      each anchor tx must be confirmed on L1 and pay the recorded Taproot output,
+#      each anchor tx must be confirmed on L1 and pay the recorded Taproot output, and every
+#      node must index the authorized anchors (R6) with no anchor conflict,
 #   3. (--pegin) a `QPI1` Peg-In deposit to the vault is minted on L2 after 6 confirmations,
 #   4. (--vault-rotate) on-chain vault replacement (normal path: committee quorum + consent of
 #      the current vault key + possession of the new keys): deposits to the new vault and to
@@ -135,6 +136,26 @@ zk_hash="$(jq -r --argjson h "$EPOCH" 'map(select(.commitment.l2_height == $h)) 
 api "$BRIDGE/zk/epochs/1/$EPOCH/proof" | jq -e '.public_inputs.end_height' >/dev/null \
   || { echo "FAIL: bridge does not serve the epoch proof 1..$EPOCH" >&2; exit 1; }
 echo "  epoch 1..$EPOCH proof served by the Bridge; QTRZ zk_proof_hash ${zk_hash:0:16}…"
+
+# R6: every node indexes the authorized anchors (6 L1 confirmations) and agrees with them.
+all_indexed() {
+  local line="" ok=true
+  for n in "${ALL[@]}"; do
+    local s a c
+    s="$(curl -fsS --max-time 3 "$n/health" 2>/dev/null || true)"
+    a="$(jq -r '.anchored_height // empty' <<<"$s" 2>/dev/null || true)"
+    c="$(jq -c '.anchor_conflict' <<<"$s" 2>/dev/null || true)"
+    if [[ -n "$c" && "$c" != "null" ]]; then
+      echo; echo "FAIL: node $n reports an anchor conflict: $c" >&2; exit 1
+    fi
+    line+=" ${n##*:}=${a:-none}"
+    [[ -n "$a" && "$a" -ge "$EPOCH" ]] || ok=false
+  done
+  printf '\r  anchored_height:%s   ' "$line"
+  $ok
+}
+wait_for "every node indexed the L1 anchor of L2 $EPOCH without conflicts" all_indexed
+echo
 
 # ---------------------------------------------------------------------------------------
 if ! $PEGIN; then

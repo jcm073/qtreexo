@@ -14,7 +14,7 @@ O Qtreexo utiliza **ZK-STARK** (*Zero-Knowledge Scalable Transparent Argument of
 | **Resistência quântica** | Quebrável pelo algoritmo de Shor | **Pós-quântica** (alinhada a `ML-DSA-65`, `ML-KEM-768` e `BIP-360 P2MR`) |
 | ***Trusted Setup*** | Exige cerimônia inicial (*toxic waste*) | **100% transparente** (zero setup confiável) |
 | **Tamanho da prova** | ~200–500 bytes | Maior (comprimida em `zstd`, teto anti-zip-bomb de `8 MiB`), mas **nunca vai inteira para o Bitcoin L1** |
-| **Âncora no Bitcoin L1** | Direta | Ancoramos apenas o compromisso **`QTRZ`** (**224 B** Tapscript/P2MR + **48 B** `OP_RETURN` com `zk_proof_hash`), mantendo a prova completa na L2 (REST/gRPC) |
+| **Âncora no Bitcoin L1** | Direta | Ancoramos apenas o compromisso **`QTRZ`** (**224 B** Tapscript/P2MR + **80 B** `OP_RETURN` v2 com o hash do bloco e o `commitment_hash`, que cobre o `zk_proof_hash`), mantendo a prova completa na L2 (REST/gRPC) |
 
 > **Precisão conceitual (Validade vs. Privacidade):** no Qtreexo, o STARK atua como uma **prova sucinta e transparente de validade/integridade** sobre o estado da L2 (conservação de saldos, teto de subsídio, existência de UTXOs e ausência de *double-spend*), e não como moeda anônima para ocultar valores ou endereços como no Zcash.
 
@@ -81,14 +81,14 @@ Hashes tradicionais (**SHA-256**, **BLAKE3**) usam operações bit-a-bit (`XOR`,
 | **O que prova em circuito** | Conservação `tx_in = tx_out + fee` em 64-bit, limite `coinbase <= subsídio + fees` e delta UTXO do bloco. | Tudo do 4A **+** **inclusão Merkle de 32 níveis** de cada input na `old_root`, substituição da folha gasta por **`SPENT_TOMBSTONE`** (**anti-*double-spend* in-circuit**), inserção sequencial em `next_leaf_index`, subsídio dinâmico por altura (suporta *halving* dentro da época) e **`tx_io_commitment` in-circuit**. |
 | **Estado necessário ao verificador** | Cabeçalho do bloco | Apenas **40 bytes** (`ZkAccumulatorState`: `root` 32 B + `next_leaf_index` 8 B) + `compute_stateless_epoch_io_commitment` |
 | **Proteção anti-*Rogue Bridge*** | Cabeçalhos vinculados | O verificador *stateless* (`0` UTXOs em disco) recalcula `tx_io_commitment` sobre `&[BlockPackage]` em sub-milissegundo e garante que a prova cobriu exatamente as transações assinadas pelo BFT. |
-| **Âncora Bitcoin L1** | `QTRX` (**112 B** Tapscript + **48 B** `OP_RETURN`) | Dual **`QTRX` (112 B)** / **`QTRZ` (224 B Tapscript/P2MR + 48 B `OP_RETURN`)**, com verificação criptográfica obrigatória pré-âncora |
+| **Âncora Bitcoin L1** | `QTRX` (**112 B** Tapscript + **48 B** `OP_RETURN`) | Dual **`QTRX` (112 B)** / **`QTRZ` (224 B Tapscript/P2MR + 80 B `OP_RETURN` v2)**, com verificação criptográfica obrigatória pré-âncora |
 
 ```mermaid
 flowchart LR
     B["Bridge Node (Poseidon2UtxoTree 32 niveis)"] -->|"Extrai witness de 1..=64 blocos"| E["QtreexoEpochStateAir (Plonky3 BabyBear)"]
     E -->|"Prova STARK zstd + tx_io_commitment"| V["Validator / Watchtower Stateless (40 B estado + 0 UTXOs)"]
     V -->|"verify_epoch + compute_stateless_epoch_io_commitment"| OK["Transicao L2 Validada"]
-    E -->|"Compromisso QTRZ (224 B Tapscript/P2MR + 48 B OP_RETURN)"| L1["Bitcoin L1 (P2TR / BIP-360 P2MR)"]
+    E -->|"Compromisso QTRZ (224 B Tapscript/P2MR + 80 B OP_RETURN v2)"| L1["Bitcoin L1 (P2TR / BIP-360 P2MR)"]
 ```
 
 ---
@@ -115,5 +115,5 @@ flowchart LR
 | [poseidon2_accumulator.rs](src/adapters/poseidon2_accumulator.rs) | `Poseidon2UtxoTree`, `spent_tombstone_leaf()`, codificação rate-8 `QTRX_UTXO_V1`, `compute_stateless_epoch_io_commitment()` e checkpoints `zstd` |
 | [plonky3_epoch_air.rs](src/adapters/plonky3_epoch_air.rs) | `QtreexoEpochStateAir` (`511` cols, grau `<= 3`), gadget `Poseidon2BabyBear<16>` em Rust seguro e construtor de traço da época |
 | [plonky3_prover.rs](src/adapters/plonky3_prover.rs) | Configuração `BabyBear` / `BinomialExtensionField<4>` / `TwoAdicFriPcs` (`100` bits FRI), `QtreexoBlockAir` (4A) e `Plonky3BlockProver` (4A + 4B) |
-| [l1.rs](src/domain/l1.rs) | Serialização dual `L2AnchorCommitment` (`QTRX` 112 B / `QTRZ` 224 B + `OP_RETURN` 48 B) |
+| [l1.rs](src/domain/l1.rs) | Serialização dual `L2AnchorCommitment` (`QTRX` 112 B / `QTRZ` 224 B + `OP_RETURN` v2 80 B) |
 | [zk_stark_tests.rs](tests/zk_stark_tests.rs) | Testes de paridade `Poseidon2`, solidez polinomial do AIR, trabalhadores assíncronos, REST/gRPC, âncora `QTRZ` P2TR/P2MR e rollback |

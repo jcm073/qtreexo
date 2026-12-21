@@ -156,6 +156,16 @@ pub enum DomainError {
     VaultUpdateHashMismatch,
     #[error("Peg-In at L1 height {l1_height} pays no vault accepting deposits at that height")]
     PegInVaultNotAccepted { l1_height: u64 },
+    #[error(
+        "block {} at height {height} contradicts the L1 anchor/checkpoint {}",
+        hex::encode(.actual),
+        hex::encode(.anchored)
+    )]
+    AnchorConflict {
+        height: u64,
+        anchored: [u8; 32],
+        actual: [u8; 32],
+    },
     #[error("insufficient spendable balance: available {available}, needed {needed}")]
     InsufficientBalance { available: u64, needed: u64 },
     #[error("epoch chain has {steps} steps, above the limit {max}")]

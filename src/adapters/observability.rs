@@ -227,6 +227,9 @@ pub struct QtreexoMetrics {
     l1_anchor_height: Gauge<u64>,
     l1_pegouts_committed_total: Counter<u64>,
     l1_pegin_rejected_vault_total: Counter<u64>,
+    l1_anchor_conflicts_total: Counter<u64>,
+    l1_anchor_gap_blocks: Gauge<u64>,
+    l1_anchors_indexed: Gauge<u64>,
     api_requests_total: Counter<u64>,
     api_request_duration_seconds: Histogram<f64>,
     api_rejected_total: Counter<u64>,
@@ -309,6 +312,20 @@ impl QtreexoMetrics {
                 .with_description(
                     "QPI1 deposits seen on a vault that did not accept deposits at their L1 height",
                 )
+                .build(),
+            l1_anchor_conflicts_total: meter
+                .u64_counter("qtreexo.l1.anchor.conflicts")
+                .with_description(
+                    "Authorized L1 anchors (or checkpoints) contradicting a block this node holds",
+                )
+                .build(),
+            l1_anchor_gap_blocks: meter
+                .u64_gauge("qtreexo.l1.anchor.gap_blocks")
+                .with_description("L2 blocks between the tip and the newest L1-anchored height")
+                .build(),
+            l1_anchors_indexed: meter
+                .u64_gauge("qtreexo.l1.anchors.indexed")
+                .with_description("L2 heights with an authorized, mature L1 anchor")
                 .build(),
             api_requests_total: meter
                 .u64_counter("qtreexo.api.requests")
@@ -531,6 +548,15 @@ impl QtreexoMetrics {
 
     pub fn record_pegin_expired_vault(&self) {
         self.l1_pegin_rejected_vault_total.add(1, &[]);
+    }
+
+    pub fn record_anchor_conflict(&self) {
+        self.l1_anchor_conflicts_total.add(1, &[]);
+    }
+
+    pub fn set_anchor_index(&self, anchored: u64, gap_blocks: u64) {
+        self.l1_anchors_indexed.record(anchored, &[]);
+        self.l1_anchor_gap_blocks.record(gap_blocks, &[]);
     }
 
     pub fn record_api_request(&self, protocol: &str, route: &str, status: &str, secs: f64) {

@@ -4,6 +4,7 @@ use blockchain::adapters::bitcoin_taproot::{
     BitcoinNetwork, L1OutputMode, TaprootKeypair, derive_anchor_p2mr_output,
     derive_anchor_taproot_output, parse_bitcoin_address_script,
 };
+use blockchain::adapters::checkpoint_file::{add_checkpoint, load_checkpoints_file};
 use blockchain::adapters::committee_file::{
     CommitteeEpochJson, CommitteeScheduleJson, CommitteeUpdateJson,
 };
@@ -27,6 +28,9 @@ use blockchain::adapters::peer_identity::{Libp2pPeerVerifier, sign_with_peer_ide
 use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::adapters::vault_file::{VaultProposal, VaultUpdateJson, VaultsJson};
+use blockchain::domain::anchor::{
+    AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS, parse_checkpoint,
+};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::genesis::Genesis;
 use blockchain::domain::l1::PegOutBurnProof;
@@ -159,6 +163,10 @@ struct StartArgs {
     /// proof (so it can be promoted to `QTRZ`) before falling back to a plain `QTRX` anchor
     #[arg(long, env = "QTREEXO_L1_ANCHOR_ZK_WAIT_SECS", default_value_t = 120)]
     l1_anchor_zk_wait_secs: u64,
+    /// On a network that enforces L1 anchors, how long a validator retries the initial
+    /// Esplora anchor scan (Esplora may still be starting) before refusing to start
+    #[arg(long, env = "QTREEXO_L1_STARTUP_TIMEOUT_SECS", default_value_t = 120)]
+    l1_startup_timeout_secs: u64,
     /// Background Esplora L1 tip polling interval in seconds
     #[arg(long, env = "QTREEXO_L1_POLL_SECS", default_value_t = 15)]
     l1_poll_secs: u64,
@@ -235,6 +243,13 @@ struct StartArgs {
     /// <relay>/p2p-circuit/p2p/<this PeerId> and DCUtR hole-punches a direct connection
     #[arg(long)]
     p2p_relay: Vec<String>,
+    /// Trusted checkpoint `<height>:<block hash hex>` (repeatable). Like an L1 anchor, a block
+    /// at that height must have that hash; checkpoints take precedence over anchors
+    #[arg(long = "checkpoint")]
+    checkpoints: Vec<String>,
+    /// `checkpoints.json` distributed with a release (`genesis_hash` + `[{height, block_hash}]`)
+    #[arg(long, env = "QTREEXO_CHECKPOINTS_FILE")]
+    checkpoints_file: Option<PathBuf>,
 }
 
 fn parse_peer_ids(values: &[String], flag: &str) -> Result<Vec<libp2p::PeerId>, String> {
@@ -285,6 +300,14 @@ enum GenesisCommand {
         /// the safety floor (continuing members >= new quorum); omit for the floor only
         #[arg(long)]
         max_member_changes_per_update: Option<u32>,
+        /// x-only key (hex) authorized to anchor the chain on Bitcoin L1 (repeatable, at most
+        /// 3). Only anchors spending one of these keys order competing histories (R6); none:
+        /// anchors are not enforced
+        #[arg(long = "anchor-key")]
+        anchor_keys: Vec<String>,
+        /// Warn when the newest anchored height lags the tip by more than this many blocks
+        #[arg(long, default_value_t = DEFAULT_ANCHOR_MAX_GAP_BLOCKS)]
+        anchor_max_gap_blocks: u64,
         /// Output file (default: stdout)
         #[arg(long)]
         out: Option<PathBuf>,
@@ -1672,6 +1695,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 timestamp,
                 activation_delay,
                 max_member_changes_per_update,
+                anchor_keys,
+                anchor_max_gap_blocks,
                 out,
             } => {
                 let committee = members
@@ -1704,6 +1729,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rotation: RotationParams {
                         activation_delay,
                         max_member_changes_per_update,
+                    },
+                    anchoring: AnchoringParams {
+                        keys: anchor_keys
+                            .iter()
+                            .map(|k| parse_hash32(k, "--anchor-key"))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        max_gap_blocks: anchor_max_gap_blocks,
                     },
                 };
                 let n = genesis.committee.len();
@@ -1826,6 +1858,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 l1_anchor_interval,
                 l1_anchor_zk_wait_secs,
                 l1_poll_secs,
+                l1_startup_timeout_secs,
                 l1_output_mode,
                 otlp_endpoint,
                 otel_service_name,
@@ -1847,6 +1880,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 p2p_allow_private_addrs,
                 p2p_relay_server,
                 p2p_relay,
+                checkpoints,
+                checkpoints_file,
             } = *args;
             if zk_epoch_blocks > MAX_ZK_EPOCH_BLOCKS as u64 {
                 return Err(format!(
@@ -1955,7 +1990,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cfg.rotation = g.rotation;
                 cfg.vault = g.vault();
                 cfg.vault_rotation = g.vault_rotation;
+                cfg.anchoring = g.anchoring.clone();
             }
+            let mut trusted_checkpoints = std::collections::BTreeMap::new();
+            if let Some(path) = &checkpoints_file {
+                let g = genesis_hash.ok_or("--checkpoints-file requires --genesis")?;
+                for entry in load_checkpoints_file(path, &g)? {
+                    add_checkpoint(&mut trusted_checkpoints, entry)?;
+                }
+            }
+            for c in &checkpoints {
+                add_checkpoint(&mut trusted_checkpoints, parse_checkpoint(c)?)?;
+            }
+            if !trusted_checkpoints.is_empty() {
+                tracing::info!(
+                    count = trusted_checkpoints.len(),
+                    "Trusted checkpoints loaded"
+                );
+            }
+            cfg.checkpoints = trusted_checkpoints.clone();
+            let anchoring_enforced = cfg.anchoring.enforced();
             cfg.btc_network = BitcoinNetwork::from_str(&btc_network)?;
             let committee_horizon = genesis
                 .as_ref()
@@ -1980,8 +2034,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut l1_poller_shutdown = None;
             let mut l1_anchor_task = None;
-            let esplora_enabled =
-                esplora_url.is_some() || has_genesis_vault || l1_anchor_sk.is_some();
+            let esplora_enabled = esplora_url.is_some()
+                || has_genesis_vault
+                || l1_anchor_sk.is_some()
+                || anchoring_enforced;
             if esplora_enabled {
                 let settlement = build_esplora_settlement(
                     esplora_url.clone(),
@@ -1996,6 +2052,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     Ok(tip) => tracing::info!(tip_height = tip, "Connected to Bitcoin L1 Esplora"),
                     Err(e) => tracing::warn!(error = %e, "Initial Esplora tip refresh failed"),
+                }
+                if anchoring_enforced {
+                    // Load the anchor index before syncing a single block (R6).
+                    blockchain::ports::settlement::L1Settlement::set_anchor_keys(
+                        settlement.as_ref(),
+                        cfg.anchoring.keys.clone(),
+                    );
+                    // Validators retry with backoff (Esplora may still be starting); other
+                    // nodes try once and let the background poller catch up.
+                    let deadline = std::time::Instant::now()
+                        + Duration::from_secs(if validator_seed.is_some() {
+                            l1_startup_timeout_secs
+                        } else {
+                            0
+                        });
+                    let mut backoff = Duration::from_secs(1);
+                    let scan = loop {
+                        let s = settlement.clone();
+                        let res = tokio::task::spawn_blocking(move || s.refresh_anchors()).await?;
+                        match res {
+                            Err(e) if std::time::Instant::now() + backoff < deadline => {
+                                tracing::warn!(
+                                    error = %e,
+                                    retry_in_secs = backoff.as_secs(),
+                                    "L1 anchor scan failed; retrying"
+                                );
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(Duration::from_secs(10));
+                            }
+                            other => break other,
+                        }
+                    };
+                    match scan {
+                        Ok(n) => tracing::info!(anchors = n, "L1 anchor index loaded"),
+                        Err(e) if validator_seed.is_some() && trusted_checkpoints.is_empty() => {
+                            return Err(format!(
+                                "this network enforces L1 anchors and the Esplora scan failed \
+                                 ({e}); a validator does not start without Bitcoin access or a \
+                                 trusted --checkpoint/--checkpoints-file"
+                            )
+                            .into());
+                        }
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "L1 anchor scan failed: syncing WITHOUT protection against \
+                             long-range attacks beyond the trusted checkpoints"
+                        ),
+                    }
+                    if let Some(sk) = &l1_anchor_sk {
+                        let xonly = TaprootKeypair::from_hex(sk)?
+                            .x_only_public_key()?
+                            .serialize();
+                        if !cfg.anchoring.keys.contains(&xonly) {
+                            tracing::warn!(
+                                "--l1-anchor-sk is not one of the genesis anchoring.keys: \
+                                 its anchors will be ignored by every node"
+                            );
+                        }
+                    }
                 }
                 l1_poller_shutdown =
                     Some(settlement.spawn_poller(Duration::from_secs(l1_poll_secs.max(1))));
@@ -2600,7 +2715,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Dry-Run L2 Anchor Commitment ({:?}):", mode);
                 println!("{}", serde_json::to_string_pretty(&commitment)?);
                 println!(
-                    "Commitment BLAKE3 Digest (OP_RETURN 48B): {}",
+                    "OP_RETURN v2 payload (80 B): {}",
                     hex::encode(commitment.op_return_payload())
                 );
                 match mode {

@@ -1,10 +1,11 @@
 //! Network genesis: the single source of truth every node of one network must share
-//! (chain id, Bitcoin L1 network, genesis committee with PeerIds, the first Peg-In vault and
-//! the rotation rules of committees and vaults).
+//! (chain id, Bitcoin L1 network, genesis committee with PeerIds, the first Peg-In vault,
+//! the rotation rules of committees and vaults, and the keys authorized to anchor on L1).
 //!
 //! `genesis_hash` covers the canonical postcard encoding, not the file bytes, so formatting
 //! or key order of the JSON file never changes a network's identity.
 
+use crate::domain::anchor::AnchoringParams;
 use crate::domain::crypto::{Hash256, hash};
 use crate::domain::error::DomainError;
 use crate::domain::model::{CommitteeConfig, CommitteeEpoch, CommitteeMember};
@@ -32,6 +33,8 @@ pub struct Genesis {
     pub rotation: RotationParams,
     /// Vault replacement windows, in Bitcoin blocks.
     pub vault_rotation: VaultRotationParams,
+    /// Keys whose L1 anchors order competing histories (R6), and the gap alert threshold.
+    pub anchoring: AnchoringParams,
 }
 
 impl Genesis {
@@ -59,6 +62,7 @@ impl Genesis {
             v.validate()?;
         }
         self.vault_rotation.validate()?;
+        self.anchoring.validate()?;
         Ok(())
     }
 

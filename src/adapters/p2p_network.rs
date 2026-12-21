@@ -265,6 +265,7 @@ fn domain_error_is_peer_fault(err: &DomainError) -> bool {
             | DomainError::MalformedSignature
             | DomainError::UnsupportedVersion(_)
             | DomainError::InvalidChainId { .. }
+            | DomainError::AnchorConflict { .. }
             | DomainError::TooManyTransactionsInBlock { .. }
             | DomainError::TooManyInputsInTx { .. }
             | DomainError::TooManyOutputsInTx { .. }
@@ -2618,7 +2619,45 @@ async fn handle_sync_event(
                         );
                         blocks.sort_by_key(|p| p.block.header.height);
                         for pkg in blocks {
-                            let _ = node_handle.apply_remote_block(pkg).await;
+                            match node_handle.apply_remote_block(pkg).await {
+                                Err(NodeError::Domain(DomainError::AnchorConflict {
+                                    height, ..
+                                })) => {
+                                    // A history the L1 anchors contradict (R6): never ask
+                                    // this peer again.
+                                    tracing::warn!(
+                                        %peer,
+                                        height,
+                                        "sync peer served a block contradicting an L1 anchor; graylisted"
+                                    );
+                                    metrics.record_p2p_message(
+                                        "in",
+                                        "sync_unicast",
+                                        "anchor_conflict",
+                                    );
+                                    swarm.behaviour_mut().gossipsub.blacklist_peer(&peer);
+                                    let _ = swarm.disconnect_peer_id(peer);
+                                    break;
+                                }
+                                Err(NodeError::AnchoredForkRewound { rewound_to, .. }) => {
+                                    // This peer serves the anchored history: resume from it.
+                                    dispatch_sync_request(
+                                        swarm,
+                                        &peer,
+                                        SyncRequest::GetBlocks {
+                                            from_height: rewound_to + 1,
+                                            max_blocks: 64,
+                                        },
+                                        trace_propagation,
+                                        None,
+                                        tracing::Span::current(),
+                                        pending_sync,
+                                        metrics,
+                                    );
+                                    break;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     SyncResponse::BlockTxs { block_hash, txs } => {

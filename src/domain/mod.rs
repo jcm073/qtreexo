@@ -1,3 +1,4 @@
+pub mod anchor;
 pub mod bft;
 pub mod crypto;
 pub mod error;

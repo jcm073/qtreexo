@@ -5,6 +5,7 @@
 //! whitespace or key order in the file never matters.
 
 use crate::adapters::bitcoin_taproot::{BitcoinNetwork, vault_address};
+use crate::domain::anchor::{AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS};
 use crate::domain::crypto::MlDsaPublicKey;
 use crate::domain::genesis::Genesis;
 use crate::domain::model::CommitteeMember;
@@ -133,6 +134,31 @@ impl Default for GenesisVaultRotationJson {
     }
 }
 
+/// L1 anchoring authority (`anchoring` section; optional: no keys = anchors not enforced).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisAnchoringJson {
+    /// x-only secp256k1 keys (hex) whose P2TR key-path spends authorize an anchor (at most 3).
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// Warn when the newest anchored height lags the tip by more than this (monitoring only).
+    #[serde(default = "default_max_gap")]
+    pub max_gap_blocks: u64,
+}
+
+fn default_max_gap() -> u64 {
+    DEFAULT_ANCHOR_MAX_GAP_BLOCKS
+}
+
+impl Default for GenesisAnchoringJson {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            max_gap_blocks: DEFAULT_ANCHOR_MAX_GAP_BLOCKS,
+        }
+    }
+}
+
 /// Committee rotation rules (`rotation` section; optional, defaults below).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -172,6 +198,8 @@ pub struct GenesisJson {
     pub rotation: GenesisRotationJson,
     #[serde(default)]
     pub vault_rotation: GenesisVaultRotationJson,
+    #[serde(default)]
+    pub anchoring: GenesisAnchoringJson,
 }
 
 fn parse_chain_id_hex(s: &str) -> Result<u32, GenesisFileError> {
@@ -208,6 +236,17 @@ impl GenesisJson {
                     .map_err(|e| invalid(format!("vaults[{i}]: {e}")))?,
             );
         }
+        let mut anchor_keys = Vec::with_capacity(self.anchoring.keys.len());
+        for (i, k) in self.anchoring.keys.iter().enumerate() {
+            anchor_keys.push(
+                hex::decode(k.trim())
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .ok_or_else(|| {
+                        invalid(format!("anchoring.keys[{i}] must be 32 bytes of hex"))
+                    })?,
+            );
+        }
         let genesis = Genesis {
             chain_id,
             btc_network: self.btc_network.clone(),
@@ -221,6 +260,10 @@ impl GenesisJson {
             vault_rotation: VaultRotationParams {
                 grace_l1_blocks: self.vault_rotation.grace_l1_blocks,
                 emergency_delay_l1_blocks: self.vault_rotation.emergency_delay_l1_blocks,
+            },
+            anchoring: AnchoringParams {
+                keys: anchor_keys,
+                max_gap_blocks: self.anchoring.max_gap_blocks,
             },
         };
         genesis.validate().map_err(|e| invalid(e.to_string()))?;
@@ -260,6 +303,10 @@ impl GenesisJson {
             vault_rotation: GenesisVaultRotationJson {
                 grace_l1_blocks: genesis.vault_rotation.grace_l1_blocks,
                 emergency_delay_l1_blocks: genesis.vault_rotation.emergency_delay_l1_blocks,
+            },
+            anchoring: GenesisAnchoringJson {
+                keys: genesis.anchoring.keys.iter().map(hex::encode).collect(),
+                max_gap_blocks: genesis.anchoring.max_gap_blocks,
             },
         })
     }

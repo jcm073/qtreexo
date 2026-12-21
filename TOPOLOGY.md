@@ -9,7 +9,7 @@ Este documento detalha a topologia distribuída do **Qtreexo** (crate `blockchai
 O sistema adota uma topologia dual inspirada em Utreexo + BFT Federado:
 
 - **Bridge Node (`--mode bridge`)**: Mantém o acumulador Utreexo completo (`MemForest`), o acumulador dual esparso de profundidade 32 **`Poseidon2UtxoTree`**, índice $O(1)$ anti-DoS pré-assinatura, `UTXO_TABLE` para consultas de saldo, mempool completa (validando `SingleKey` + `MastScript`), observação/âncora **Bitcoin L1 via Esplora** (`p2tr` / `p2mr`), provas Utreexo + `spent_utxos` e worker opcional em background `--zk-prover --zk-epoch-blocks <1..=64>` (`spawn_zk_prover_worker` em `spawn_blocking` usando `Plonky3`) sem bloquear o `NodeActor` nem o consenso BFT.
-- **Validator Node (`--mode validator`)**: Nó **100% *stateless*** que valida blocos apenas com o `Stump` Utreexo (kilobytes de RAM), executa `BftDriver` ($N \ge 4$, `Propose/Prevote/Precommit`), verifica scripts **L2 MAST P2MR** e assinaturas `ML-DSA-65` em paralelo via `rayon`, persiste recibos `pegouts`/`l1_anchors` e mantém `0` registros na `UTXO_TABLE`.
+- **Validator Node (`--mode validator`)**: Nó **100% *stateless*** que valida blocos apenas com o `Stump` Utreexo (kilobytes de RAM), executa `BftDriver` ($N \ge 4$, `Propose/Prevote/Precommit`), verifica scripts **L2 MAST P2MR** e assinaturas `ML-DSA-65` em paralelo via `rayon`, persiste recibos `pegouts`/`l1_anchors`, mantém o índice de âncoras L1 autorizadas (`anchors`, R6) lido do Esplora e mantém `0` registros na `UTXO_TABLE`.
 - **Cliente / Wallet CLI / Indexador**: Interage via API HTTP/JSON (`axum`), API **gRPC** binária HTTP/2 (`tonic` + `zstd` + `tonic-health` + `tonic-reflection`) ou diretamente sobre o banco local quando offline, utilizando `wallet.key` cifrado com `Argon2id` + `ChaCha20-Poly1305` (suportando transferências padrão, `peg-out`, `peg-out-proof` e `anchor-l1`).
 
 ```mermaid
@@ -78,7 +78,7 @@ Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis 
 | **API gRPC (`tonic` + `protox`)** | `TCP` / `HTTP/2` + Protobuf + `zstd` | Desativada por padrão; recomendado **`50051`** | `--grpc-listen` / `--api-token` / `--api-rate-limit-rps` | Interface binária (`qtreexo.v1.QtreexoNode`, 19 RPCs incluindo `GetBlockZkProof`, `VerifyBlockZkProof`, `GetEpochZkProof` e `VerifyEpochZkProof`), **`grpc.health.v1.Health`** (isentada de token para K8s), **Reflection v1/v1alpha** e `ApiGuard` |
 | **Prometheus `/metrics`** | `TCP` / `HTTP/1.1` (`text/plain`) | Desativada por padrão; recomendado **`9090`** (rede interna) | `--metrics-listen` | Exportador dedicado `opentelemetry-prometheus` expondo `qtreexo_*` sem necessidade de expor a API de clientes |
 | **OpenTelemetry APM (OTLP)** | `TCP` / `HTTP/2` OTLP/gRPC + `zstd` | Desativado por padrão; recomendado **`4317/TCP`** (*outbound*) | `--otlp-endpoint` / `--otel-service-name` / `--log-format` | Envio em lote de Traces (com W3C `traceparent`; spans ZK `zk.*` atravessam `spawn_blocking` e o worker usa *span link*), Métricas e Logs estruturados para Jaeger / Grafana LGTM / Datadog |
-| **Conector Bitcoin L1 (`esplora-client`)** | `HTTPS/HTTP` REST (Esplora API) + BIP-341 P2TR / BIP-360 P2MR | **`443/TCP`** (Signet/Mainnet) ou **`3002/TCP`** (Regtest local) | `--esplora-url` / `--l1-output-mode` / `--l1-anchor-sk` (rede Bitcoin e cofre vêm do `--genesis`) | Observação de depósitos Peg-In (`OP_RETURN "QPI1"`), polling de altura L1 em `spawn_blocking` e broadcast de âncoras P2TR (`p2tr`) ou P2MR (`p2mr`, bloqueado em `mainnet`) |
+| **Conector Bitcoin L1 (`esplora-client`)** | `HTTPS/HTTP` REST (Esplora API) + BIP-341 P2TR / BIP-360 P2MR | **`443/TCP`** (Signet/Mainnet) ou **`3002/TCP`** (Regtest local) | `--esplora-url` / `--l1-output-mode` / `--l1-anchor-sk` (rede Bitcoin e cofre vêm do `--genesis`) | Observação de depósitos Peg-In (`OP_RETURN "QPI1"`) nos cofres do cronograma, polling de altura L1 em `spawn_blocking`, broadcast de âncoras P2TR (`p2tr`) ou P2MR (`p2mr`, bloqueado em `mainnet`) e leitura das âncoras autorizadas (`/address/{chave de âncora}/txs`, paginado; R6). Com `anchoring.keys` na gênese, todo nó usa o Esplora; validadores sem acesso e sem `--checkpoint` não iniciam |
 | **Banco de Dados (`redb`)** | **Embutido (*in-process*, arquivo local)** | **Nenhuma porta de rede** (sem socket TCP/UDP) | `--db-path` | Persistência ACID Copy-on-Write direta em arquivo local com lock exclusivo do processo |
 
 ### Tópicos `Gossipsub` e Framing (`zstd` + `postcard`)
@@ -138,13 +138,20 @@ sequenceDiagram
     opt Altura recebida > altura local + 1
         V->>B: Unicast [/qtreexo/<chain_id>/sync/1.0.0] SyncRequest::GetBlocks { from_height, max_blocks: 64 }
         B-->>V: Unicast SyncResponse::Blocks(Vec<BlockPackage>)
+        V->>V: Confere o hash de cada bloco contra o AnchorIndex (âncora L1 autorizada ou checkpoint)
+        alt Bloco contradiz a âncora da altura
+            V->>V: Recusa (AnchorConflict) e põe o peer na blacklist do gossipsub
+        else Bloco ancorado não estende o topo local
+            V->>V: Desfaz os blocos não ancorados (após conferir o quorum) e reinicia o sync pelo peer honesto
+        end
     end
 
     Note over B,L1: 5. Liquidacao Bitcoin L1 (Peg-In QPI1, Epoca ZK-STARK QTRZ e Peg-Out)
-    B->>L1: Polling Esplora (/blocks/tip/height + /address/vault/utxo)
+    B->>L1: Polling Esplora (/blocks/tip/height + /address/{cofre}/utxo + /address/{chave de âncora}/txs)
     L1-->>B: Depositos Peg-In com 6+ confirmacoes (OP_RETURN QPI1)
     B->>B: Worker --zk-prover gera/verifica prova Plonky3 de epoca 1..=64 (Poseidon2UtxoTree + tx_io_commitment)
-    B->>L1: POST /tx (Ancora BIP-341 P2TR ou BIP-360 P2MR OP_2 + QTRZ 224B / QTRX 112B + OP_RETURN 48B)
+    B->>L1: POST /tx (Ancora BIP-341 P2TR ou BIP-360 P2MR OP_2 + QTRZ 224B / QTRX 112B + OP_RETURN v2 80B com hash do bloco)
+    L1-->>V: Âncoras autorizadas com 6+ confirmações (todos os nós indexam; conflito tardio liga anchor_conflict no /health sem reverter)
     C->>B: GET /l1/pegouts/{txid}/{vout}/proof (PegOutBurnProof Merkle + Quorum BFT)
 ```
 
@@ -193,6 +200,9 @@ Definidas em [src/adapters/redb_store.rs](file:///home/jc/Projetos/Rust/blockcha
 | `address_utxos` | `pk_hash (32B) \|\| txid (32B) \|\| vout_be (4B)` → `&[]` | **Populada** | **Vazia (0 linhas)** | Índice secundário B-tree para `/balance` e `send` em **$O(\log N + k)$** |
 | `pegouts` | `height_be (8B) \|\| l2_txid (32B) \|\| l2_vout_be (4B)` → `postcard(PegOutReceipt)` | Gravada | Gravada | Recibos imutáveis de queima Peg-Out (permite gerar `PegOutBurnProof` e auditar saques) |
 | `l1_anchors` | `u64 (l2_height)` → `postcard(L1AnchorRecord)` | Gravada sob demanda | Gravada sob demanda | Histórico de checkpoints BIP-341 Taproot / BIP-360 P2MR (`QTRX` 112 B / `QTRZ` 224 B com fallback `v1 -> v2`) ancorados no Bitcoin L1 |
+| `anchors` | `u64 (l2_height)` → `postcard(AnchorRecord)` | Gravada quando o poller acha âncora autorizada | Gravada quando o poller acha âncora autorizada | Âncora L1 vencedora por altura L2 (primeira por `(altura L1, txid)`, 6+ confirmações). É fato do Bitcoin: não é removida em rollback L2 (R6) |
+| `committees` | `u32 (epoch)` → `postcard(CommitteeEpoch)` | Gravada na gênese e a cada `CommitteeUpdate` | Idem | Histórico de épocas do comitê BFT (R2/R3); a época agendada por um bloco sai no rollback dele |
+| `vaults` | `u32 (seq)` → `postcard(VaultEpoch)` | Gravada na gênese e a cada `VaultUpdate` | Idem | Histórico de cofres Peg-In com janelas em altura L1 (R5); a época incluída por um bloco sai no rollback dele |
 | `zk_proofs` | `u64 (height)` → `postcard(ZkBlockProof)` | Gravada sob demanda / `--zk-prover` | Gravada sob demanda / `--zk-prover` | Provas ZK-STARK `Plonky3` comprimidas com `zstd` por bloco (removidas atomicamente em reorgs) |
 | `zk_state_roots` | `u64 (height)` → `postcard(ZkAccumulatorState)` | Gravada a cada bloco | `0` em operação *stateless* normal (`GET` *read-only*; gravada apenas se `--zk-prover` ativo) | Estado verificador de **40 B** (`root` + `next_leaf_index`) da árvore Merkle `Poseidon2` de profundidade 32 |
 | `zk_tree_checkpoints` | `u64 (height)` → `zstd(postcard(Poseidon2UtxoTree))` | Checkpoints a cada 32 blocos + shutdown (janela 256) | Não usada em operação *stateless* (gravada sob demanda apenas se `--zk-prover` ativo) | Snapshots esparsos comprimidos da `Poseidon2UtxoTree` para replay `< 1 ms` de épocas/reorgs |

@@ -1,3 +1,4 @@
+use crate::domain::anchor::AnchorRecord;
 use crate::domain::crypto::Hash256;
 use crate::domain::l1::{L1AnchorRecord, L2AnchorCommitment};
 use crate::domain::model::BitcoinL1Origin;
@@ -63,6 +64,17 @@ pub trait L1Settlement: Send + Sync {
     /// Vault scripts whose deposits the observer must report (the node keeps this in sync
     /// with the chain's vault schedule).
     fn set_watched_vaults(&self, _scripts: Vec<Vec<u8>>) {}
+
+    /// Genesis anchor keys (R6): only transactions spending one of their key-path P2TR
+    /// outputs count as anchors.
+    fn set_anchor_keys(&self, _keys: Vec<[u8; 32]>) {}
+
+    /// Authorized anchors with at least `MIN_L1_CONFIRMATIONS`, observed in the background.
+    /// The log is append-only: returns the entries from position `cursor` on and the next
+    /// cursor (never blocks on L1 I/O). Duplicates are allowed; the node's index dedups.
+    fn anchor_records_since(&self, cursor: usize) -> (Vec<AnchorRecord>, usize) {
+        (Vec::new(), cursor)
+    }
 
     /// Returns the most recently anchored Bitcoin L1 transaction ID (all zeros if none).
     fn latest_anchor_txid(&self) -> Hash256 {

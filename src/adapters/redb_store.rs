@@ -40,6 +40,8 @@ const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// Committee epochs (`epoch -> postcard(CommitteeEpoch)`); epoch 0 comes from the genesis.
 const COMMITTEES_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("committees");
 const VAULTS_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("vaults");
+/// L2 height -> winning authorized L1 anchor (R6). L1 facts: never removed by L2 rollbacks.
+const ANCHORS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("anchors");
 
 const META_KEY_STUMP: &str = "stump";
 const META_KEY_TIP: &str = "tip";
@@ -173,6 +175,7 @@ impl RedbStore {
             write_txn.open_table(META_TABLE).map_err(map_redb)?;
             write_txn.open_table(COMMITTEES_TABLE).map_err(map_redb)?;
             write_txn.open_table(VAULTS_TABLE).map_err(map_redb)?;
+            write_txn.open_table(ANCHORS_TABLE).map_err(map_redb)?;
         }
         write_txn.commit().map_err(map_redb)?;
         Ok(Self { db })
@@ -579,6 +582,33 @@ impl StateRepository for RedbStore {
             let mut table = write_txn.open_table(VAULTS_TABLE).map_err(map_redb)?;
             table
                 .insert(epoch.seq, bytes.as_slice())
+                .map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    fn load_anchors(&self) -> Result<Vec<crate::domain::anchor::AnchorRecord>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(ANCHORS_TABLE).map_err(map_redb)?;
+        let mut anchors = Vec::new();
+        for entry in table.iter().map_err(map_redb)? {
+            let (_, value) = entry.map_err(map_redb)?;
+            anchors.push(postcard::from_bytes(value.value()).map_err(map_ser)?);
+        }
+        Ok(anchors)
+    }
+
+    fn save_anchor(
+        &self,
+        anchor: &crate::domain::anchor::AnchorRecord,
+    ) -> Result<(), RepositoryError> {
+        let bytes = postcard::to_allocvec(anchor).map_err(map_ser)?;
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut table = write_txn.open_table(ANCHORS_TABLE).map_err(map_redb)?;
+            table
+                .insert(anchor.l2_height, bytes.as_slice())
                 .map_err(map_redb)?;
         }
         write_txn.commit().map_err(map_redb)?;

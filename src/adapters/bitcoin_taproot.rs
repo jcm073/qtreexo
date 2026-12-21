@@ -1,5 +1,5 @@
 use crate::domain::crypto::Hash256;
-use crate::domain::l1::L2AnchorCommitment;
+use crate::domain::l1::{AnchorClaim, L2AnchorCommitment, parse_anchor_op_return_payload};
 use bitcoin::blockdata::script::{Instruction, PushBytesBuf};
 use bitcoin::hashes::Hash;
 use bitcoin::key::{Keypair, TapTweak, TweakedPublicKey, UntweakedPublicKey};
@@ -308,6 +308,26 @@ pub fn parse_pegin_op_return_script(script: &Script, expected_chain_id: u32) -> 
     Some(pk_hash)
 }
 
+/// Parses an `OP_RETURN` v2 anchor script (`OP_RETURN <80 bytes>`) of network `chain_id`.
+pub fn parse_anchor_op_return_script(script: &Script, chain_id: u32) -> Option<AnchorClaim> {
+    if !script.is_op_return() {
+        return None;
+    }
+    let mut instructions = script.instructions();
+    match instructions.next()? {
+        Ok(Instruction::Op(op)) if op == OP_RETURN => {}
+        _ => return None,
+    }
+    let data = match instructions.next()? {
+        Ok(Instruction::PushBytes(pb)) => pb.as_bytes(),
+        _ => return None,
+    };
+    if instructions.next().is_some() {
+        return None;
+    }
+    parse_anchor_op_return_payload(data, chain_id)
+}
+
 /// Parses and validates a Bitcoin address for `network`, returning its `script_pubkey` bytes.
 pub fn parse_bitcoin_address_script(
     addr_str: &str,
@@ -493,7 +513,7 @@ pub fn derive_anchor_taproot_output(
     Ok((spk, spend_info))
 }
 
-/// Builds the compact 48-byte `OP_RETURN` commitment script for L2 checkpoint anchoring.
+/// Builds the 80-byte `OP_RETURN` v2 anchor script (block hash + commitment digest).
 pub fn build_anchor_op_return(
     commitment: &L2AnchorCommitment,
 ) -> Result<ScriptBuf, BitcoinL1Error> {
@@ -547,7 +567,7 @@ fn sign_taproot_key_spend_inputs(
 
 /// Builds and signs a real BIP-340/341 Taproot transaction anchoring `commitment` on Bitcoin L1:
 /// - Output 0: P2TR tweaked script committing to the 112-byte Tapscript (`ANCHOR_DUST_SATS`)
-/// - Output 1: `OP_RETURN` carrying the 48-byte `L2AnchorCommitment` digest (`0` sats)
+/// - Output 1: `OP_RETURN` carrying the 80-byte v2 anchor payload (`0` sats)
 /// - Output 2 (optional): change back to `change_script` if `>= ANCHOR_DUST_SATS`
 pub fn build_and_sign_taproot_anchor_tx(
     signer: &TaprootKeypair,

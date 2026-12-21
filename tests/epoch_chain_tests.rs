@@ -522,6 +522,7 @@ fn cli_verifies_pegout_proofs_against_the_genesis_file() {
         vaults: Vec::new(),
         rotation: params(),
         vault_rotation: Default::default(),
+        anchoring: Default::default(),
     };
     assert_eq!(genesis.committee_config().unwrap(), f.genesis);
     let dir = std::env::temp_dir().join(format!("qtreexo_r4_cli_{}", std::process::id()));

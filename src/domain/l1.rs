@@ -352,22 +352,59 @@ impl L2AnchorCommitment {
         hash::l1_anchor_commitment(&self.tapscript_payload())
     }
 
-    /// Compact 48-byte `OP_RETURN` payload suitable for standardness-safe L1 relay (`<= 80` bytes):
-    /// `MAGIC(4) || chain_id_be(4) || l2_height_be(8) || commitment_hash(32)`.
-    pub fn op_return_payload(&self) -> [u8; 48] {
-        let digest = self.commitment_hash();
+    /// `OP_RETURN` v2 payload (80 bytes, the standard relay limit for the push data):
+    /// `MAGIC(4) || chain_id_be(4) || l2_height_be(8) || l2_block_hash(32) || commitment_hash(32)`.
+    ///
+    /// The block hash lets any node check the anchor against its chain without recomputing the
+    /// commitment (which covers state a stateless validator does not keep).
+    pub fn op_return_payload(&self) -> [u8; ANCHOR_OP_RETURN_LEN] {
         let magic = if self.zk_anchor.is_some() {
             ANCHOR_ZK_MAGIC
         } else {
             ANCHOR_MAGIC
         };
-        let mut out = [0u8; 48];
+        let mut out = [0u8; ANCHOR_OP_RETURN_LEN];
         out[0..4].copy_from_slice(&magic);
         out[4..8].copy_from_slice(&self.chain_id.to_be_bytes());
         out[8..16].copy_from_slice(&self.l2_height.to_be_bytes());
-        out[16..48].copy_from_slice(&digest);
+        out[16..48].copy_from_slice(&self.l2_block_hash);
+        out[48..80].copy_from_slice(&self.commitment_hash());
         out
     }
+}
+
+/// Length of the `OP_RETURN` v2 anchor payload.
+pub const ANCHOR_OP_RETURN_LEN: usize = 80;
+
+/// What an `OP_RETURN` v2 anchor payload claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnchorClaim {
+    pub l2_height: u64,
+    pub l2_block_hash: Hash256,
+    pub commitment_hash: Hash256,
+    /// `QTRZ` (with a ZK epoch extension) rather than `QTRX`.
+    pub zk: bool,
+}
+
+/// Parses an `OP_RETURN` v2 anchor payload of network `chain_id` (`None`: not one).
+pub fn parse_anchor_op_return_payload(data: &[u8], chain_id: u32) -> Option<AnchorClaim> {
+    if data.len() != ANCHOR_OP_RETURN_LEN {
+        return None;
+    }
+    let zk = match <[u8; 4]>::try_from(&data[0..4]).ok()? {
+        ANCHOR_MAGIC => false,
+        ANCHOR_ZK_MAGIC => true,
+        _ => return None,
+    };
+    if u32::from_be_bytes(data[4..8].try_into().ok()?) != chain_id {
+        return None;
+    }
+    Some(AnchorClaim {
+        l2_height: u64::from_be_bytes(data[8..16].try_into().ok()?),
+        l2_block_hash: data[16..48].try_into().ok()?,
+        commitment_hash: data[48..80].try_into().ok()?,
+        zk,
+    })
 }
 
 /// Persisted record of an L2 state checkpoint anchored on Bitcoin L1.

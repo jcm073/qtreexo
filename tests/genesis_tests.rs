@@ -6,6 +6,7 @@ use blockchain::adapters::genesis_file::{
 };
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, spawn_node_actor};
 use blockchain::adapters::p2p_network::{P2pConfig, identify_protocol_version, spawn_p2p};
+use blockchain::domain::anchor::AnchoringParams;
 use blockchain::domain::bft::{BftVote, VoteKind};
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::error::DomainError;
@@ -86,6 +87,16 @@ fn genesis(seeds: &[MlDsaSecretSeed]) -> Genesis {
         vaults: vec![regtest_vault()],
         rotation: RotationParams::default(),
         vault_rotation: VaultRotationParams::default(),
+        anchoring: AnchoringParams {
+            keys: vec![
+                TaprootKeypair::generate()
+                    .unwrap()
+                    .x_only_public_key()
+                    .unwrap()
+                    .serialize(),
+            ],
+            max_gap_blocks: 32,
+        },
     }
 }
 
@@ -101,6 +112,7 @@ fn genesis_json_round_trips_and_hash_ignores_formatting() {
     // Same content, different whitespace and key order: same network identity.
     let file: GenesisJson = serde_json::from_str(&json).unwrap();
     let compact = serde_json::to_string(&serde_json::json!({
+        "anchoring": file.anchoring,
         "vaults": file.vaults,
         "committee": file.committee,
         "timestamp": file.timestamp,
@@ -235,6 +247,25 @@ fn invalid_genesis_files_are_rejected() {
             v["vaults"].as_array_mut().unwrap().push(vault);
         },
         "two genesis vaults",
+    );
+    reject(
+        &|v| {
+            let k = v["anchoring"]["keys"][0].clone();
+            v["anchoring"]["keys"].as_array_mut().unwrap().push(k);
+        },
+        "a duplicated anchor key",
+    );
+    reject(
+        &|v| v["anchoring"]["keys"][0] = "00".repeat(32).into(),
+        "an anchor key that is not a valid x-only key",
+    );
+    reject(
+        &|v| v["anchoring"]["keys"][0] = "abcd".into(),
+        "a short anchor key",
+    );
+    reject(
+        &|v| v["anchoring"]["max_gap_blocks"] = 0.into(),
+        "a zero anchor gap threshold",
     );
     reject(&|v| v["extra"] = 1.into(), "an unknown field");
     reject(
