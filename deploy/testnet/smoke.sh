@@ -8,7 +8,11 @@
 #   4. (--rotate) on-chain committee rotation: validator-3 is swapped for the spare
 #      validator-4 (propose -> possession proof -> 3 approvals -> submit, all with the
 #      `qtreexo committee` CLI inside the containers); after activation validator-2 and
-#      validator-3 are stopped, so blocks can only be finalized if validator-4 votes,
+#      validator-3 are stopped, so blocks can only be finalized if validator-4 votes;
+#      then validator-0 burns part of its rewards in a Peg-Out signed and submitted remotely
+#      (`qtreexo peg-out --rpc-url` against the Bridge), and the Bridge's proof of that burn
+#      (signed by committee epoch 1) must carry a 1-step epoch chain and pass
+#      `qtreexo verify-peg-out-proof` against the genesis alone,
 #   5. every node validated its gossip before relay with zero rejections (/metrics).
 #
 #   ./smoke.sh [--crash] [--rotate]
@@ -219,6 +223,70 @@ rotate_committee() {
   assert_same_hash "$target" "${WITH_SPARE[@]}"
 }
 
+# pegout_after_rotation: a remote Peg-Out burn signed by committee epoch 1, proven to a
+# verifier that only knows the genesis committee (R4).
+pegout_after_rotation() {
+  local bridge="${ALL[0]}" bridge_rpc="http://172.28.0.10:8080" pkh0 addr out txid proof
+  pkh0="$(env_value VALIDATOR_PKH_0)"
+  local deadline=$((SECONDS + TIMEOUT_SECS)) bal=0
+  while :; do
+    bal="$(curl -fsS --max-time 5 "${auth[@]}" "$bridge/address/$pkh0/balance" 2>/dev/null \
+      | jq -r '.balance // 0' || echo 0)"
+    (( bal >= 10200 )) && break
+    if (( SECONDS >= deadline )); then
+      echo "FAIL: validator-0 has no rewards to burn (balance ${bal})" >&2; return 1
+    fi
+    sleep 2
+  done
+  addr="$(dc exec -T validator-0 qtreexo l1-keygen --btc-network regtest | jq -r '.p2tr_address')"
+  # Signed inside validator-0 (keystore password from its environment), UTXOs and submission
+  # through the Bridge's REST API: no key leaves the container, no database is opened.
+  out="$(dc exec -T validator-0 qtreexo peg-out --rpc-url "$bridge_rpc" \
+    --wallet /keys/validator-0.key --btc-address "$addr" --btc-network regtest \
+    --amount 10000 --fee 200)"
+  txid="${out##* }"
+  echo "      remote Peg-Out burn $txid (10000 sats -> $addr)"
+
+  local h=""
+  deadline=$((SECONDS + TIMEOUT_SECS))
+  while :; do
+    h="$(curl -fsS --max-time 5 "${auth[@]}" "$bridge/l1/pegouts" 2>/dev/null \
+      | jq -r --arg t "$txid" \
+        '.[] | select((.l2_txid | map(. as $b | "0123456789abcdef"[($b / 16 | floor):($b / 16 | floor) + 1] + "0123456789abcdef"[($b % 16):($b % 16) + 1]) | join("")) == $t) | .l2_block_height' \
+      2>/dev/null || true)"
+    [[ -n "$h" ]] && break
+    if (( SECONDS >= deadline )); then
+      echo "FAIL: the Peg-Out burn was not finalized within ${TIMEOUT_SECS}s" >&2; return 1
+    fi
+    sleep 2
+  done
+
+  proof="$(mktemp)"
+  curl -fsS --max-time 10 "${auth[@]}" "$bridge/l1/pegouts/$txid/0/proof" > "$proof"
+  local epoch steps
+  epoch="$(jq -r '.committee.epoch' "$proof")"; steps="$(jq -r '.epoch_chain | length' "$proof")"
+  if [[ "$epoch" != 1 || "$steps" != 1 ]]; then
+    echo "FAIL: proof of the burn at height $h: committee epoch '$epoch', $steps chain step(s)" \
+      "(expected epoch 1 with 1 step)" >&2
+    rm -f "$proof"; return 1
+  fi
+  echo "      finalized at height $h by committee epoch 1; proof carries 1 epoch-chain step"
+  echo "      $(dc exec -T validator-1 qtreexo verify-peg-out-proof --proof - < "$proof")"
+  # Without the chain, a verifier that only knows the genesis must reject the rotated signer.
+  if jq 'del(.epoch_chain)' "$proof" \
+      | dc exec -T validator-1 qtreexo verify-peg-out-proof --proof - >/dev/null 2>&1; then
+    echo "FAIL: a proof without its epoch chain was accepted" >&2; rm -f "$proof"; return 1
+  fi
+  local recent
+  recent="$(curl -fsS --max-time 10 "${auth[@]}" "$bridge/l1/pegouts/$txid/0/proof?from_epoch=1" \
+    | jq -r '.epoch_chain | length')"
+  if [[ "$recent" != 0 ]]; then
+    echo "FAIL: ?from_epoch=1 returned $recent chain step(s), expected 0" >&2; rm -f "$proof"; return 1
+  fi
+  echo "      without the chain: rejected; ?from_epoch=1: 0 steps"
+  rm -f "$proof"
+}
+
 read -r -a ALL <<<"$NODES"
 WITH_SPARE=("${ALL[@]}" "$SPARE_NODE")
 STEPS=2; $ROTATE && STEPS=3
@@ -246,6 +314,8 @@ fi
 if $ROTATE; then
   echo "[3/$STEPS] committee rotation: validator-3 -> validator-4"
   rotate_committee
+  echo "      remote Peg-Out after the rotation, proven from the genesis (R4)"
+  pegout_after_rotation
   assert_gossip_validation "${WITH_SPARE[@]}"
 else
   assert_gossip_validation "${ALL[@]}"

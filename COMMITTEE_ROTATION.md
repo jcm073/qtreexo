@@ -384,4 +384,6 @@ Mutação conferida (14 mutantes, 14 mortos):
 
 Os dois primeiros sobreviventes (autorização do update dentro de um bloco assinado pelo quorum, e parâmetros inválidos) apontaram lacunas de teste, fechadas com os dois últimos testes da primeira linha da tabela.
 
+**Testnet:** `smoke.sh --rotate`, depois da troca do validador 3 pelo 4, faz o validador 0 queimar recompensas com `qtreexo peg-out --rpc-url` (assinado dentro do container, enviado ao Bridge). A prova do burn, assinada pela época 1, precisa trazer 1 passo e passar em `verify-peg-out-proof` só com o `genesis.json`. A mesma prova sem a cadeia é recusada, e `?from_epoch=1` devolve 0 passos.
+
 **Fica para a R6:** a cadeia de épocas sozinha não protege contra chaves aposentadas (§14.2). Os passos já trazem as alturas reais de inclusão, então exigir âncoras L1 desses blocos não muda o formato da prova.

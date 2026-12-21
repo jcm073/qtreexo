@@ -12,7 +12,7 @@ use crate::adapters::poseidon2_accumulator::{
     Poseidon2UtxoTree, compute_stateless_epoch_io_commitment,
 };
 use crate::adapters::redb_store::RedbStore;
-use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSecretSeed};
+use crate::domain::crypto::{Hash256, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
 use crate::domain::l1::{
     L1AnchorRecord, L2AnchorCommitment, PegOutBurnProof, PegOutReceipt, ZkL1AnchorExtension,
@@ -28,6 +28,7 @@ use crate::domain::rotation::{
     PeerSignatureVerifier, RotationParams, validate_included_update, verify_update_authorization,
 };
 use crate::domain::state::StumpValidator;
+use crate::domain::wallet::build_signed_transfer;
 use crate::ports::proof_provider::{ProofService, ProofServiceError};
 use crate::ports::settlement::{L1Settlement, SettlementError};
 use crate::ports::storage::{
@@ -1142,8 +1143,6 @@ impl NodeHandle {
     }
 }
 
-type CoinSelection = (Hash256, Vec<(OutPoint, UtxoEntry)>, u64);
-
 /// Maximum number of incomplete `CompactBlock` packages buffered in memory awaiting `BlockTxs`.
 pub const MAX_PENDING_COMPACT_BLOCKS: usize = 16;
 
@@ -1510,64 +1509,30 @@ impl NodeActor {
         Ok(txid)
     }
 
-    fn select_owned_coins(
-        &self,
-        seed: &MlDsaSecretSeed,
-        needed: u64,
-    ) -> Result<CoinSelection, NodeError> {
-        let sender_pk: MlDsaPublicKey = seed.public_key();
-        let sender_pk_hash = sender_pk.to_pubkey_hash();
-        let owned = self.store.get_utxos_by_pk_hash(&sender_pk_hash)?;
-
-        let mut selected: Vec<(OutPoint, UtxoEntry)> = Vec::new();
-        let mut total_in = 0u64;
-        for (op, entry) in owned {
-            if self.mempool.is_outpoint_spent(&op) {
-                continue;
-            }
-            total_in = total_in
-                .checked_add(entry.value)
-                .ok_or(NodeError::Domain(DomainError::ArithmeticOverflow))?;
-            selected.push((op, entry));
-            if total_in >= needed {
-                break;
-            }
-        }
-
-        if total_in < needed {
-            return Err(NodeError::InsufficientBalance {
-                available: total_in,
-                needed,
-            });
-        }
-
-        Ok((sender_pk_hash, selected, total_in))
-    }
-
+    /// Builds, signs (shared [`build_signed_transfer`]) and submits a transaction from
+    /// `seed`'s coins, skipping outpoints already spent in the mempool.
     fn build_and_sign_and_submit(
         &mut self,
         seed: &MlDsaSecretSeed,
-        mut outputs: Vec<TxOut>,
-        amount: u64,
+        outputs: Vec<TxOut>,
         fee: u64,
     ) -> Result<Transaction, NodeError> {
-        let needed = amount
-            .checked_add(fee)
-            .ok_or(NodeError::Domain(DomainError::ArithmeticOverflow))?;
-
-        let (sender_pk_hash, selected, total_in) = self.select_owned_coins(seed, needed)?;
-
-        let inputs: Vec<OutPoint> = selected.iter().map(|(op, _)| op.clone()).collect();
-        let change = total_in - needed;
-        if change > 0 {
-            outputs.push(TxOut::standard(change, sender_pk_hash));
-        }
-
-        let mut tx = Transaction::unsigned(self.chain_id, inputs, outputs);
-        let signer_pairs: Vec<(&MlDsaSecretSeed, &UtxoEntry)> =
-            selected.iter().map(|(_, e)| (seed, e)).collect();
-        tx.sign_all_inputs(&signer_pairs)?;
-
+        let sender_pk_hash = seed.public_key().to_pubkey_hash();
+        let owned: Vec<(OutPoint, UtxoEntry)> = self
+            .store
+            .get_utxos_by_pk_hash(&sender_pk_hash)?
+            .into_iter()
+            .filter(|(op, _)| !self.mempool.is_outpoint_spent(op))
+            .collect();
+        let tx =
+            build_signed_transfer(self.chain_id, seed, owned, outputs, fee).map_err(
+                |e| match e {
+                    DomainError::InsufficientBalance { available, needed } => {
+                        NodeError::InsufficientBalance { available, needed }
+                    }
+                    other => NodeError::Domain(other),
+                },
+            )?;
         self.submit_transaction(tx.clone(), true)?;
         Ok(tx)
     }
@@ -1586,7 +1551,7 @@ impl NodeActor {
             return Err(NodeError::ZeroAmount);
         }
         let outputs = vec![TxOut::standard(amount, recipient_pk_hash)];
-        self.build_and_sign_and_submit(seed, outputs, amount, fee)
+        self.build_and_sign_and_submit(seed, outputs, fee)
     }
 
     fn build_and_submit_pegout(
@@ -1616,7 +1581,7 @@ impl NodeActor {
             )));
         }
         let outputs = vec![TxOut::pegout(amount, l1_script_pubkey, forced_exit)];
-        self.build_and_sign_and_submit(seed, outputs, amount, fee)
+        self.build_and_sign_and_submit(seed, outputs, fee)
     }
 
     fn get_pegout_proof(

@@ -148,6 +148,8 @@ pub enum DomainError {
     InvalidPossessionProof(u16),
     #[error("block committee_update_hash does not match its committee update")]
     CommitteeUpdateHashMismatch,
+    #[error("insufficient spendable balance: available {available}, needed {needed}")]
+    InsufficientBalance { available: u64, needed: u64 },
     #[error("epoch chain has {steps} steps, above the limit {max}")]
     EpochChainTooLong { steps: usize, max: usize },
     #[error("invalid genesis: {0}")]

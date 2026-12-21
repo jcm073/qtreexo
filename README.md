@@ -256,6 +256,19 @@ cargo run -- peg-out \
   --fee 1000 \
   --mine-now
 
+# Peg-Out (ou `send`) remoto, com um nó já rodando: a carteira assina localmente e só a transação
+# vai para a API REST de um Bridge (UTXOs por GET /address/{pk_hash}/balance, envio por POST /tx,
+# chain id lido do próprio nó). A seed nunca sai da máquina; como o sighash cobre o valor de cada
+# UTXO gasto, um nó que informe valores falsos só consegue invalidar a transação, não desviar
+# fundos para a taxa. Senha também por QTREEXO_WALLET_PASSWORD; token por QTREEXO_API_TOKEN.
+cargo run -- peg-out \
+  --rpc-url http://127.0.0.1:8080 \
+  --wallet alice.key \
+  --btc-address tb1p... \
+  --btc-network signet \
+  --amount 60000 \
+  --fee 1000
+
 # Exporta a prova criptográfica autossuficiente (Merkle + quórum BFT + cadeia de épocas) do Peg-Out.
 # Depois de rotações do comitê, a prova leva a cadeia de épocas desde a gênese; com
 # `--from-epoch N` ela parte de uma época que quem verifica já confia (prova menor).
@@ -278,6 +291,7 @@ cd deploy/testnet
 ./gen-keys.sh                 # 4 keystores do comitê + 1 reserva (validator-4) + .env (comitê, senhas, token API)
 docker compose up -d --wait   # REST: bridge 127.0.0.1:8080 · validadores 8081-8084 · reserva 8085 | gRPC 50051 | /metrics 9090
 ./smoke.sh --crash --rotate   # consenso nos 5 nós + derruba validator-3 (3/4 seguem) + catch-up ao reiniciar
+                              # + rotação on-chain + Peg-Out remoto provado a partir da gênese
                               # + rotação on-chain: validator-3 sai, validator-4 entra e vota (seção 4.1)
                               # + todo gossip validado antes do repasse, sem rejeições (/metrics)
 curl -s 127.0.0.1:8080/health # altura e chain id (aberto)
@@ -447,7 +461,7 @@ No CI, o job `fuzz` roda cada alvo por 60 s (nightly fixada) e publica os *crash
 ### Testes ponta a ponta em Docker
 
 No CI, a cada push:
-- **`testnet`:** `smoke.sh --crash --rotate`, com consenso BFT, queda de um validador, catch-up e rotação on-chain do comitê (troca do validador 3 pelo 4 com a rede no ar).
+- **`testnet`:** `smoke.sh --crash --rotate`, com consenso BFT, queda de um validador, catch-up e rotação on-chain do comitê (troca do validador 3 pelo 4 com a rede no ar). Depois da rotação, o validador 0 queima parte das recompensas num Peg-Out remoto (`peg-out --rpc-url` contra o Bridge), e a prova desse burn, assinada pela época 1, precisa levar 1 passo de cadeia de épocas e passar no `verify-peg-out-proof` só com a gênese.
 - **`testnet-l1`:** `smoke-l1.sh --pegin`, com Bitcoin L1 regtest, âncoras `QTRX`/`QTRZ`, prova de época ZK e Peg-In `QPI1`.
 
 Veja as [seções 6 e 6.1](#6-testnet-multi-nó-com-docker-1-bridge--4-validadores-bft).

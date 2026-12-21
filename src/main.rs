@@ -12,7 +12,7 @@ use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::keystore::EncryptedKeystore;
 use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
 use blockchain::adapters::node_actor::{
-    NodeConfig, NodeEvent, NodeMode, spawn_node_actor, spawn_zk_prover_worker,
+    BalanceInfo, NodeConfig, NodeEvent, NodeMode, spawn_node_actor, spawn_zk_prover_worker,
 };
 use blockchain::adapters::observability::{
     LogFormat, TelemetryConfig, init_telemetry, spawn_metrics_server,
@@ -29,11 +29,14 @@ use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::genesis::{Genesis, GenesisVault};
 use blockchain::domain::l1::PegOutBurnProof;
-use blockchain::domain::model::{CommitteeConfig, CommitteeMember, DEFAULT_CHAIN_ID};
+use blockchain::domain::model::{
+    CommitteeConfig, CommitteeMember, DEFAULT_CHAIN_ID, MIN_PEGOUT_SATS, Transaction, TxOut,
+};
 use blockchain::domain::rotation::{
     CommitteeUpdate, DEFAULT_ACTIVATION_DELAY, MembershipDelta, PossessionProof, RotationParams,
     verify_update_authorization,
 };
+use blockchain::domain::wallet::build_signed_transfer;
 use blockchain::ports::zk_prover::{DEFAULT_ZK_EPOCH_BLOCKS, MAX_ZK_EPOCH_BLOCKS};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
@@ -420,8 +423,9 @@ enum Commands {
         /// Encrypted wallet keystore file (`wallet.key`)
         #[arg(long)]
         wallet: Option<PathBuf>,
-        /// Password to unlock `--wallet`
-        #[arg(long)]
+        /// Password to unlock `--wallet` (also reads QTREEXO_WALLET_PASSWORD, then
+        /// QTREEXO_VALIDATOR_PASSWORD)
+        #[arg(long, env = "QTREEXO_WALLET_PASSWORD", hide_env_values = true)]
         password: Option<String>,
         /// Plaintext 32-byte ML-DSA-65 seed (hex, dev/testing only; prefer `--wallet`)
         #[arg(long)]
@@ -444,6 +448,13 @@ enum Commands {
         /// Optional coinbase recipient PK hash (hex) when mining
         #[arg(long)]
         reward_to: Option<String>,
+        /// Build and sign locally, then submit to this node's REST API (a Bridge, which serves
+        /// the UTXOs) instead of opening a local database
+        #[arg(long, conflicts_with_all = ["mine_now", "voter_sk", "reward_to"])]
+        rpc_url: Option<String>,
+        /// Bearer token of the node API with `--rpc-url` (also reads QTREEXO_API_TOKEN)
+        #[arg(long, env = "QTREEXO_API_TOKEN", hide_env_values = true)]
+        api_token: Option<String>,
     },
     /// Mine a valid block in Bridge mode (with optional BFT committee votes and coinbase payout)
     Mine {
@@ -469,8 +480,9 @@ enum Commands {
         /// Encrypted wallet keystore file (`wallet.key`)
         #[arg(long)]
         wallet: Option<PathBuf>,
-        /// Password to unlock `--wallet`
-        #[arg(long)]
+        /// Password to unlock `--wallet` (also reads QTREEXO_WALLET_PASSWORD, then
+        /// QTREEXO_VALIDATOR_PASSWORD)
+        #[arg(long, env = "QTREEXO_WALLET_PASSWORD", hide_env_values = true)]
         password: Option<String>,
         /// Plaintext 32-byte ML-DSA-65 seed (hex, dev/testing only; prefer `--wallet`)
         #[arg(long)]
@@ -499,6 +511,13 @@ enum Commands {
         /// Optional coinbase recipient PK hash (hex) when mining
         #[arg(long)]
         reward_to: Option<String>,
+        /// Build and sign locally, then submit to this node's REST API (a Bridge, which serves
+        /// the UTXOs) instead of opening a local database
+        #[arg(long, conflicts_with_all = ["mine_now", "voter_sk", "reward_to"])]
+        rpc_url: Option<String>,
+        /// Bearer token of the node API with `--rpc-url` (also reads QTREEXO_API_TOKEN)
+        #[arg(long, env = "QTREEXO_API_TOKEN", hide_env_values = true)]
+        api_token: Option<String>,
     },
     /// Export the cryptographic Peg-Out Burn Proof (Merkle inclusion + BFT committee quorum)
     PegOutProof {
@@ -522,7 +541,7 @@ enum Commands {
         #[arg(long)]
         proof: PathBuf,
         /// Network genesis.json (chain id, genesis committee, rotation parameters)
-        #[arg(long)]
+        #[arg(long, env = "QTREEXO_GENESIS")]
         genesis: PathBuf,
         /// Trust this committee epoch (JSON as listed by `GET /committee`) instead of the
         /// genesis committee; the proof's epoch chain must start there
@@ -942,6 +961,63 @@ fn load_ml_dsa_seed(
     } else {
         Ok(None)
     }
+}
+
+/// `--password` (or QTREEXO_WALLET_PASSWORD via clap), falling back to
+/// QTREEXO_VALIDATOR_PASSWORD so a validator host can spend its rewards without retyping it.
+fn wallet_password(password: Option<String>) -> Option<String> {
+    password.or_else(|| {
+        std::env::var("QTREEXO_VALIDATOR_PASSWORD")
+            .ok()
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// Remote spend: the node's chain id (`GET /committee`) and UTXOs
+/// (`GET /address/{pk_hash}/balance`), local coin selection and ML-DSA signing, then
+/// `POST /tx`. The seed never leaves this process. The sighash commits to each spent value,
+/// so a node that misreports UTXOs can only make the transaction invalid.
+fn remote_transfer(
+    rpc: &RpcTarget,
+    chain_id_arg: Option<u32>,
+    seed: &MlDsaSecretSeed,
+    outputs: Vec<TxOut>,
+    fee: u64,
+) -> Result<Transaction, Box<dyn std::error::Error + Send + Sync>> {
+    let err = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error + Send + Sync> {
+        e.to_string().into()
+    };
+    let base = rpc.rpc_url.trim_end_matches('/');
+    let schedule = fetch_committee_schedule(rpc).map_err(err)?;
+    let node_chain = u32::from_str_radix(schedule.chain_id.trim_start_matches("0x"), 16)?;
+    if let Some(c) = chain_id_arg.filter(|c| *c != node_chain) {
+        return Err(format!(
+            "--chain-id {c:#010x} does not match the node's chain id {node_chain:#010x}"
+        )
+        .into());
+    }
+    let pk_hash = hex::encode(seed.public_key().to_pubkey_hash());
+    let url = format!("{base}/address/{pk_hash}/balance");
+    let (code, body) = http_call("GET", &url, rpc.api_token.as_deref(), None).map_err(err)?;
+    if code != 200 {
+        return Err(format!("GET {url}: HTTP {code}: {body}").into());
+    }
+    let info: BalanceInfo = serde_json::from_str(&body)?;
+    let tx = build_signed_transfer(node_chain, seed, info.utxos, outputs, fee).map_err(|e| {
+        format!("{e} (address {pk_hash}; --rpc-url must be a Bridge, which serves UTXOs)")
+    })?;
+    let req = serde_json::json!({ "tx_hex": hex::encode(tx.serialize()?) }).to_string();
+    let url = format!("{base}/tx");
+    let (code, body) =
+        http_call("POST", &url, rpc.api_token.as_deref(), Some(&req)).map_err(err)?;
+    if code != 200 {
+        return Err(format!("POST {url}: HTTP {code}: {body}").into());
+    }
+    let accepted: serde_json::Value = serde_json::from_str(&body)?;
+    if accepted["txid"].as_str() != Some(hex::encode(tx.txid()?).as_str()) {
+        return Err(format!("node acknowledged an unexpected txid: {body}").into());
+    }
+    Ok(tx)
 }
 
 /// Ad-hoc committee for the local dev tools (`send`/`mine`/`peg-out --voter-sk`).
@@ -1752,11 +1828,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mine_now,
             voter_sk,
             reward_to,
+            rpc_url,
+            api_token,
         } => {
-            let sender_seed = load_ml_dsa_seed(wallet, password, sk)?
+            let sender_seed = load_ml_dsa_seed(wallet, wallet_password(password), sk)?
                 .ok_or("provide either --wallet <file> --password <pwd> or --sk <hex>")?;
 
             let recipient = parse_hash32(&to, "to")?;
+            if let Some(rpc_url) = rpc_url {
+                if amount == 0 {
+                    return Err("--amount must be greater than 0".into());
+                }
+                let rpc = RpcTarget { rpc_url, api_token };
+                let outputs = vec![TxOut::standard(amount, recipient)];
+                let tx = tokio::task::spawn_blocking(move || {
+                    remote_transfer(&rpc, chain_id_arg, &sender_seed, outputs, fee)
+                })
+                .await?
+                .map_err(|e| e.to_string())?;
+                println!("Signed & submitted tx: {}", hex::encode(tx.txid()?));
+                return Ok(());
+            }
             let (voters, voter_pks) = parse_voters(&voter_sk)?;
 
             let mut cfg = NodeConfig::bridge(db_path).with_chain_id(chain_id);
@@ -1843,11 +1935,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mine_now,
             voter_sk,
             reward_to,
+            rpc_url,
+            api_token,
         } => {
             let network = BitcoinNetwork::from_str(&btc_network)?;
             let l1_script_pubkey = parse_bitcoin_address_script(&btc_address, network)?;
-            let sender_seed = load_ml_dsa_seed(wallet, password, sk)?
+            let sender_seed = load_ml_dsa_seed(wallet, wallet_password(password), sk)?
                 .ok_or("provide either --wallet <file> --password <pwd> or --sk <hex>")?;
+            if let Some(rpc_url) = rpc_url {
+                if amount < MIN_PEGOUT_SATS {
+                    return Err(format!(
+                        "peg-out amount {amount} sats is below dust minimum {MIN_PEGOUT_SATS} sats"
+                    )
+                    .into());
+                }
+                let rpc = RpcTarget { rpc_url, api_token };
+                let outputs = vec![TxOut::pegout(amount, l1_script_pubkey, forced_exit)];
+                let tx = tokio::task::spawn_blocking(move || {
+                    remote_transfer(&rpc, chain_id_arg, &sender_seed, outputs, fee)
+                })
+                .await?
+                .map_err(|e| e.to_string())?;
+                println!(
+                    "Signed & submitted Peg-Out burn tx (forced_exit={}): {}",
+                    forced_exit,
+                    hex::encode(tx.txid()?)
+                );
+                return Ok(());
+            }
             let (voters, voter_pks) = parse_voters(&voter_sk)?;
 
             let mut cfg = NodeConfig::bridge(db_path).with_chain_id(chain_id);
