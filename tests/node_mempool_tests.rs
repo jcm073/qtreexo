@@ -107,7 +107,7 @@ async fn stateless_validator_zero_utxo_table_and_bft_quorum() {
             .get_balance(pks[5].to_pubkey_hash())
             .await
             .unwrap()
-            .balance,
+            .confirmed,
         40_000
     );
 
@@ -168,11 +168,11 @@ async fn undo_pruning_periodic_forest_checkpoints_and_address_index_recovery() {
 
         // Verify O(log N + k) address index returned exact balances for both Alice and Bob
         assert_eq!(
-            handle.get_balance(alice_h).await.unwrap().balance,
+            handle.get_balance(alice_h).await.unwrap().confirmed,
             INITIAL_BLOCK_SUBSIDY - 124_456
         );
         assert_eq!(
-            handle.get_balance(bob_h).await.unwrap().balance,
+            handle.get_balance(bob_h).await.unwrap().confirmed,
             INITIAL_BLOCK_SUBSIDY + 1_000 + 123_456
         );
         handle.shutdown().await;
@@ -237,7 +237,7 @@ async fn atomic_reorg_rollback_with_undo_data_and_alternative_fork() {
         .await
         .unwrap();
     assert_eq!(pkg2.block.header.height, 2);
-    assert_eq!(handle.get_balance(bob_h).await.unwrap().balance, 50_000);
+    assert_eq!(handle.get_balance(bob_h).await.unwrap().confirmed, 50_000);
 
     // Rollback Block 2 via UndoData!
     let undo = handle.rollback_tip().await.unwrap();
@@ -246,9 +246,9 @@ async fn atomic_reorg_rollback_with_undo_data_and_alternative_fork() {
     let status_after_undo = handle.status().await.unwrap();
     assert_eq!(status_after_undo.height, 1);
     assert_eq!(status_after_undo.tip_hash, tip1_hash);
-    assert_eq!(handle.get_balance(bob_h).await.unwrap().balance, 0);
+    assert_eq!(handle.get_balance(bob_h).await.unwrap().confirmed, 0);
     assert_eq!(
-        handle.get_balance(alice_h).await.unwrap().balance,
+        handle.get_balance(alice_h).await.unwrap().confirmed,
         INITIAL_BLOCK_SUBSIDY
     );
 
@@ -263,8 +263,8 @@ async fn atomic_reorg_rollback_with_undo_data_and_alternative_fork() {
         .unwrap();
     assert_eq!(pkg2_alt.block.header.height, 2);
     assert_ne!(pkg2_alt.block.hash(), pkg2.block.hash());
-    assert_eq!(handle.get_balance(bob_h).await.unwrap().balance, 0);
-    assert_eq!(handle.get_balance(carol_h).await.unwrap().balance, 70_000);
+    assert_eq!(handle.get_balance(bob_h).await.unwrap().confirmed, 0);
+    assert_eq!(handle.get_balance(carol_h).await.unwrap().confirmed, 70_000);
 
     handle.shutdown().await;
 }

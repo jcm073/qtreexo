@@ -295,8 +295,8 @@ async fn axum_rpc_endpoints_and_sealed_tx_submission() {
         http_request(addr, "GET", &format!("/address/{alice_addr}/balance"), None).await;
     assert_eq!(code, 200);
     let bal: BalanceInfo = serde_json::from_str(&body).unwrap();
-    assert_eq!(bal.balance, INITIAL_BLOCK_SUBSIDY);
-    let alice_entry = bal.utxos[0].1.clone();
+    assert_eq!(bal.confirmed, INITIAL_BLOCK_SUBSIDY);
+    let alice_entry = bal.utxos[0].entry.clone();
 
     // 4. GET /kem/pubkey
     let (code, body) = http_request(addr, "GET", "/kem/pubkey", None).await;
@@ -354,7 +354,7 @@ async fn axum_rpc_endpoints_and_sealed_tx_submission() {
         http_request(addr, "GET", &format!("/address/{bob_addr}/balance"), None).await;
     assert_eq!(code, 200);
     let bob_bal: BalanceInfo = serde_json::from_str(&body).unwrap();
-    assert_eq!(bob_bal.balance, 75_000);
+    assert_eq!(bob_bal.confirmed, 75_000);
 
     rpc.shutdown();
     handle.shutdown().await;

@@ -904,7 +904,7 @@ async fn stateless_proposers_include_bridge_built_pegin() {
         ok,
         "BFT network with a non-voting Bridge must finalize blocks"
     );
-    assert_eq!(nodes[0].get_balance(recipient).await.unwrap().balance, 0);
+    assert_eq!(nodes[0].get_balance(recipient).await.unwrap().confirmed, 0);
 
     // Phase B: L1 advances past maturity on every node; the next block must mint the Peg-In.
     for l1 in &l1s {
@@ -912,7 +912,7 @@ async fn stateless_proposers_include_bridge_built_pegin() {
     }
     let mut minted = false;
     for _ in 0..200 {
-        if nodes[0].get_balance(recipient).await.unwrap().balance == 50_000 {
+        if nodes[0].get_balance(recipient).await.unwrap().confirmed == 50_000 {
             minted = true;
             break;
         }

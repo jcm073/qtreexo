@@ -132,6 +132,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
   - [x] R3: rede acompanhando o comitê (verificação BFT por altura com horizonte `tip + activation_delay`, allowlist e builder clients seguindo os PeerIds vigentes e pendentes, desconexão de quem sai) e motor BFT trocando de índice sem reiniciar; testnet com validador reserva e `smoke.sh --rotate`
   - [x] R4: cadeia de épocas na prova de Peg-Out (cada passo com o bloco de inclusão; `from_epoch`; `verify-peg-out-proof`)
   - [x] Peg-Out remoto e e2e da R4 na testnet: `qtreexo peg-out|send --rpc-url` monta e assina a transação fora do nó (`domain::wallet`, compartilhado com o nó; UTXOs por `GET /address/{pk_hash}/balance`, chain id do próprio nó, envio por `POST /tx`); `smoke.sh --rotate` queima depois da rotação, busca a prova e a confere com `verify-peg-out-proof` só com o `genesis.json` (e recusa a mesma prova sem a cadeia)
+  - [x] Saldo ciente do mempool: `GET /address/{pk_hash}/balance` com `confirmed` / `spendable` / `pending_incoming` e `spent_in_mempool` por UTXO (REST, gRPC e `balance --rpc-url`); gastos remotos seguidos usam moedas livres e o erro explica o que está preso
   - [ ] R5: cofres L1 na cadeia (`VaultUpdate`)
   - [ ] R6: sync e provas conferidos contra âncoras L1 ou checkpoints
 - [ ] Transporte P2P pós-quântico (handshake híbrido X25519 + `ML-KEM-768`)

@@ -294,13 +294,13 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
     let bridge_bal = bridge.get_balance(alice_hash).await.expect("alice bal");
     assert_eq!(bridge_bal.utxos.len(), 1);
     assert_eq!(
-        bridge_bal.utxos[0].0,
+        bridge_bal.utxos[0].outpoint,
         OutPoint {
             txid: pegout_txid,
             vout: 1
         }
     );
-    assert_eq!(bridge_bal.balance, cb1_utxo.value - 50_500);
+    assert_eq!(bridge_bal.confirmed, cb1_utxo.value - 50_500);
 
     let spend_burn_tx = Transaction::unsigned(
         DEFAULT_CHAIN_ID,
@@ -867,7 +867,7 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
     assert!(pkg1.block.transactions.iter().any(|t| t.is_pegin()));
 
     let bal = node.get_balance(alice_hash).await.expect("alice balance");
-    assert_eq!(bal.balance, 120_000);
+    assert_eq!(bal.confirmed, 120_000);
 
     // 2. Publish BIP-341 Taproot anchor via POST /l1/anchor -> verify raw L1 tx & GET /l1/anchors.
     let (status, anchor_body) = http_request(rpc.local_addr, "POST", "/l1/anchor", None).await;

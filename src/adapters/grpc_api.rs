@@ -465,17 +465,20 @@ impl QtreexoNode for QtreexoGrpcService {
             let utxos = info
                 .utxos
                 .into_iter()
-                .map(|(op, entry)| UtxoItem {
-                    txid: op.txid.to_vec(),
-                    vout: op.vout,
-                    value_sats: entry.value,
-                    height: entry.height,
+                .map(|u| UtxoItem {
+                    txid: u.outpoint.txid.to_vec(),
+                    vout: u.outpoint.vout,
+                    value_sats: u.entry.value,
+                    height: u.entry.height,
+                    spent_in_mempool: u.spent_in_mempool,
                 })
                 .collect();
 
             Ok(Response::new(GetBalanceResponse {
                 pk_hash: pk_hash.to_vec(),
-                balance_sats: info.balance,
+                confirmed_sats: info.confirmed,
+                spendable_sats: info.spendable,
+                pending_incoming_sats: info.pending_incoming,
                 utxos,
             }))
         })

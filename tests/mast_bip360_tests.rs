@@ -271,7 +271,7 @@ async fn l2_mast_p2mr_multisig_2_of_3_stateless_and_rayon() {
     );
 
     let bob_bal = bridge.get_balance(bob_hash).await.expect("bob bal");
-    assert_eq!(bob_bal.balance, 119_000);
+    assert_eq!(bob_bal.confirmed, 119_000);
 
     validator.shutdown().await;
     bridge.shutdown().await;

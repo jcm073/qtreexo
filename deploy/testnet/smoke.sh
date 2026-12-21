@@ -231,7 +231,7 @@ pegout_after_rotation() {
   local deadline=$((SECONDS + TIMEOUT_SECS)) bal=0
   while :; do
     bal="$(curl -fsS --max-time 5 "${auth[@]}" "$bridge/address/$pkh0/balance" 2>/dev/null \
-      | jq -r '.balance // 0' || echo 0)"
+      | jq -r '.spendable // 0' || echo 0)"
     (( bal >= 10200 )) && break
     if (( SECONDS >= deadline )); then
       echo "FAIL: validator-0 has no rewards to burn (balance ${bal})" >&2; return 1

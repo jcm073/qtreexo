@@ -113,6 +113,16 @@ impl Mempool {
         self.spent_outpoints.contains_key(outpoint)
     }
 
+    /// Value paid to `pk_hash` by transactions waiting in the mempool (spendable only once
+    /// confirmed: an unconfirmed output has no Utreexo proof yet). Peg-Out burns never count.
+    pub fn pending_incoming(&self, pk_hash: &Hash256) -> u64 {
+        self.txs
+            .values()
+            .flat_map(|e| e.tx.body.outputs.iter())
+            .filter(|o| o.pegout_l1.is_none() && &o.recipient_pk_hash == pk_hash)
+            .fold(0u64, |acc, o| acc.saturating_add(o.value))
+    }
+
     pub fn summary(&self) -> MempoolSummary {
         let mut entries: Vec<&MempoolEntry> = self.txs.values().collect();
         entries.sort_by(|a, b| {

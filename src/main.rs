@@ -415,6 +415,13 @@ enum Commands {
         db_path: PathBuf,
         #[arg(short, long)]
         address: String,
+        /// Ask a running node's REST API (a Bridge) instead of opening a local database;
+        /// shows coins already spent in its mempool and incoming payments
+        #[arg(long)]
+        rpc_url: Option<String>,
+        /// Bearer token of the node API with `--rpc-url` (also reads QTREEXO_API_TOKEN)
+        #[arg(long, env = "QTREEXO_API_TOKEN", hide_env_values = true)]
+        api_token: Option<String>,
     },
     /// Build, sign (ML-DSA-65), and optionally mine a payment transaction
     Send {
@@ -997,15 +1004,24 @@ fn remote_transfer(
         .into());
     }
     let pk_hash = hex::encode(seed.public_key().to_pubkey_hash());
-    let url = format!("{base}/address/{pk_hash}/balance");
-    let (code, body) = http_call("GET", &url, rpc.api_token.as_deref(), None).map_err(err)?;
-    if code != 200 {
-        return Err(format!("GET {url}: HTTP {code}: {body}").into());
-    }
-    let info: BalanceInfo = serde_json::from_str(&body)?;
-    let tx = build_signed_transfer(node_chain, seed, info.utxos, outputs, fee).map_err(|e| {
-        format!("{e} (address {pk_hash}; --rpc-url must be a Bridge, which serves UTXOs)")
-    })?;
+    let info = fetch_balance(rpc, &pk_hash).map_err(err)?;
+    let tx = build_signed_transfer(node_chain, seed, info.spendable_utxos(), outputs, fee)
+        .map_err(|e| {
+            let locked = info.confirmed - info.spendable;
+            let mut msg = format!(
+                "{e} (address {pk_hash}: {} sats spendable now",
+                info.spendable
+            );
+            if locked > 0 || info.pending_incoming > 0 {
+                msg.push_str(&format!(
+                    ", {locked} sats locked by mempool transactions and {} sats incoming; \
+                     both become spendable after the next block",
+                    info.pending_incoming
+                ));
+            }
+            msg.push_str("; --rpc-url must be a Bridge, which serves UTXOs)");
+            msg
+        })?;
     let req = serde_json::json!({ "tx_hex": hex::encode(tx.serialize()?) }).to_string();
     let url = format!("{base}/tx");
     let (code, body) =
@@ -1018,6 +1034,47 @@ fn remote_transfer(
         return Err(format!("node acknowledged an unexpected txid: {body}").into());
     }
     Ok(tx)
+}
+
+/// `GET /address/{pk_hash}/balance` of a node (a Bridge: validators keep no UTXO index).
+fn fetch_balance(
+    rpc: &RpcTarget,
+    pk_hash_hex: &str,
+) -> Result<BalanceInfo, Box<dyn std::error::Error>> {
+    let url = format!(
+        "{}/address/{pk_hash_hex}/balance",
+        rpc.rpc_url.trim_end_matches('/')
+    );
+    let (code, body) = http_call("GET", &url, rpc.api_token.as_deref(), None)?;
+    if code != 200 {
+        return Err(format!("GET {url}: HTTP {code}: {body}").into());
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+fn print_balance(info: &BalanceInfo) {
+    println!("Address:          {}", info.address);
+    println!(
+        "Confirmed:        {} sats ({} UTXOs)",
+        info.confirmed,
+        info.utxos.len()
+    );
+    println!("Spendable now:    {} sats", info.spendable);
+    println!("Pending incoming: {} sats", info.pending_incoming);
+    for u in &info.utxos {
+        println!(
+            "  - {}:{} => {} sats (height {}){}",
+            hex::encode(u.outpoint.txid),
+            u.outpoint.vout,
+            u.entry.value,
+            u.entry.height,
+            if u.spent_in_mempool {
+                " [spent in mempool]"
+            } else {
+                ""
+            }
+        );
+    }
 }
 
 /// Ad-hoc committee for the local dev tools (`send`/`mine`/`peg-out --voter-sk`).
@@ -1796,25 +1853,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             handle.shutdown().await;
             telemetry.shutdown();
         }
-        Commands::Balance { db_path, address } => {
+        Commands::Balance {
+            db_path,
+            address,
+            rpc_url,
+            api_token,
+        } => {
             let pk_hash = parse_hash32(&address, "address")?;
+            if let Some(rpc_url) = rpc_url {
+                let rpc = RpcTarget { rpc_url, api_token };
+                let pk_hex = hex::encode(pk_hash);
+                let info = tokio::task::spawn_blocking(move || {
+                    fetch_balance(&rpc, &pk_hex).map_err(|e| e.to_string())
+                })
+                .await??;
+                print_balance(&info);
+                return Ok(());
+            }
             let handle = spawn_node_actor(NodeConfig::bridge(db_path).with_chain_id(chain_id))?;
             let info = handle.get_balance(pk_hash).await?;
-            println!("Address: {}", info.address);
-            println!(
-                "Balance: {} sats ({} UTXOs)",
-                info.balance,
-                info.utxos.len()
-            );
-            for (op, entry) in &info.utxos {
-                println!(
-                    "  - {}:{} => {} sats (height {})",
-                    hex::encode(op.txid),
-                    op.vout,
-                    entry.value,
-                    entry.height
-                );
-            }
+            print_balance(&info);
             handle.shutdown().await;
         }
         Commands::Send {

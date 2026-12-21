@@ -79,12 +79,19 @@ message UtxoItem {
   uint32 vout = 2;
   uint64 value_sats = 3;
   uint64 height = 4;
+  // Already spent by a transaction waiting in the mempool.
+  bool spent_in_mempool = 5;
 }
 
 message GetBalanceResponse {
   bytes pk_hash = 1;
-  uint64 balance_sats = 2;
-  repeated UtxoItem utxos = 3;
+  // Sum of all confirmed coins.
+  uint64 confirmed_sats = 2;
+  // Confirmed coins not spent by mempool transactions (usable by a new transaction now).
+  uint64 spendable_sats = 3;
+  // Paid to this address by mempool transactions; spendable after the next block.
+  uint64 pending_incoming_sats = 4;
+  repeated UtxoItem utxos = 5;
 }
 
 message GetMempoolRequest {}

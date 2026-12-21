@@ -117,6 +117,8 @@ cargo run -- keygen --out bob.key --password "outra-senha-forte"
 ```bash
 cargo run -- mine --db-path ./pql2_bridge.redb --reward-to <ALICE_PK_HASH_HEX>
 cargo run -- balance --db-path ./pql2_bridge.redb --address <ALICE_PK_HASH_HEX>
+# Com um nó rodando: confirmado, gastável agora, a receber e moedas presas no mempool
+cargo run -- balance --rpc-url http://127.0.0.1:8080 --address <ALICE_PK_HASH_HEX>
 ```
 
 ### 3. Enviar fundos assinados com ML-DSA-65 usando `wallet.key`
@@ -261,6 +263,9 @@ cargo run -- peg-out \
 # chain id lido do próprio nó). A seed nunca sai da máquina; como o sighash cobre o valor de cada
 # UTXO gasto, um nó que informe valores falsos só consegue invalidar a transação, não desviar
 # fundos para a taxa. Senha também por QTREEXO_WALLET_PASSWORD; token por QTREEXO_API_TOKEN.
+# Só entram moedas que nenhuma transação do mempool já gasta, então vários pagamentos seguidos
+# antes do próximo bloco usam moedas diferentes; o troco ainda não confirmado não é gastável (não
+# tem prova Utreexo até entrar num bloco) e o erro informa quanto está preso e quanto vai chegar.
 cargo run -- peg-out \
   --rpc-url http://127.0.0.1:8080 \
   --wallet alice.key \
@@ -382,7 +387,7 @@ O workflow [`release.yml`](.github/workflows/release.yml) compila cada arquitetu
 | `GET /health` | Status do nó (sempre público para probes Kubernetes/LB, mesmo com `--api-token`) |
 | `GET /metrics` | Métricas Prometheus (`text/plain; version=0.0.4`); protegido por `--api-token` na porta REST ou aberto na porta interna `--metrics-listen` |
 | `GET /blocks/{height}` | Retorna o bloco e seu hash canônico |
-| `GET /address/{pk_hash}/balance` | Saldo total e lista de UTXOs (em nós `bridge`) |
+| `GET /address/{pk_hash}/balance` | Saldo em nós `bridge`: `confirmed` (moedas confirmadas), `spendable` (confirmadas e ainda não gastas por transações do mempool), `pending_incoming` (pagamentos no mempool, gastáveis após o próximo bloco) e `utxos` (`outpoint`, `entry`, `spent_in_mempool`) |
 | `GET /mempool` | Contagem, taxas acumuladas e `txids` ordenados por fee rate |
 | `GET /committee` | Cronograma do comitê: épocas (membros, quorum, `committee_hash`, altura de ativação), época vigente e pendente, update no pool |
 | `POST /committee/updates` | Submete uma proposta de mudança de comitê completa (`qtreexo committee submit`); `409` se o comitê pai não é o mais recente do nó |

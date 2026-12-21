@@ -202,7 +202,7 @@ async fn grpc_unary_core_and_l1_queries() {
         .await
         .expect("get_balance")
         .into_inner();
-    assert_eq!(bal.balance_sats, cb1_val - 100_500);
+    assert_eq!(bal.confirmed_sats, cb1_val - 100_500);
     assert_eq!(bal.utxos.len(), 1);
 
     let bad_bal = client
@@ -424,7 +424,7 @@ async fn grpc_pqc_sealed_and_mast_binary_submission() {
         .await
         .expect("bob balance")
         .into_inner();
-    assert_eq!(bob_bal.balance_sats, 199_000);
+    assert_eq!(bob_bal.confirmed_sats, 199_000);
 
     grpc.shutdown();
     handle.shutdown().await;

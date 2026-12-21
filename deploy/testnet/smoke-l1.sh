@@ -151,7 +151,7 @@ dep_h="$(esplora "/tx/$dep_txid/status" | jq -r '.block_height')"
 echo "  confirmed at L1 $dep_h; matures at L1 $((dep_h + 6))"
 
 minted() {
-  local b; b="$(api "$BRIDGE/address/$pkh/balance" | jq -r '.balance // 0')"
+  local b; b="$(api "$BRIDGE/address/$pkh/balance" | jq -r '.confirmed // 0')"
   printf '\r  recipient L2 balance: %s sats   ' "${b:-?}"
   [[ "$b" == 500000 ]]
 }

@@ -170,11 +170,36 @@ pub struct NodeStatus {
     pub latest_bitcoin_anchor_txid: String,
 }
 
+/// A confirmed coin of an address, flagged when a mempool transaction already spends it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletUtxo {
+    pub outpoint: OutPoint,
+    pub entry: UtxoEntry,
+    pub spent_in_mempool: bool,
+}
+
+/// Balance of an address as seen by a Bridge (the node with the UTXO index).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BalanceInfo {
     pub address: String,
-    pub balance: u64,
-    pub utxos: Vec<(OutPoint, UtxoEntry)>,
+    /// Sum of all confirmed coins.
+    pub confirmed: u64,
+    /// Confirmed coins not already spent by a mempool transaction: what a new transaction
+    /// can use right now.
+    pub spendable: u64,
+    /// Paid to this address by mempool transactions; spendable after the next block.
+    pub pending_incoming: u64,
+    pub utxos: Vec<WalletUtxo>,
+}
+
+impl BalanceInfo {
+    /// Coins a new transaction can spend now.
+    pub fn spendable_utxos(&self) -> impl Iterator<Item = (OutPoint, UtxoEntry)> + '_ {
+        self.utxos
+            .iter()
+            .filter(|u| !u.spent_in_mempool)
+            .map(|u| (u.outpoint.clone(), u.entry.clone()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1244,13 +1269,26 @@ impl NodeActor {
                 let _ = reply.send(self.get_blocks_from(from_height, max_blocks));
             }
             NodeCommand::GetBalance { pk_hash, reply } => {
-                let res = self.store.get_utxos_by_pk_hash(&pk_hash).map(|utxos| {
-                    let balance = utxos
-                        .iter()
-                        .fold(0u64, |acc, (_, e)| acc.saturating_add(e.value));
+                let res = self.store.get_utxos_by_pk_hash(&pk_hash).map(|coins| {
+                    let utxos: Vec<WalletUtxo> = coins
+                        .into_iter()
+                        .map(|(outpoint, entry)| WalletUtxo {
+                            spent_in_mempool: self.mempool.is_outpoint_spent(&outpoint),
+                            outpoint,
+                            entry,
+                        })
+                        .collect();
+                    let sum = |pred: fn(&WalletUtxo) -> bool| {
+                        utxos
+                            .iter()
+                            .filter(|u| pred(u))
+                            .fold(0u64, |acc, u| acc.saturating_add(u.entry.value))
+                    };
                     BalanceInfo {
                         address: hex::encode(pk_hash),
-                        balance,
+                        confirmed: sum(|_| true),
+                        spendable: sum(|u| !u.spent_in_mempool),
+                        pending_incoming: self.mempool.pending_incoming(&pk_hash),
                         utxos,
                     }
                 });

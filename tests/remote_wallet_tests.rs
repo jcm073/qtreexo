@@ -171,7 +171,10 @@ async fn cli_spends_through_a_bridge_rest_api() {
         .await
         .unwrap();
     let funded = block_subsidy(1);
-    assert_eq!(node.get_balance(alice_hash).await.unwrap().balance, funded);
+    assert_eq!(
+        node.get_balance(alice_hash).await.unwrap().confirmed,
+        funded
+    );
 
     let dest = TaprootKeypair::generate()
         .unwrap()
@@ -221,9 +224,41 @@ async fn cli_spends_through_a_bridge_rest_api() {
     })
     .await
     .unwrap();
-    assert!(!again.status.success(), "double spend from the mempool");
+    // Alice's only coin is spent by the pending burn: the client refuses locally and says why.
+    assert!(
+        !again.status.success(),
+        "no free coin left until the next block"
+    );
     let err = String::from_utf8_lossy(&again.stderr);
-    assert!(err.contains("POST") && err.contains("/tx"), "{err}");
+    assert!(
+        err.contains("0 sats spendable now")
+            && err.contains(&format!("{funded} sats locked by mempool transactions"))
+            && err.contains(&format!("{} sats incoming", funded - 10_200)),
+        "{err}"
+    );
+    let pending = node.get_balance(alice_hash).await.unwrap();
+    assert_eq!(pending.confirmed, funded);
+    assert_eq!(pending.spendable, 0);
+    assert_eq!(
+        pending.pending_incoming,
+        funded - 10_200,
+        "change in the mempool"
+    );
+    assert!(pending.utxos[0].spent_in_mempool);
+
+    // `balance --rpc-url` shows the same view.
+    let (url_c, alice_hex) = (url.clone(), hex::encode(alice_hash));
+    let shown = tokio::task::spawn_blocking(move || {
+        cli(&["balance", "--rpc-url", &url_c, "--address", &alice_hex])
+    })
+    .await
+    .unwrap();
+    let text = String::from_utf8_lossy(&shown.stdout);
+    assert!(shown.status.success(), "{text}");
+    assert!(
+        text.contains("Spendable now:    0 sats") && text.contains("[spent in mempool]"),
+        "{text}"
+    );
 
     node.produce_block(None, vec![], vec![], [0u8; 32], 100)
         .await
@@ -233,7 +268,7 @@ async fn cli_spends_through_a_bridge_rest_api() {
     assert_eq!(hex::encode(receipts[0].l2_txid), burn_txid);
     assert_eq!(receipts[0].amount_sats, 10_000);
     assert_eq!(
-        node.get_balance(alice_hash).await.unwrap().balance,
+        node.get_balance(alice_hash).await.unwrap().confirmed,
         funded - 10_000 - 200,
         "change returned to the sender"
     );
@@ -262,7 +297,7 @@ async fn cli_spends_through_a_bridge_rest_api() {
     node.produce_block(None, vec![], vec![], [0u8; 32], 100)
         .await
         .unwrap();
-    assert_eq!(node.get_balance([0xb0; 32]).await.unwrap().balance, 5_000);
+    assert_eq!(node.get_balance([0xb0; 32]).await.unwrap().confirmed, 5_000);
 
     // Wrong network: the node's chain id wins over a mismatching --chain-id.
     let (url_c, sk_c) = (url.clone(), alice_sk.clone());
@@ -320,6 +355,81 @@ async fn cli_spends_through_a_bridge_rest_api() {
         "--mine-now",
     ]);
     assert!(!conflict.status.success());
+
+    rpc.shutdown();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consecutive_remote_spends_use_coins_not_locked_by_the_mempool() {
+    let db = TempDb(std::env::temp_dir().join(format!(
+        "qtreexo_remote_wallet_multi_{}.redb",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_file(&db.0);
+    let node = spawn_node_actor(NodeConfig::bridge(&db.0)).unwrap();
+    let rpc = spawn_rpc_server(
+        "127.0.0.1:0".parse().unwrap(),
+        RpcState::new(node.clone(), None),
+    )
+    .await
+    .unwrap();
+    let url = format!("http://{}", rpc.local_addr);
+
+    // Three coins for Carol (one coinbase per block).
+    let carol_sk = hex::encode([33u8; 32]);
+    let carol = MlDsaSecretSeed::from_bytes(&[33; 32]).unwrap();
+    let carol_hash = carol.public_key().to_pubkey_hash();
+    for _ in 0..3 {
+        node.produce_block(Some(carol_hash), vec![], vec![], [0u8; 32], 100)
+            .await
+            .unwrap();
+    }
+    let before = node.get_balance(carol_hash).await.unwrap();
+    assert_eq!(before.utxos.len(), 3);
+    let coin_value = before.utxos[0].entry.value;
+
+    // Three payments before any block: each one picks a coin the previous ones left free.
+    let dave = [0xd0u8; 32];
+    for i in 0..3 {
+        let (url_c, sk_c) = (url.clone(), carol_sk.clone());
+        let out = tokio::task::spawn_blocking(move || {
+            cli(&[
+                "send",
+                "--rpc-url",
+                &url_c,
+                "--sk",
+                &sk_c,
+                "--to",
+                &hex::encode(dave),
+                "--amount",
+                "1000",
+                "--fee",
+                "100",
+            ])
+        })
+        .await
+        .unwrap();
+        last_word(&out);
+        let b = node.get_balance(carol_hash).await.unwrap();
+        assert_eq!(b.confirmed, before.confirmed);
+        assert_eq!(b.spendable, before.confirmed - (i + 1) * coin_value);
+        assert_eq!(b.pending_incoming, (i + 1) * (coin_value - 1_100));
+    }
+    assert_eq!(
+        node.get_balance(dave).await.unwrap().pending_incoming,
+        3_000
+    );
+
+    node.produce_block(None, vec![], vec![], [0u8; 32], 100)
+        .await
+        .unwrap();
+    let after = node.get_balance(carol_hash).await.unwrap();
+    assert_eq!(after.confirmed, before.confirmed - 3 * 1_100);
+    assert_eq!(after.spendable, after.confirmed);
+    assert_eq!(after.pending_incoming, 0);
+    let dave_bal = node.get_balance(dave).await.unwrap();
+    assert_eq!((dave_bal.confirmed, dave_bal.pending_incoming), (3_000, 0));
 
     rpc.shutdown();
     node.shutdown().await;
