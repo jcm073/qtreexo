@@ -38,8 +38,10 @@ pub struct BftProposal {
 }
 
 impl BftProposal {
+    #[allow(clippy::too_many_arguments)]
     pub fn sign(
         chain_id: u32,
+        committee_hash: &Hash256,
         height: u64,
         round: u32,
         proposer_index: u16,
@@ -48,7 +50,14 @@ impl BftProposal {
         seed: &MlDsaSecretSeed,
     ) -> Self {
         let block_hash = package.block.hash();
-        let digest = hash::bft_proposal(chain_id, height, round, &block_hash, valid_round);
+        let digest = hash::bft_proposal(
+            chain_id,
+            committee_hash,
+            height,
+            round,
+            &block_hash,
+            valid_round,
+        );
         let signature = seed.sign(&digest);
         Self {
             height,
@@ -65,6 +74,12 @@ impl BftProposal {
             return Err(DomainError::InvalidChainId {
                 expected: chain_id,
                 actual: self.package.block.header.chain_id,
+            });
+        }
+        if self.package.block.header.committee_hash != committee.committee_hash {
+            return Err(DomainError::CommitteeHashMismatch {
+                expected: hex::encode(committee.committee_hash),
+                actual: hex::encode(self.package.block.header.committee_hash),
             });
         }
         let expected = proposer_for(committee, self.height, self.round).ok_or(
@@ -90,6 +105,7 @@ impl BftProposal {
         }
         let digest = hash::bft_proposal(
             chain_id,
+            &committee.committee_hash,
             self.height,
             self.round,
             &self.package.block.hash(),
@@ -116,23 +132,31 @@ impl BftVote {
     /// Crucial invariant: a `Precommit` for `Some(bh)` signs `hash::block_vote(&bh)`
     /// (matching `BlockHeader::vote_digest()`), allowing `2f+1` Precommit signatures
     /// to assemble directly into `Block.committee_votes` without double-signing. The block
-    /// hash covers `BlockHeader::chain_id`, so that digest is chain-scoped too.
+    /// hash covers `BlockHeader::chain_id` and `committee_hash`, so that digest is chain- and
+    /// committee-scoped too.
     pub fn signing_digest(
         chain_id: u32,
+        committee_hash: &Hash256,
         height: u64,
         round: u32,
         kind: VoteKind,
         block_hash: Option<&Hash256>,
     ) -> Hash256 {
         match (kind, block_hash) {
-            (VoteKind::Prevote, bh) => hash::bft_prevote(chain_id, height, round, bh),
+            (VoteKind::Prevote, bh) => {
+                hash::bft_prevote(chain_id, committee_hash, height, round, bh)
+            }
             (VoteKind::Precommit, Some(bh)) => hash::block_vote(bh),
-            (VoteKind::Precommit, None) => hash::bft_precommit_nil(chain_id, height, round),
+            (VoteKind::Precommit, None) => {
+                hash::bft_precommit_nil(chain_id, committee_hash, height, round)
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sign(
         chain_id: u32,
+        committee_hash: &Hash256,
         height: u64,
         round: u32,
         kind: VoteKind,
@@ -140,7 +164,14 @@ impl BftVote {
         block_hash: Option<Hash256>,
         seed: &MlDsaSecretSeed,
     ) -> Self {
-        let digest = Self::signing_digest(chain_id, height, round, kind, block_hash.as_ref());
+        let digest = Self::signing_digest(
+            chain_id,
+            committee_hash,
+            height,
+            round,
+            kind,
+            block_hash.as_ref(),
+        );
         let signature = seed.sign(&digest);
         Self {
             height,
@@ -161,6 +192,7 @@ impl BftVote {
         )?;
         let digest = Self::signing_digest(
             chain_id,
+            &committee.committee_hash,
             self.height,
             self.round,
             self.kind,
@@ -374,6 +406,7 @@ impl BftEngine {
         let r = self.round;
         let proposal = BftProposal::sign(
             self.chain_id,
+            &self.committee.committee_hash,
             self.height,
             r,
             idx,
@@ -606,6 +639,7 @@ impl BftEngine {
         };
         let vote = BftVote::sign(
             self.chain_id,
+            &self.committee.committee_hash,
             self.height,
             round,
             VoteKind::Prevote,
@@ -639,6 +673,7 @@ impl BftEngine {
         };
         let vote = BftVote::sign(
             self.chain_id,
+            &self.committee.committee_hash,
             self.height,
             round,
             VoteKind::Precommit,

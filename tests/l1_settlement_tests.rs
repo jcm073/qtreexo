@@ -225,6 +225,7 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
     let mut bad_block = Block {
         header: BlockHeader {
             chain_id: DEFAULT_CHAIN_ID,
+            committee_hash: [0; 32],
             height: 2,
             prev_block_hash: pkg1.block.hash(),
             merkle_root: compute_merkle_root(std::slice::from_ref(&bad_cb)).expect("mr"),
@@ -407,6 +408,7 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     let mut block = Block {
         header: BlockHeader {
             chain_id: DEFAULT_CHAIN_ID,
+            committee_hash: committee.committee_hash,
             height: 2,
             prev_block_hash: [0x99; 32],
             merkle_root,
@@ -422,7 +424,8 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
         block.add_validator_vote(idx as u16, seed);
     }
 
-    let proof = PegOutBurnProof::build_from_block(&block, 4, 0).expect("build burn proof");
+    let proof =
+        PegOutBurnProof::build_from_block(&block, &committee, 4, 0).expect("build burn proof");
     assert_eq!(
         proof.forced_exit_timelock_blocks,
         FORCED_EXIT_TIMELOCK_L1_BLOCKS
@@ -432,6 +435,41 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
     proof
         .verify(&committee, DEFAULT_CHAIN_ID)
         .expect("valid burn proof");
+
+    proof
+        .verify_self_contained(DEFAULT_CHAIN_ID)
+        .expect("self-contained: embedded epoch matches header.committee_hash");
+    assert_eq!(&proof.committee, committee.epoch());
+
+    // The embedded committee must be the one the header commits to: swapping in another epoch
+    // (even with the same keys, e.g. a later epoch number) breaks `H(epoch) == committee_hash`.
+    let mut wrong_epoch = proof.clone();
+    wrong_epoch.committee.epoch = 1;
+    assert!(matches!(
+        wrong_epoch.verify_self_contained(DEFAULT_CHAIN_ID),
+        Err(DomainError::CommitteeHashMismatch { .. })
+    ));
+    // A proof for another network's committee fails too.
+    assert!(matches!(
+        proof.verify_self_contained(0x5154_5354),
+        Err(DomainError::InvalidChainId { .. })
+    ));
+    // A verifier that trusts a different committee rejects the proof.
+    let other = CommitteeConfig::bft(
+        (10u8..14)
+            .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap().public_key())
+            .collect(),
+    )
+    .unwrap();
+    assert!(matches!(
+        proof.verify(&other, DEFAULT_CHAIN_ID),
+        Err(DomainError::CommitteeHashMismatch { .. })
+    ));
+    // A burn proof cannot be built with a committee that did not sign the block.
+    assert!(matches!(
+        PegOutBurnProof::build_from_block(&block, &other, 4, 0),
+        Err(DomainError::CommitteeHashMismatch { .. })
+    ));
 
     // Tampered amount rejected.
     let mut bad_amt = proof.clone();

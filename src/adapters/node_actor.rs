@@ -18,7 +18,7 @@ use crate::domain::l1::{
     compute_pegout_merkle_root,
 };
 use crate::domain::model::{
-    BitcoinL1Origin, Block, BlockPackage, ChainTip, CommitteeConfig, CompactBlock,
+    BitcoinL1Origin, Block, BlockHeader, BlockPackage, ChainTip, CommitteeConfig, CompactBlock,
     DEFAULT_CHAIN_ID, MAX_L1_SCRIPT_PUBKEY_LEN, MAX_OUTPUTS_PER_TX, MIN_L1_SCRIPT_PUBKEY_LEN,
     MIN_PEGOUT_SATS, OutPoint, Transaction, TxOut, UndoData, UtxoEntry, block_subsidy,
 };
@@ -72,6 +72,8 @@ pub enum NodeError {
     BridgeModeRequired,
     #[error("failed to spawn actor thread: {0}")]
     ThreadSpawn(#[from] std::io::Error),
+    #[error("genesis mismatch: {0}")]
+    GenesisMismatch(String),
 }
 
 /// Operating mode of a node (mirroring the hexagonal Bridge vs. Stateless Validator topology).
@@ -90,6 +92,10 @@ pub struct NodeConfig {
     pub mode: NodeMode,
     pub chain_id: u32,
     pub committee: Option<CommitteeConfig>,
+    /// Hash of the network genesis (`--genesis`). The database remembers the first one it was
+    /// opened with and refuses any other; the height-0 tip hash is set to it, so block 1
+    /// (and through it the whole chain) commits to the genesis.
+    pub genesis_hash: Option<Hash256>,
     pub mempool_config: MempoolConfig,
     pub l1_settlement: Arc<dyn L1Settlement>,
     pub zk_prover: Option<Arc<dyn ZkStateProver>>,
@@ -104,6 +110,7 @@ impl NodeConfig {
             mode: NodeMode::Bridge,
             chain_id: DEFAULT_CHAIN_ID,
             committee: None,
+            genesis_hash: None,
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
             zk_prover: None,
@@ -118,6 +125,7 @@ impl NodeConfig {
             mode: NodeMode::Validator,
             chain_id: DEFAULT_CHAIN_ID,
             committee: None,
+            genesis_hash: None,
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
             zk_prover: None,
@@ -1545,9 +1553,28 @@ impl NodeActor {
         let Some(tx_index) = found_idx else {
             return Ok(None);
         };
+        let committee = self.committee_for_block(&pkg.block.header)?;
         Ok(Some(PegOutBurnProof::build_from_block(
-            &pkg.block, tx_index, l2_vout,
+            &pkg.block, &committee, tx_index, l2_vout,
         )?))
+    }
+
+    /// Committee that signed a stored block: the one in force, or a persisted older epoch.
+    fn committee_for_block(&self, header: &BlockHeader) -> Result<CommitteeConfig, NodeError> {
+        if header.committee_hash == self.committee.committee_hash {
+            return Ok(self.committee.clone());
+        }
+        if let Some(epoch) = self.store.committee_epoch_at(header.height)? {
+            let c = CommitteeConfig::from_epoch(self.chain_id, epoch)?;
+            if c.committee_hash == header.committee_hash {
+                return Ok(c);
+            }
+        }
+        Err(DomainError::CommitteeHashMismatch {
+            expected: hex::encode(header.committee_hash),
+            actual: hex::encode(self.committee.committee_hash),
+        }
+        .into())
     }
 
     fn build_anchor_commitment(
@@ -2100,6 +2127,7 @@ impl NodeActor {
                 &self.stump,
                 &self.tip,
                 self.chain_id,
+                self.committee.committee_hash,
                 current_l1_height,
                 txs,
                 &plan.spent_utxos,
@@ -2139,6 +2167,7 @@ impl NodeActor {
                 &self.stump,
                 &self.tip,
                 self.chain_id,
+                self.committee.committee_hash,
                 l1_anchor_height,
                 txs,
                 &[],
@@ -2500,16 +2529,47 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
         .spawn(move || {
             let init_res = (|| -> Result<NodeActor, NodeError> {
                 let store = RedbStore::open(&config.db_path)?;
-                let tip = store.load_tip()?;
+                let mut tip = store.load_tip()?;
                 let stump = store.load_stump()?;
+                let stored_genesis = store.load_genesis_hash()?;
+                match (config.genesis_hash, stored_genesis) {
+                    (Some(g), Some(stored)) if g != stored => {
+                        return Err(NodeError::GenesisMismatch(format!(
+                            "database was created with genesis {}, not {}",
+                            hex::encode(stored),
+                            hex::encode(g)
+                        )));
+                    }
+                    (Some(g), None) => {
+                        if tip.height > 0 {
+                            return Err(NodeError::GenesisMismatch(
+                                "database already holds a chain created without a genesis".into(),
+                            ));
+                        }
+                        store.save_genesis_hash(&g)?;
+                    }
+                    (None, Some(stored)) if config.committee.is_some() => {
+                        return Err(NodeError::GenesisMismatch(format!(
+                            "database belongs to genesis {}; start it with that --genesis",
+                            hex::encode(stored)
+                        )));
+                    }
+                    _ => {}
+                }
+                if tip.height == 0
+                    && let Some(g) = config.genesis_hash.or(stored_genesis)
+                {
+                    tip.tip_hash = g;
+                }
                 let committee = match config.committee {
                     Some(c) => {
-                        store.save_committee(&c)?;
+                        store.save_committee_epoch(c.epoch())?;
                         c
                     }
-                    None => store
-                        .load_committee()?
-                        .unwrap_or_else(CommitteeConfig::open_test),
+                    None => match store.committee_epoch_at(tip.height.saturating_add(1))? {
+                        Some(epoch) => CommitteeConfig::from_epoch(config.chain_id, epoch)?,
+                        None => CommitteeConfig::open_test(),
+                    },
                 };
 
                 let bridge = match config.mode {

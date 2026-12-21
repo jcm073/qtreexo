@@ -41,6 +41,7 @@ impl Drop for TempPath {
 }
 
 fn build_test_candidate(
+    committee: &CommitteeConfig,
     height: u64,
     prev_tip: &ChainTip,
     reward_seed: &MlDsaSecretSeed,
@@ -58,6 +59,7 @@ fn build_test_candidate(
         &Stump::new(),
         prev_tip,
         DEFAULT_CHAIN_ID,
+        committee.committee_hash,
         100,
         vec![cb],
         &[],
@@ -165,7 +167,7 @@ fn bft_engine_quorum_rotation_and_commit_produces_valid_block() {
         })
         .collect();
 
-    let candidate = build_test_candidate(1, &ChainTip::default(), &seeds[1], 1_000);
+    let candidate = build_test_candidate(&committee, 1, &ChainTip::default(), &seeds[1], 1_000);
     let proposer = proposer_for(&committee, 1, 0).unwrap() as usize;
     let initial: Vec<(usize, BftAction)> = engines[proposer]
         .propose_local(candidate)
@@ -199,7 +201,7 @@ fn bft_engine_quorum_rotation_and_commit_produces_valid_block() {
     }
     assert_eq!(proposer_for(&committee, 2, 0), Some(2));
     assert!(engines[2].is_local_proposer());
-    let _cand2 = build_test_candidate(2, &tip1, &seeds[2], 1_005);
+    let _cand2 = build_test_candidate(&committee, 2, &tip1, &seeds[2], 1_005);
 }
 
 #[test]
@@ -254,7 +256,7 @@ fn bft_engine_timeout_view_change_and_safety_lock() {
 
     // Round 1 proposer is (1 + 1) % 4 = 2 (online!). Validator 2 proposes & commits!
     assert!(engines[2].is_local_proposer());
-    let cand_r1 = build_test_candidate(1, &ChainTip::default(), &seeds[2], 1_001);
+    let cand_r1 = build_test_candidate(&committee, 1, &ChainTip::default(), &seeds[2], 1_001);
     let actions_r1: Vec<(usize, BftAction)> = engines[2]
         .propose_local(cand_r1)
         .into_iter()
@@ -272,10 +274,11 @@ fn bft_engine_timeout_view_change_and_safety_lock() {
         Some((0, seeds[0].clone())),
         1,
     );
-    let pkg_a = build_test_candidate(1, &ChainTip::default(), &seeds[1], 2_000);
+    let pkg_a = build_test_candidate(&committee, 1, &ChainTip::default(), &seeds[1], 2_000);
     let bh_a = pkg_a.block.hash();
     let prop_a = blockchain::domain::bft::BftProposal::sign(
         DEFAULT_CHAIN_ID,
+        &committee.committee_hash,
         1,
         0,
         1,
@@ -289,6 +292,7 @@ fn bft_engine_timeout_view_change_and_safety_lock() {
     for v_idx in [1u16, 2, 3] {
         let v = BftVote::sign(
             DEFAULT_CHAIN_ID,
+            &committee.committee_hash,
             1,
             0,
             VoteKind::Prevote,
@@ -307,11 +311,12 @@ fn bft_engine_timeout_view_change_and_safety_lock() {
     // Timeout to round 1, then receive conflicting block B with valid_round = None -> must prevote None (nil)!
     let _ = lock_engine.on_timeout();
     assert_eq!(lock_engine.round(), 1);
-    let pkg_b = build_test_candidate(1, &ChainTip::default(), &seeds[2], 2_999);
+    let pkg_b = build_test_candidate(&committee, 1, &ChainTip::default(), &seeds[2], 2_999);
     let bh_b = pkg_b.block.hash();
     assert_ne!(bh_a, bh_b);
     let prop_b = blockchain::domain::bft::BftProposal::sign(
         DEFAULT_CHAIN_ID,
+        &committee.committee_hash,
         1,
         1,
         2,
@@ -350,6 +355,7 @@ fn bft_engine_detects_byzantine_equivocation() {
     );
     let v_a = BftVote::sign(
         DEFAULT_CHAIN_ID,
+        &committee.committee_hash,
         1,
         0,
         VoteKind::Prevote,
@@ -359,6 +365,7 @@ fn bft_engine_detects_byzantine_equivocation() {
     );
     let v_b = BftVote::sign(
         DEFAULT_CHAIN_ID,
+        &committee.committee_hash,
         1,
         0,
         VoteKind::Prevote,
@@ -1000,6 +1007,7 @@ async fn proposer_flags_censored_pegins_and_fallback_keeps_l1_window() {
         &Stump::new(),
         &ChainTip::default(),
         DEFAULT_CHAIN_ID,
+        CommitteeConfig::open_test().committee_hash,
         110,
         vec![cb],
         &[],
@@ -1046,7 +1054,16 @@ fn bft_votes_and_proposals_are_chain_scoped() {
     let testnet = 0x5154_5354;
 
     for kind in [VoteKind::Prevote, VoteKind::Precommit] {
-        let nil = BftVote::sign(testnet, 7, 0, kind, 1, None, &seeds[1]);
+        let nil = BftVote::sign(
+            testnet,
+            &committee.committee_hash,
+            7,
+            0,
+            kind,
+            1,
+            None,
+            &seeds[1],
+        );
         nil.verify(&committee, testnet)
             .expect("valid on the network it was signed for");
         assert!(
@@ -1059,6 +1076,7 @@ fn bft_votes_and_proposals_are_chain_scoped() {
     // are not equivocation evidence on either network.
     let real = BftVote::sign(
         DEFAULT_CHAIN_ID,
+        &committee.committee_hash,
         7,
         0,
         VoteKind::Prevote,
@@ -1066,7 +1084,16 @@ fn bft_votes_and_proposals_are_chain_scoped() {
         Some([0xAA; 32]),
         &seeds[1],
     );
-    let replayed = BftVote::sign(testnet, 7, 0, VoteKind::Prevote, 1, None, &seeds[1]);
+    let replayed = BftVote::sign(
+        testnet,
+        &committee.committee_hash,
+        7,
+        0,
+        VoteKind::Prevote,
+        1,
+        None,
+        &seeds[1],
+    );
     let forged = blockchain::domain::bft::EquivocationEvidence {
         height: 7,
         round: 0,
@@ -1084,6 +1111,7 @@ fn bft_votes_and_proposals_are_chain_scoped() {
         block: blockchain::domain::model::Block {
             header: blockchain::domain::model::BlockHeader {
                 chain_id: testnet,
+                committee_hash: committee.committee_hash,
                 height: 1,
                 prev_block_hash: [0; 32],
                 merkle_root: [0; 32],
@@ -1099,8 +1127,16 @@ fn bft_votes_and_proposals_are_chain_scoped() {
         proof_bytes: Vec::new(),
     };
     // Height 1, round 0 -> proposer index 1.
-    let proposal =
-        blockchain::domain::bft::BftProposal::sign(testnet, 1, 0, 1, None, pkg, &seeds[1]);
+    let proposal = blockchain::domain::bft::BftProposal::sign(
+        testnet,
+        &committee.committee_hash,
+        1,
+        0,
+        1,
+        None,
+        pkg,
+        &seeds[1],
+    );
     proposal
         .verify(&committee, testnet)
         .expect("valid on its own network");
@@ -1120,16 +1156,25 @@ fn late_committing_engine_keeps_exactly_a_quorum_of_votes() {
     let committee = CommitteeConfig::bft(seeds.iter().map(|s| s.public_key()).collect()).unwrap();
     let mut observer = BftEngine::new(DEFAULT_CHAIN_ID, committee.clone(), None, 1);
 
-    let pkg = build_test_candidate(1, &ChainTip::default(), &seeds[1], 3_000);
+    let pkg = build_test_candidate(&committee, 1, &ChainTip::default(), &seeds[1], 3_000);
     let bh = pkg.block.hash();
-    let proposal =
-        blockchain::domain::bft::BftProposal::sign(DEFAULT_CHAIN_ID, 1, 0, 1, None, pkg, &seeds[1]);
+    let proposal = blockchain::domain::bft::BftProposal::sign(
+        DEFAULT_CHAIN_ID,
+        &committee.committee_hash,
+        1,
+        0,
+        1,
+        None,
+        pkg,
+        &seeds[1],
+    );
     let _ = observer.on_proposal(proposal);
 
     // All four precommits arrive while validation is still pending: no commit yet.
     for idx in 0u16..4 {
         let v = BftVote::sign(
             DEFAULT_CHAIN_ID,
+            &committee.committee_hash,
             1,
             0,
             VoteKind::Precommit,

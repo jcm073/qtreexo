@@ -1,8 +1,8 @@
 use crate::domain::crypto::{Hash256, hash};
 use crate::domain::error::DomainError;
 use crate::domain::model::{
-    Block, BlockHeader, CommitteeConfig, FORCED_EXIT_TIMELOCK_L1_BLOCKS, MerkleInclusionProof,
-    PROTOCOL_VERSION, Transaction, ValidatorVote, compute_merkle_proof,
+    Block, BlockHeader, CommitteeConfig, CommitteeEpoch, FORCED_EXIT_TIMELOCK_L1_BLOCKS,
+    MerkleInclusionProof, PROTOCOL_VERSION, Transaction, ValidatorVote, compute_merkle_proof,
 };
 use crate::domain::state::StumpValidator;
 use serde::{Deserialize, Serialize};
@@ -76,16 +76,27 @@ pub struct PegOutBurnProof {
     pub merkle_proof: MerkleInclusionProof,
     pub block_header: BlockHeader,
     pub committee_votes: Vec<ValidatorVote>,
+    /// Committee epoch that signed the block (`H(committee) == block_header.committee_hash`),
+    /// so the proof is verifiable without the chain's committee history.
+    pub committee: CommitteeEpoch,
     pub forced_exit_timelock_blocks: u16,
 }
 
 impl PegOutBurnProof {
     /// Extracts and builds a [`PegOutBurnProof`] for `block.transactions[tx_index].body.outputs[vout]`.
+    /// `committee` must be the committee that signed `block`.
     pub fn build_from_block(
         block: &Block,
+        committee: &CommitteeConfig,
         tx_index: usize,
         vout: u32,
     ) -> Result<Self, DomainError> {
+        if committee.committee_hash != block.header.committee_hash {
+            return Err(DomainError::CommitteeHashMismatch {
+                expected: hex::encode(block.header.committee_hash),
+                actual: hex::encode(committee.committee_hash),
+            });
+        }
         let tx = block
             .transactions
             .get(tx_index)
@@ -125,17 +136,46 @@ impl PegOutBurnProof {
             merkle_proof,
             block_header: block.header.clone(),
             committee_votes: block.committee_votes.clone(),
+            committee: committee.epoch().clone(),
             forced_exit_timelock_blocks: FORCED_EXIT_TIMELOCK_L1_BLOCKS,
         })
     }
 
-    /// Verifies that the burn transaction, receipt, Merkle inclusion proof, and BFT committee
-    /// signatures are all cryptographically consistent.
+    /// [`Self::verify_self_contained`] plus a check that the block was signed by `trusted`,
+    /// a committee the verifier already knows (e.g. the genesis committee).
     pub fn verify(
         &self,
-        committee: &CommitteeConfig,
+        trusted: &CommitteeConfig,
         expected_chain_id: u32,
     ) -> Result<(), DomainError> {
+        if trusted.committee_hash != self.block_header.committee_hash {
+            return Err(DomainError::CommitteeHashMismatch {
+                expected: hex::encode(trusted.committee_hash),
+                actual: hex::encode(self.block_header.committee_hash),
+            });
+        }
+        self.verify_self_contained(expected_chain_id)
+    }
+
+    /// Verifies that the burn transaction, receipt, Merkle inclusion proof, embedded committee
+    /// epoch and its quorum signatures are all cryptographically consistent. This proves the
+    /// burn was finalized by the embedded committee; trusting that committee is up to the
+    /// verifier (a known epoch via [`Self::verify`], or an L1 anchor of the block). Anyone can
+    /// fabricate a self-consistent committee, so this check alone never establishes trust.
+    pub fn verify_self_contained(&self, expected_chain_id: u32) -> Result<(), DomainError> {
+        if self.block_header.chain_id != expected_chain_id {
+            return Err(DomainError::InvalidChainId {
+                expected: expected_chain_id,
+                actual: self.block_header.chain_id,
+            });
+        }
+        let committee = CommitteeConfig::from_epoch(expected_chain_id, self.committee.clone())?;
+        if committee.committee_hash != self.block_header.committee_hash {
+            return Err(DomainError::CommitteeHashMismatch {
+                expected: hex::encode(self.block_header.committee_hash),
+                actual: hex::encode(committee.committee_hash),
+            });
+        }
         if self.burn_tx.body.version != PROTOCOL_VERSION {
             return Err(DomainError::UnsupportedVersion(self.burn_tx.body.version));
         }
@@ -208,7 +248,7 @@ impl PegOutBurnProof {
             transactions: Vec::new(),
             committee_votes: self.committee_votes.clone(),
         };
-        StumpValidator::verify_committee_quorum(committee, &header_only_block)?;
+        StumpValidator::verify_committee_quorum(&committee, &header_only_block)?;
 
         Ok(())
     }

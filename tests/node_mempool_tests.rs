@@ -361,10 +361,20 @@ async fn validator_rejects_unauthorized_block_without_quorum() {
         .await
         .unwrap();
 
+    // The open committee's block commits to another committee_hash: foreign to the validator.
     let err = validator
-        .apply_remote_block(unsigned_pkg)
+        .apply_remote_block(unsigned_pkg.clone())
         .await
         .unwrap_err();
+    assert!(matches!(
+        err,
+        NodeError::Domain(DomainError::CommitteeHashMismatch { .. })
+    ));
+    // Even relabeled for the validator's committee, an unsigned block lacks the quorum.
+    let mut relabeled = unsigned_pkg;
+    relabeled.block.header.committee_hash =
+        CommitteeConfig::bft(pks.clone()).unwrap().committee_hash;
+    let err = validator.apply_remote_block(relabeled).await.unwrap_err();
     assert!(matches!(
         err,
         NodeError::Domain(DomainError::InsufficientQuorum {

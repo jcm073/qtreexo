@@ -138,10 +138,14 @@ pub enum DomainError {
     CoinbaseExceedsAllowed { actual: u64, max: u64 },
 
     // --- BFT Committee Quorum ---
+    #[error("invalid genesis: {0}")]
+    InvalidGenesis(&'static str),
     #[error("invalid BFT committee configuration: {0}")]
     InvalidCommitteeConfig(&'static str),
     #[error("block carries {actual} committee votes, more than the quorum {max}")]
     ExcessCommitteeVotes { actual: usize, max: usize },
+    #[error("block committee_hash {actual} does not match the committee in force {expected}")]
+    CommitteeHashMismatch { expected: String, actual: String },
     #[error("insufficient BFT quorum: got {actual} valid votes, required {required}")]
     InsufficientQuorum { actual: usize, required: usize },
     #[error("validator index {index} out of bounds for committee of size {committee_size}")]

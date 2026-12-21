@@ -151,9 +151,10 @@ cargo run -- start \
   --api-rate-limit-burst 200
 # Em clusters confiáveis/staging, adicione `--p2p-trace-propagation` para correlacionar traces inter-nó via TCP
 # `--chain-id 0x…` (global, env QTREEXO_CHAIN_ID; padrão 0x42545051) separa redes: todos os nós de uma rede usam o mesmo valor
+#   (com `--genesis`, o chain id vem da gênese e um valor diferente é erro)
 # `--mdns` (opt-in) descobre peers na mesma LAN; em WAN use `--bootstrap-peer`
-# `--block-builder-client <PeerId>` (repetível) lista os validadores que podem pedir blocos candidatos a este Bridge;
-#   sem nenhum, o Bridge não monta candidatos para ninguém
+# Com `--genesis`, os validadores do comitê podem pedir blocos candidatos a este Bridge; `--block-builder-client <PeerId>`
+#   (repetível) acrescenta outros peers. Sem gênese nem flag, o Bridge não monta candidatos para ninguém
 # Limites P2P: `--p2p-max-inbound` (padrão 32 conexões de entrada) e `--p2p-sync-rate-limit` (padrão 20 pedidos/s por peer)
 # Descoberta Kademlia: `--kad auto|server|client|off` (padrão auto no Bridge, off nos validadores) e
 #   `--p2p-external-addr /ip4/<ip público>/tcp/9001` para o nó se anunciar no DHT (sem ele, o AutoNAT
@@ -171,31 +172,38 @@ cargo run -- start \
   --bootstrap-peer /ip4/127.0.0.1/tcp/9001 \
   --rpc-listen 127.0.0.1:8081
 
+# Gênese da rede (fonte única de verdade): chain id, rede Bitcoin, comitê (chave ML-DSA + PeerId) e cofre de Peg-In.
+# A ordem dos `--member` define o índice de cada validador. Todos os nós usam o MESMO arquivo.
+cargo run -- --chain-id 0x51545354 genesis init --btc-network signet \
+  --member <PK0_HEX>:<VAL0_PEER_ID> --member <PK1_HEX>:<VAL1_PEER_ID> \
+  --member <PK2_HEX>:<VAL2_PEER_ID> --member <PK3_HEX>:<VAL3_PEER_ID> \
+  --vault-address tb1p... --out genesis.json
+cargo run -- genesis hash --genesis genesis.json   # identidade da rede (hash da codificação canônica)
+
 # Nó Validator participando ao vivo do Consenso BFT Distribuído (comitê N >= 4)
+# O índice do validador vem da posição da chave do keystore no comitê da gênese.
 cargo run -- start \
   --mode validator \
+  --genesis ./genesis.json \
   --db-path ./pql2_val0.redb \
   --p2p-listen /ip4/127.0.0.1/tcp/9010 \
   --p2p-key ./val0_p2p.key \
   --bootstrap-peer /ip4/127.0.0.1/tcp/9001 \
-  --committee-pk <PK0_HEX> --committee-pk <PK1_HEX> --committee-pk <PK2_HEX> --committee-pk <PK3_HEX> \
-  --validator-index 0 \
   --validator-wallet ./val0.key \
   --validator-password "sua-senha-forte" \
   --block-interval-ms 2000 \
   --bft-timeout-ms 3000 \
   --reward-to <VAL0_PK_HASH_HEX> \
   --block-builder-peer <BRIDGE_PEER_ID> \
-  --p2p-allow-peer <BRIDGE_PEER_ID> --p2p-allow-peer <VAL1_PEER_ID>  # ... só o comitê e o Bridge
+  --p2p-allow-peer <BRIDGE_PEER_ID>  # o comitê da gênese já é aceito; o Bridge é o peer extra
 
 # Nó Bridge conectado ao Bitcoin L1 Signet via Esplora (auto Peg-In + ancoragem Taproot a cada 10 blocos)
 cargo run -- start \
   --mode bridge \
   --db-path ./pql2_bridge.redb \
   --rpc-listen 127.0.0.1:8080 \
-  --btc-network signet \
+  --genesis ./genesis.json \
   --esplora-url https://mempool.space/signet/api \
-  --l1-vault-address tb1p... \
   --l1-anchor-sk <L1_SECP256K1_32B_HEX> \
   --l1-output-mode p2tr \
   --l1-anchor-interval 10
@@ -237,7 +245,7 @@ curl -s -H "Authorization: Bearer $(sed -n 's/^QTREEXO_API_TOKEN=//p' .env)" 127
 docker compose down           # dados persistem em ./data; `rm -rf data keys .env` para resetar o comitê
 ```
 
-Os nós se conectam via `--bootstrap-peer` e **rediscam a cada 15 s** os pares ainda inalcançáveis, então a ordem de inicialização e reinícios não importam (o mDNS fica desligado por padrão). A testnet usa o chain id próprio `0x51545354` ("QTST", `QTREEXO_CHAIN_ID` no `.env`), isolado da rede padrão. O `gen-keys.sh` também gera as identidades P2P de todos os nós: cada validador só aceita conexões do Bridge e dos outros validadores (`--p2p-allow-peer`), e o Bridge só monta blocos candidatos para os 4 validadores (`--block-builder-client`). A senha do keystore vem de `QTREEXO_VALIDATOR_PASSWORD` (não aparece em `ps`), e `SIGTERM` (`docker stop`/`systemctl stop`) executa o shutdown gracioso. O mesmo cenário roda no CI a cada push (job `testnet`).
+Os nós se conectam via `--bootstrap-peer` e **rediscam a cada 15 s** os pares ainda inalcançáveis, então a ordem de inicialização e reinícios não importam (o mDNS fica desligado por padrão). A testnet usa o chain id próprio `0x51545354` ("QTST", `QTREEXO_CHAIN_ID` no `.env`), isolado da rede padrão. O `gen-keys.sh` também gera as identidades P2P de todos os nós e a gênese (`keys/genesis.json`, e `keys/genesis-l1.json` com o cofre para o overlay L1): cada validador só aceita conexões do comitê e do Bridge (`--p2p-allow-peer`), e o Bridge só monta blocos candidatos para o comitê. A senha do keystore vem de `QTREEXO_VALIDATOR_PASSWORD` (não aparece em `ps`), e `SIGTERM` (`docker stop`/`systemctl stop`) executa o shutdown gracioso. O mesmo cenário roda no CI a cada push (job `testnet`).
 
 #### 6.1 Testnet com Bitcoin L1 regtest (`bitcoind` + Esplora) e `--zk-prover`
 
@@ -267,7 +275,7 @@ Entre vários candidatos vence o que paga **mais taxas**, e a quantidade de tran
 **Sem chamadas de rede durante a rodada.** A conferência de Peg-Ins usa um snapshot do vault atualizado em background. Sem uma visão recente da L1, o bloco do Bridge é rejeitado. A consulta da altura L1 tem timeout de 500 ms e espera 5 s após uma falha. Os validadores ainda votam nulo numa proposta que omite um Peg-In maduro, mas só com evidência positiva de um snapshot recente. Assim, um proposer comprometido não consegue finalizar a omissão.
 
 Todos os parâmetros L1/ZK aceitam variáveis de ambiente `QTREEXO_*`:
-- `QTREEXO_ESPLORA_URL`, `QTREEXO_BTC_NETWORK`, `QTREEXO_L1_VAULT_ADDRESS`, `QTREEXO_L1_ANCHOR_SK`
+- `QTREEXO_GENESIS` (o cofre de Peg-In e a rede Bitcoin vêm da gênese), `QTREEXO_ESPLORA_URL`, `QTREEXO_L1_ANCHOR_SK`
 - `QTREEXO_L1_ANCHOR_INTERVAL`, `QTREEXO_L1_POLL_SECS`, `QTREEXO_L1_OUTPUT_MODE`
 - `QTREEXO_ZK_PROVER`, `QTREEXO_ZK_EPOCH_BLOCKS`, `QTREEXO_L1_ANCHOR_ZK_WAIT_SECS`
 

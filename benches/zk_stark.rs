@@ -76,6 +76,7 @@ fn build_zk_fixture(epoch_len: usize) -> Result<ZkBenchFixture, std::io::Error> 
             block: Block {
                 header: BlockHeader {
                     chain_id: DEFAULT_CHAIN_ID,
+                    committee_hash: [0; 32],
                     height: h,
                     prev_block_hash: prev_hash,
                     merkle_root,

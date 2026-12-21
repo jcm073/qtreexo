@@ -13,9 +13,10 @@
 
 x-l1-env: &l1-env
   QTREEXO_ESPLORA_URL: http://172.28.0.21:3002
-  QTREEXO_BTC_NETWORK: regtest
   QTREEXO_L1_POLL_SECS: "2"
-  QTREEXO_L1_VAULT_ADDRESS: ${L1_VAULT_ADDRESS:?run ./gen-keys.sh first}
+  # Same committee plus the regtest Peg-In vault (and network): a distinct genesis, so wipe
+  # ./data when switching between the base testnet and this overlay.
+  QTREEXO_GENESIS: /genesis/genesis-l1.json
 
 x-bitcoin-image: &bitcoin-image
   # bitcoin/bitcoin:32.1 (Bitcoin Core v32.1.0)

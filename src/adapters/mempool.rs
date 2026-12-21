@@ -64,6 +64,8 @@ pub struct MempoolSummary {
 }
 
 /// Outcome of attempting to reconstruct a full [`BlockPackage`] from a [`CompactBlock`].
+// Short-lived return value; boxing the common `Complete` case would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum CompactBlockReconstruction {
     Complete(BlockPackage),
     MissingTxs {

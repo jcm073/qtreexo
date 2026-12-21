@@ -1,4 +1,6 @@
-use crate::domain::crypto::{Hash256, MlDsaPublicKey, MlDsaSecretSeed, MlDsaSignature, hash};
+use crate::domain::crypto::{
+    Hash256, MLDSA65_PK_SIZE, MlDsaPublicKey, MlDsaSecretSeed, MlDsaSignature, hash,
+};
 use crate::domain::error::DomainError;
 use crate::domain::mast::MastWitness;
 use rustreexo::node_hash::BitcoinNodeHash;
@@ -424,52 +426,204 @@ pub fn hash_utxo(outpoint: &OutPoint, entry: &UtxoEntry) -> BitcoinNodeHash {
 // BFT Committee Quorum & Block Structures
 // ============================================================================
 
-/// Federated BFT Committee configuration (`N >= 4`, tolerance `f < N/3`, quorum `>= 2N/3 + 1`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CommitteeConfig {
-    pub members: Vec<MlDsaPublicKey>,
+/// Upper bound on committee size. Every member multiplies the per-block vote verification
+/// cost and the size of Peg-Out proofs, so the bound is a consensus rule, not a tuning knob.
+pub const MAX_COMMITTEE_SIZE: usize = 32;
+
+/// Maximum encoded libp2p `PeerId` length accepted in a committee member (multihash bytes).
+pub const MAX_PEER_ID_LEN: usize = 64;
+
+/// One committee member: its ML-DSA-65 consensus key and its libp2p identity. The `PeerId`
+/// is kept as raw multihash bytes so the domain does not depend on libp2p; an empty value
+/// means "unknown" (tests and ad-hoc dev committees only, never a genesis file).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitteeMember {
+    pub ml_dsa_pk: MlDsaPublicKey,
+    pub p2p_peer_id: Vec<u8>,
+}
+
+/// A committee epoch: the members that sign every block from `activation_height` on.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitteeEpoch {
+    /// 0 = genesis.
+    pub epoch: u32,
+    /// First block signed by this committee.
+    pub activation_height: u64,
+    pub members: Vec<CommitteeMember>,
     pub quorum_threshold: usize,
 }
 
+impl CommitteeEpoch {
+    /// Builds an epoch with the canonical quorum for its size (see [`CommitteeConfig`]).
+    pub fn new(
+        epoch: u32,
+        activation_height: u64,
+        members: Vec<CommitteeMember>,
+    ) -> Result<Self, DomainError> {
+        let quorum_threshold = canonical_quorum(members.len())?;
+        let epoch = Self {
+            epoch,
+            activation_height,
+            members,
+            quorum_threshold,
+        };
+        epoch.validate()?;
+        Ok(epoch)
+    }
+
+    /// Structural rules every epoch (genesis, stored or embedded in a proof) must satisfy.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let n = self.members.len();
+        if n > MAX_COMMITTEE_SIZE {
+            return Err(DomainError::InvalidCommitteeConfig(
+                "committee exceeds MAX_COMMITTEE_SIZE members",
+            ));
+        }
+        if self.quorum_threshold != canonical_quorum(n)? {
+            return Err(DomainError::InvalidCommitteeConfig(
+                "quorum_threshold is not the canonical quorum for the committee size",
+            ));
+        }
+        for (i, m) in self.members.iter().enumerate() {
+            if m.p2p_peer_id.len() > MAX_PEER_ID_LEN {
+                return Err(DomainError::InvalidCommitteeConfig(
+                    "committee member PeerId is too long",
+                ));
+            }
+            for other in &self.members[..i] {
+                if other.ml_dsa_pk == m.ml_dsa_pk {
+                    return Err(DomainError::InvalidCommitteeConfig(
+                        "duplicate ML-DSA key in committee",
+                    ));
+                }
+                if !m.p2p_peer_id.is_empty() && other.p2p_peer_id == m.p2p_peer_id {
+                    return Err(DomainError::InvalidCommitteeConfig(
+                        "duplicate PeerId in committee",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `committee_hash`: identity of this epoch on network `chain_id`, committed to by every
+    /// block header and BFT digest signed under it.
+    pub fn hash(&self, chain_id: u32) -> Hash256 {
+        let mut buf = Vec::with_capacity(
+            4 + 4 + 8 + 4 + 4 + self.members.len() * (MLDSA65_PK_SIZE + 2 + MAX_PEER_ID_LEN),
+        );
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        buf.extend_from_slice(&self.epoch.to_le_bytes());
+        buf.extend_from_slice(&self.activation_height.to_le_bytes());
+        buf.extend_from_slice(&(self.quorum_threshold as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.members.len() as u32).to_le_bytes());
+        for m in &self.members {
+            buf.extend_from_slice(m.ml_dsa_pk.as_bytes());
+            buf.extend_from_slice(&(m.p2p_peer_id.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&m.p2p_peer_id);
+        }
+        hash::committee_epoch(&buf)
+    }
+
+    /// Index of `pk` in this committee, if it is a member.
+    pub fn index_of(&self, pk: &MlDsaPublicKey) -> Option<u16> {
+        self.members
+            .iter()
+            .position(|m| &m.ml_dsa_pk == pk)
+            .map(|i| i as u16)
+    }
+}
+
+/// Canonical quorum: 0 members = open (dev), 1 = single dev validator, 2..=3 invalid,
+/// `N >= 4` = `floor(2N/3) + 1` (tolerates `f < N/3`).
+fn canonical_quorum(n: usize) -> Result<usize, DomainError> {
+    match n {
+        0 => Ok(0),
+        1 => Ok(1),
+        2 | 3 => Err(DomainError::InvalidCommitteeConfig(
+            "BFT committee requires at least 4 validators (N >= 4 for f < N/3)",
+        )),
+        _ => Ok((2 * n) / 3 + 1),
+    }
+}
+
+/// Committee in force for block validation and BFT voting: an epoch plus its derived
+/// `committee_hash`. `members`/`quorum_threshold` mirror the epoch for the hot paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitteeConfig {
+    pub members: Vec<MlDsaPublicKey>,
+    pub quorum_threshold: usize,
+    pub committee_hash: Hash256,
+    epoch: CommitteeEpoch,
+}
+
 impl CommitteeConfig {
-    /// Creates a production BFT federated committee (`N >= 4`, quorum = `floor(2N/3) + 1`).
+    /// Production constructor: the committee of `epoch` on network `chain_id`.
+    pub fn from_epoch(chain_id: u32, epoch: CommitteeEpoch) -> Result<Self, DomainError> {
+        epoch.validate()?;
+        Ok(Self {
+            members: epoch.members.iter().map(|m| m.ml_dsa_pk.clone()).collect(),
+            quorum_threshold: epoch.quorum_threshold,
+            committee_hash: epoch.hash(chain_id),
+            epoch,
+        })
+    }
+
+    /// Ad-hoc genesis committee without PeerIds (tests and local dev tools), hashed for
+    /// [`DEFAULT_CHAIN_ID`]; use [`Self::with_chain_id`] to rebind it to another network.
+    fn adhoc(members: Vec<MlDsaPublicKey>) -> Result<Self, DomainError> {
+        let members = members
+            .into_iter()
+            .map(|ml_dsa_pk| CommitteeMember {
+                ml_dsa_pk,
+                p2p_peer_id: Vec::new(),
+            })
+            .collect();
+        Self::from_epoch(DEFAULT_CHAIN_ID, CommitteeEpoch::new(0, 1, members)?)
+    }
+
+    /// Creates a BFT federated committee (`4 <= N <= MAX_COMMITTEE_SIZE`, quorum = `floor(2N/3) + 1`).
     pub fn bft(members: Vec<MlDsaPublicKey>) -> Result<Self, DomainError> {
-        let n = members.len();
-        if n < 4 {
+        if members.len() < 4 {
             return Err(DomainError::InvalidCommitteeConfig(
                 "BFT committee requires at least 4 validators (N >= 4 for f < N/3)",
             ));
         }
-        if n > u16::MAX as usize {
-            return Err(DomainError::InvalidCommitteeConfig(
-                "committee exceeds u16::MAX members",
-            ));
-        }
-        let quorum_threshold = (2 * n) / 3 + 1;
-        Ok(Self {
-            members,
-            quorum_threshold,
-        })
+        Self::adhoc(members)
     }
 
     /// Single-validator configuration for local dev/single-sequencer setups.
     pub fn single_dev(member: MlDsaPublicKey) -> Self {
-        Self {
-            members: vec![member],
-            quorum_threshold: 1,
-        }
+        Self::adhoc(vec![member]).expect("a one-member committee is always valid")
     }
 
     /// Open configuration (quorum 0) for isolated unit tests focusing on non-BFT rules.
     pub fn open_test() -> Self {
+        Self::adhoc(Vec::new()).expect("an empty committee is always valid")
+    }
+
+    /// Same committee, with `committee_hash` bound to network `chain_id`.
+    pub fn with_chain_id(self, chain_id: u32) -> Self {
+        let committee_hash = self.epoch.hash(chain_id);
         Self {
-            members: Vec::new(),
-            quorum_threshold: 0,
+            committee_hash,
+            ..self
         }
     }
 
     pub fn is_enforced(&self) -> bool {
         self.quorum_threshold > 0
+    }
+
+    /// The epoch this committee was built from (persisted, embedded in Peg-Out proofs).
+    pub fn epoch(&self) -> &CommitteeEpoch {
+        &self.epoch
+    }
+}
+
+impl Default for CommitteeConfig {
+    fn default() -> Self {
+        Self::open_test()
     }
 }
 
@@ -485,6 +639,9 @@ pub struct BlockHeader {
     /// L2 network this block belongs to; covered by the header hash and therefore by every
     /// committee vote, so votes and blocks cannot be replayed across networks.
     pub chain_id: u32,
+    /// `committee_hash` of the committee epoch that signs this block, so votes cannot be
+    /// replayed under another committee and Peg-Out proofs name their signers.
+    pub committee_hash: Hash256,
     pub height: u64,
     pub prev_block_hash: Hash256,
     pub merkle_root: Hash256,
@@ -498,15 +655,16 @@ pub struct BlockHeader {
 impl BlockHeader {
     /// Canonical domain-separated BLAKE3 hash of the block header.
     pub fn hash(&self) -> Hash256 {
-        let mut buf = [0u8; 4 + 8 + 32 * 4 + 8 + 8];
+        let mut buf = [0u8; 4 + 32 + 8 + 32 * 4 + 8 + 8];
         buf[0..4].copy_from_slice(&self.chain_id.to_le_bytes());
-        buf[4..12].copy_from_slice(&self.height.to_le_bytes());
-        buf[12..44].copy_from_slice(&self.prev_block_hash);
-        buf[44..76].copy_from_slice(&self.merkle_root);
-        buf[76..108].copy_from_slice(&self.utreexo_root_hash);
-        buf[108..140].copy_from_slice(&self.bitcoin_anchor_txid);
-        buf[140..148].copy_from_slice(&self.l1_anchor_height.to_le_bytes());
-        buf[148..156].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf[4..36].copy_from_slice(&self.committee_hash);
+        buf[36..44].copy_from_slice(&self.height.to_le_bytes());
+        buf[44..76].copy_from_slice(&self.prev_block_hash);
+        buf[76..108].copy_from_slice(&self.merkle_root);
+        buf[108..140].copy_from_slice(&self.utreexo_root_hash);
+        buf[140..172].copy_from_slice(&self.bitcoin_anchor_txid);
+        buf[172..180].copy_from_slice(&self.l1_anchor_height.to_le_bytes());
+        buf[180..188].copy_from_slice(&self.timestamp.to_le_bytes());
         hash::block_header(&buf)
     }
 

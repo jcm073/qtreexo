@@ -54,9 +54,14 @@ pub fn sync_protocol(chain_id: u32) -> StreamProtocol {
 
 /// `identify` `protocol_version` advertised by this network. libp2p fixes the identify
 /// protocol name itself (`/ipfs/id/1.0.0`), so the chain id travels in this field instead;
-/// peers announcing anything else are disconnected right after the identify exchange.
-pub fn identify_protocol_version(chain_id: u32) -> String {
-    format!("qtreexo/{chain_id:08x}/1.0.0")
+/// peers announcing anything else are disconnected right after the identify exchange. With a
+/// genesis, its first 8 bytes are appended, so nodes sharing a chain id but started from
+/// another genesis (different committee or vault) are dropped too.
+pub fn identify_protocol_version(chain_id: u32, genesis_hash: Option<&Hash256>) -> String {
+    match genesis_hash {
+        Some(g) => format!("qtreexo/{chain_id:08x}/{}/1.0.0", hex::encode(&g[..8])),
+        None => format!("qtreexo/{chain_id:08x}/1.0.0"),
+    }
 }
 
 /// Kademlia protocol name scoped by chain id: `/qtreexo/<chain_id_hex>/kad/1.0.0`. Nodes of
@@ -400,6 +405,8 @@ fn sync_response_kind(resp: &SyncResponse) -> &'static str {
 
 /// Unicast `libp2p::request_response` sync protocol responses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+// Wire message decoded once per response; the size gap is a handful of header bytes.
+#[allow(clippy::large_enum_variant)]
 pub enum SyncResponse {
     Blocks(Vec<BlockPackage>),
     BlockTxs {
@@ -711,7 +718,7 @@ pub struct P2pConfig {
     pub discovery_interval: Duration,
     /// Delay before the first AutoNAT probe; retries run every 6x this value.
     pub autonat_probe_delay: Duration,
-    /// BFT committee (`--committee-pk`). When set, gossiped proposals, votes and equivocation
+    /// BFT committee (from `--genesis`). When set, gossiped proposals, votes and equivocation
     /// evidence are signature-checked before relay, and forgeries penalise the sender (P4).
     /// Without it BFT messages are relayed as soon as they decode.
     pub bft_committee: Option<CommitteeConfig>,
@@ -720,6 +727,8 @@ pub struct P2pConfig {
     /// Relays (`/…/p2p/<relay PeerId>`) this node reserves a `/p2p-circuit` address on
     /// (`--p2p-relay`), so peers behind another NAT can reach it and DCUtR can hole-punch.
     pub relay_addrs: Vec<Multiaddr>,
+    /// Network genesis hash (`--genesis`), advertised in identify `protocol_version`.
+    pub genesis_hash: Option<Hash256>,
 }
 
 /// Default interval between bootstrap re-dial attempts.
@@ -761,6 +770,7 @@ impl Default for P2pConfig {
             bft_committee: None,
             relay_server: false,
             relay_addrs: Vec::new(),
+            genesis_hash: None,
         }
     }
 }
@@ -1232,8 +1242,11 @@ fn build_swarm_with_metrics(
             }));
 
             let identify = identify::Behaviour::new(
-                identify::Config::new(identify_protocol_version(chain_id), key.public())
-                    .with_agent_version(format!("qtreexo/{}", env!("CARGO_PKG_VERSION"))),
+                identify::Config::new(
+                    identify_protocol_version(chain_id, config.genesis_hash.as_ref()),
+                    key.public(),
+                )
+                .with_agent_version(format!("qtreexo/{}", env!("CARGO_PKG_VERSION"))),
             );
 
             let local_peer = key.public().to_peer_id();
@@ -1331,7 +1344,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
     trusted_peers.extend(config.block_builder_clients.iter().copied());
     let builder_clients: HashSet<PeerId> = config.block_builder_clients.iter().copied().collect();
     let local_sync_protocol = sync_protocol(chain_id);
-    let local_identify_version = identify_protocol_version(chain_id);
+    let local_identify_version = identify_protocol_version(chain_id, config.genesis_hash.as_ref());
     let mut sync_limiter = SyncRateLimiter::new(config.sync_rate_limit_per_sec);
     // PeerId pinned by each bootstrap entry (same order as `bootstrap_peers`), so a bootstrap
     // dialed by DNS name is recognised as connected even though the connection reports the

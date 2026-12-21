@@ -4,6 +4,7 @@ use blockchain::adapters::bitcoin_taproot::{
     BitcoinNetwork, L1OutputMode, TaprootKeypair, derive_anchor_p2mr_output,
     derive_anchor_taproot_output, parse_bitcoin_address_script,
 };
+use blockchain::adapters::genesis_file::{genesis_to_json, load_genesis_file, parse_genesis_json};
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::keystore::EncryptedKeystore;
 use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
@@ -22,7 +23,8 @@ use blockchain::adapters::p2p_network::{
 use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
-use blockchain::domain::model::CommitteeConfig;
+use blockchain::domain::genesis::{Genesis, GenesisVault};
+use blockchain::domain::model::{CommitteeConfig, CommitteeMember, DEFAULT_CHAIN_ID};
 use blockchain::ports::zk_prover::{DEFAULT_ZK_EPOCH_BLOCKS, MAX_ZK_EPOCH_BLOCKS};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
@@ -56,15 +58,10 @@ impl From<CliMode> for NodeMode {
 struct Cli {
     /// L2 chain id (hex `0x…` or decimal). Scopes transactions, L1 anchors/Peg-Ins and every
     /// P2P topic/protocol name, so testnet and mainnet nodes never mix. All nodes of one
-    /// network must use the same value.
-    #[arg(
-        long,
-        global = true,
-        env = "QTREEXO_CHAIN_ID",
-        default_value = "0x42545051",
-        value_parser = parse_chain_id
-    )]
-    chain_id: u32,
+    /// network must use the same value. Default `0x42545051`; with `start --genesis` the
+    /// genesis chain id is used and a conflicting value is an error.
+    #[arg(long, global = true, env = "QTREEXO_CHAIN_ID", value_parser = parse_chain_id)]
+    chain_id: Option<u32>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -75,9 +72,11 @@ struct StartArgs {
     db_path: PathBuf,
     #[arg(long, value_enum, default_value_t = CliMode::Bridge)]
     mode: CliMode,
-    /// Committee member ML-DSA-65 public keys (hex); specify 4+ for BFT quorum or 1 for local dev
-    #[arg(long)]
-    committee_pk: Vec<String>,
+    /// Network genesis (`genesis.json`: chain id, Bitcoin network, committee with PeerIds,
+    /// Peg-In vault). Required for validators and for any node that follows a real network;
+    /// without it the node runs an open dev chain (no committee, no vault)
+    #[arg(long, env = "QTREEXO_GENESIS")]
+    genesis: Option<PathBuf>,
     /// Optional libp2p listen multiaddr (e.g. /ip4/0.0.0.0/tcp/9001 or /ip4/0.0.0.0/udp/9001/quic-v1)
     #[arg(long)]
     p2p_listen: Option<String>,
@@ -96,10 +95,8 @@ struct StartArgs {
     /// Optional high-performance gRPC listen address (e.g. 127.0.0.1:50051)
     #[arg(long)]
     grpc_listen: Option<SocketAddr>,
-    /// Participate in live distributed BFT consensus as this 0-based committee validator index
-    #[arg(long)]
-    validator_index: Option<u16>,
-    /// Encrypted keystore (`wallet.key`) for BFT validator signing
+    /// Encrypted keystore (`wallet.key`) for BFT validator signing. Its ML-DSA public key
+    /// must be a genesis committee member; the validator index is derived from it
     #[arg(long)]
     validator_wallet: Option<PathBuf>,
     /// Password to unlock `--validator-wallet` (also reads QTREEXO_VALIDATOR_PASSWORD)
@@ -129,12 +126,10 @@ struct StartArgs {
     /// Optional Bitcoin L1 Esplora HTTP API URL for real Peg-In observation & Taproot anchoring
     #[arg(long, env = "QTREEXO_ESPLORA_URL")]
     esplora_url: Option<String>,
-    /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
-    #[arg(long, env = "QTREEXO_BTC_NETWORK", default_value = "signet")]
-    btc_network: String,
-    /// Optional Bitcoin L1 Taproot vault address monitored for Peg-In deposits
-    #[arg(long, env = "QTREEXO_L1_VAULT_ADDRESS")]
-    l1_vault_address: Option<String>,
+    /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`). Default `signet`;
+    /// with `--genesis` the genesis network is used and a conflicting value is an error
+    #[arg(long, env = "QTREEXO_BTC_NETWORK")]
+    btc_network: Option<String>,
     /// Optional 32-byte hex secp256k1 keypair used to sign Bitcoin L1 Taproot anchor txs
     /// (prefer the environment variable: command lines are visible to other local users)
     #[arg(long, env = "QTREEXO_L1_ANCHOR_SK", hide_env_values = true)]
@@ -186,12 +181,13 @@ struct StartArgs {
     /// inside one broadcast domain; WAN nodes connect via --bootstrap-peer.
     #[arg(long, env = "QTREEXO_MDNS", default_value_t = false)]
     mdns: bool,
-    /// Only keep P2P connections with these PeerIds (repeatable). For BFT validators: list the
-    /// other validators and the Bridge. Empty = accept any peer
+    /// Only keep P2P connections with these PeerIds (repeatable). Validators with a genesis
+    /// always allow the committee PeerIds, so list only extra peers such as the Bridge.
+    /// Empty (and no genesis validator) = accept any peer
     #[arg(long)]
     p2p_allow_peer: Vec<String>,
-    /// PeerId allowed to request candidate blocks from this Bridge (repeatable): list the
-    /// committee validators. Without any, this node builds candidates for nobody
+    /// Extra PeerId allowed to request candidate blocks from this Bridge (repeatable). The
+    /// genesis committee PeerIds are always allowed
     #[arg(long)]
     block_builder_client: Vec<String>,
     /// Maximum established inbound P2P connections (0 = unlimited)
@@ -234,7 +230,41 @@ fn parse_peer_ids(values: &[String], flag: &str) -> Result<Vec<libp2p::PeerId>, 
 }
 
 #[derive(Subcommand)]
+enum GenesisCommand {
+    /// Write a `genesis.json` (validated) for a new network. The chain id comes from the
+    /// global `--chain-id`
+    Init {
+        /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
+        #[arg(long, default_value = "signet")]
+        btc_network: String,
+        /// Committee member as `<ML-DSA-65 public key hex>:<libp2p PeerId>` (repeatable, in
+        /// committee order): 1 for a single-validator dev network, or 4..=32
+        #[arg(long = "member", required = true)]
+        members: Vec<String>,
+        /// Bitcoin address of the Peg-In vault (optional; at most one)
+        #[arg(long)]
+        vault_address: Option<String>,
+        /// Genesis timestamp (Unix seconds; default: now)
+        #[arg(long)]
+        timestamp: Option<u64>,
+        /// Output file (default: stdout)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Validate a `genesis.json` and print its genesis hash
+    Hash {
+        #[arg(long, env = "QTREEXO_GENESIS")]
+        genesis: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
+    /// Create or inspect the network genesis (`genesis.json`)
+    Genesis {
+        #[command(subcommand)]
+        command: GenesisCommand,
+    },
     /// Probe a node HTTP endpoint and exit 0 on a 2xx response (container healthchecks in
     /// shell-less images such as distroless, where `curl` is not available)
     Healthcheck {
@@ -491,14 +521,55 @@ fn load_ml_dsa_seed(
     }
 }
 
+/// Ad-hoc committee for the local dev tools (`send`/`mine`/`peg-out --voter-sk`).
 fn build_committee_from_pks(
     pks: &[MlDsaPublicKey],
+    chain_id: u32,
 ) -> Result<Option<CommitteeConfig>, Box<dyn std::error::Error>> {
-    match pks.len() {
-        0 => Ok(None),
-        1 => Ok(Some(CommitteeConfig::single_dev(pks[0].clone()))),
-        _ => Ok(Some(CommitteeConfig::bft(pks.to_vec())?)),
+    let committee = match pks.len() {
+        0 => return Ok(None),
+        1 => CommitteeConfig::single_dev(pks[0].clone()),
+        _ => CommitteeConfig::bft(pks.to_vec())?,
+    };
+    Ok(Some(committee.with_chain_id(chain_id)))
+}
+
+/// Parses a `genesis init --member` value: `<ML-DSA-65 pk hex>:<PeerId>`.
+fn parse_genesis_member(s: &str) -> Result<CommitteeMember, Box<dyn std::error::Error>> {
+    let (pk_hex, peer) = s
+        .split_once(':')
+        .ok_or_else(|| format!("--member must be <ml-dsa-pk-hex>:<peer-id>, got '{s:.32}…'"))?;
+    let ml_dsa_pk = MlDsaPublicKey::from_bytes(&hex::decode(pk_hex.trim())?)?;
+    let peer_id = peer
+        .trim()
+        .parse::<libp2p::PeerId>()
+        .map_err(|e| format!("--member PeerId '{peer}': {e}"))?;
+    Ok(CommitteeMember {
+        ml_dsa_pk,
+        p2p_peer_id: peer_id.to_bytes(),
+    })
+}
+
+/// Committee PeerIds of a genesis (validated at load, so decoding cannot fail).
+fn genesis_peer_ids(genesis: &Genesis) -> Vec<libp2p::PeerId> {
+    genesis
+        .committee
+        .iter()
+        .filter_map(|m| libp2p::PeerId::from_bytes(&m.p2p_peer_id).ok())
+        .collect()
+}
+
+/// Appends `extra` to `base`, skipping duplicates.
+fn merge_peer_ids(
+    mut base: Vec<libp2p::PeerId>,
+    extra: Vec<libp2p::PeerId>,
+) -> Vec<libp2p::PeerId> {
+    for p in extra {
+        if !base.contains(&p) {
+            base.push(p);
+        }
     }
+    base
 }
 
 type ParsedVoters = (Vec<(u16, MlDsaSecretSeed)>, Vec<MlDsaPublicKey>);
@@ -588,9 +659,59 @@ async fn wait_for_shutdown_signal() -> std::io::Result<()> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let chain_id = cli.chain_id;
+    let chain_id_arg = cli.chain_id;
+    let chain_id = chain_id_arg.unwrap_or(DEFAULT_CHAIN_ID);
 
     match cli.command {
+        Commands::Genesis { command } => match command {
+            GenesisCommand::Init {
+                btc_network,
+                members,
+                vault_address,
+                timestamp,
+                out,
+            } => {
+                let committee = members
+                    .iter()
+                    .map(|m| parse_genesis_member(m))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let timestamp = match timestamp {
+                    Some(t) => t,
+                    None => std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_secs(),
+                };
+                let genesis = Genesis {
+                    chain_id,
+                    btc_network,
+                    timestamp,
+                    committee,
+                    vaults: vault_address
+                        .into_iter()
+                        .map(|address| GenesisVault { address })
+                        .collect(),
+                };
+                let json = genesis_to_json(&genesis)?;
+                // Round-trip through the loader so `init` never writes a file `start` rejects.
+                let reparsed = parse_genesis_json(&json)?;
+                let genesis_hash = reparsed.genesis_hash()?;
+                match out {
+                    Some(path) => {
+                        std::fs::write(&path, format!("{json}\n"))?;
+                        eprintln!(
+                            "genesis written to {} (hash {})",
+                            path.display(),
+                            hex::encode(genesis_hash)
+                        );
+                    }
+                    None => println!("{json}"),
+                }
+            }
+            GenesisCommand::Hash { genesis } => {
+                let g = load_genesis_file(&genesis)?;
+                println!("{}", hex::encode(g.genesis_hash()?));
+            }
+        },
         Commands::Healthcheck { url, timeout_secs } => {
             let status = probe_http_status(&url, Duration::from_secs(timeout_secs.max(1)))
                 .map_err(|e| format!("healthcheck {url}: {e}"))?;
@@ -660,14 +781,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let StartArgs {
                 db_path,
                 mode,
-                committee_pk,
+                genesis,
                 p2p_listen,
                 p2p_quic_listen,
                 bootstrap_peer,
                 p2p_key,
                 rpc_listen,
                 grpc_listen,
-                validator_index,
                 validator_wallet,
                 validator_password,
                 validator_sk,
@@ -678,7 +798,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 reward_to,
                 esplora_url,
                 btc_network,
-                l1_vault_address,
                 l1_anchor_sk,
                 l1_anchor_interval,
                 l1_anchor_zk_wait_secs,
@@ -711,6 +830,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            let genesis = match genesis {
+                Some(path) => Some(load_genesis_file(&path)?),
+                None => None,
+            };
+            let genesis_hash = match &genesis {
+                Some(g) => Some(g.genesis_hash()?),
+                None => None,
+            };
+            let (chain_id, btc_network) = match &genesis {
+                Some(g) => {
+                    if let Some(c) = chain_id_arg.filter(|c| *c != g.chain_id) {
+                        return Err(format!(
+                            "--chain-id {c:#010x} conflicts with the genesis chain id {:#010x}",
+                            g.chain_id
+                        )
+                        .into());
+                    }
+                    if let Some(n) = btc_network.as_ref().filter(|n| **n != g.btc_network) {
+                        return Err(format!(
+                            "--btc-network {n} conflicts with the genesis network {}",
+                            g.btc_network
+                        )
+                        .into());
+                    }
+                    (g.chain_id, g.btc_network.clone())
+                }
+                None => (
+                    chain_id,
+                    btc_network.unwrap_or_else(|| "signet".to_string()),
+                ),
+            };
             let resolved_log_format = LogFormat::from_str(&log_format)?;
             let resolved_otlp_endpoint = otlp_endpoint.or_else(|| {
                 std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -759,11 +909,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
-            let mut pks = Vec::with_capacity(committee_pk.len());
-            for pk_hex in committee_pk {
-                pks.push(MlDsaPublicKey::from_bytes(&hex::decode(pk_hex)?)?);
+            if let Some(g) = &genesis_hash {
+                tracing::info!(genesis_hash = %hex::encode(g), chain_id = format!("{chain_id:#010x}"), "Genesis loaded");
             }
-
             let mut cfg = match node_mode {
                 NodeMode::Bridge => NodeConfig::bridge(db_path).with_chain_id(chain_id),
                 NodeMode::Validator => NodeConfig::validator(db_path).with_chain_id(chain_id),
@@ -773,8 +921,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             cfg.zk_epoch_blocks = zk_epoch_blocks;
             cfg.metrics = telemetry.metrics.clone();
-            let committee_cfg = build_committee_from_pks(&pks)?;
+            let committee_cfg = match &genesis {
+                Some(g) => Some(g.committee_config()?),
+                None => None,
+            };
             cfg.committee = committee_cfg.clone();
+            cfg.genesis_hash = genesis_hash;
+            let committee_peers = genesis.as_ref().map(genesis_peer_ids).unwrap_or_default();
+            let l1_vault_address = genesis
+                .as_ref()
+                .and_then(|g| g.vault_address())
+                .map(str::to_string);
+
+            // A validator key makes this node a BFT voter; its index is its position in the
+            // genesis committee (no `--validator-index` to get wrong).
+            let validator_password = validator_password.or_else(|| {
+                std::env::var("QTREEXO_VALIDATOR_PASSWORD")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            });
+            let validator_seed =
+                load_ml_dsa_seed(validator_wallet, validator_password, validator_sk)?;
+            let validator = match validator_seed {
+                Some(seed) => {
+                    let committee = committee_cfg.as_ref().ok_or(
+                        "a validator key requires --genesis (the committee it belongs to)",
+                    )?;
+                    let idx = committee
+                        .epoch()
+                        .index_of(&seed.public_key())
+                        .ok_or("the validator key is not a member of the genesis committee")?;
+                    Some((idx, seed))
+                }
+                None => None,
+            };
 
             let mut l1_poller_shutdown = None;
             let mut l1_anchor_task = None;
@@ -923,7 +1103,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tracing::info!("Circuit Relay v2 server enabled");
                     }
                 }
-                if matches!(node_mode, NodeMode::Bridge) && block_builder_client.is_empty() {
+                // Committee PeerIds come from the genesis; the flags only add extra peers.
+                let manual_allow = parse_peer_ids(&p2p_allow_peer, "--p2p-allow-peer")?;
+                let allowed_peers = if validator.is_some() {
+                    merge_peer_ids(committee_peers.clone(), manual_allow)
+                } else {
+                    manual_allow
+                };
+                let block_builder_clients = merge_peer_ids(
+                    committee_peers.clone(),
+                    parse_peer_ids(&block_builder_client, "--block-builder-client")?,
+                );
+                if matches!(node_mode, NodeMode::Bridge) && block_builder_clients.is_empty() {
                     tracing::warn!(
                         "no --block-builder-client: this Bridge will not build candidate blocks \
                          for stateless proposers"
@@ -941,11 +1132,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bootstrap_redial_secs: DEFAULT_BOOTSTRAP_REDIAL_SECS,
                         chain_id,
                         enable_mdns: mdns,
-                        allowed_peers: parse_peer_ids(&p2p_allow_peer, "--p2p-allow-peer")?,
-                        block_builder_clients: parse_peer_ids(
-                            &block_builder_client,
-                            "--block-builder-client",
-                        )?,
+                        allowed_peers,
+                        block_builder_clients,
                         max_inbound_connections: p2p_max_inbound,
                         max_connections_per_peer: DEFAULT_MAX_CONNECTIONS_PER_PEER,
                         sync_rate_limit_per_sec: p2p_sync_rate_limit,
@@ -958,6 +1146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bft_committee: committee_cfg.clone(),
                         relay_server: p2p_relay_server,
                         relay_addrs,
+                        genesis_hash,
                     },
                     handle.clone(),
                 )?;
@@ -979,19 +1168,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let mut bft_handle = None;
-            if let Some(val_idx) = validator_index {
-                let p2p = p2p_handle.as_ref().ok_or(
-                    "--p2p-listen or --p2p-quic-listen is required when --validator-index is set",
-                )?;
-                let committee = committee_cfg
-                    .ok_or("--committee-pk is required when --validator-index is set")?;
-                let validator_password = validator_password.or_else(|| {
-                    std::env::var("QTREEXO_VALIDATOR_PASSWORD")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                });
-                let seed = load_ml_dsa_seed(validator_wallet, validator_password, validator_sk)?
-                    .ok_or("provide --validator-wallet + --validator-password or --validator-sk")?;
+            if let Some((val_idx, seed)) = validator {
+                let p2p = p2p_handle
+                    .as_ref()
+                    .ok_or("--p2p-listen or --p2p-quic-listen is required for a validator")?;
+                let committee = committee_cfg.ok_or("a validator requires --genesis")?;
                 let mut bft_cfg = BftDriverConfig::new(chain_id, committee, Some((val_idx, seed)));
                 bft_cfg.propose_interval_ms = block_interval_ms;
                 bft_cfg.base_timeout_ms = bft_timeout_ms;
@@ -1147,7 +1328,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut cfg = NodeConfig::bridge(db_path).with_chain_id(chain_id);
             if !voter_pks.is_empty() {
-                cfg.committee = build_committee_from_pks(&voter_pks)?;
+                cfg.committee = build_committee_from_pks(&voter_pks, chain_id)?;
             }
 
             let handle = spawn_node_actor(cfg)?;
@@ -1197,7 +1378,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut cfg = NodeConfig::bridge(db_path).with_chain_id(chain_id);
             if !voter_pks.is_empty() {
-                cfg.committee = build_committee_from_pks(&voter_pks)?;
+                cfg.committee = build_committee_from_pks(&voter_pks, chain_id)?;
             }
 
             let reward = match reward_to {
@@ -1238,7 +1419,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut cfg = NodeConfig::bridge(db_path).with_chain_id(chain_id);
             if !voter_pks.is_empty() {
-                cfg.committee = build_committee_from_pks(&voter_pks)?;
+                cfg.committee = build_committee_from_pks(&voter_pks, chain_id)?;
             }
 
             let handle = spawn_node_actor(cfg)?;

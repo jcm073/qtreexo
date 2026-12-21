@@ -1,8 +1,6 @@
 use crate::domain::crypto::Hash256;
 use crate::domain::l1::{L1AnchorRecord, L2AnchorCommitment, PegOutReceipt};
-use crate::domain::model::{
-    BlockPackage, ChainTip, CommitteeConfig, OutPoint, UndoData, UtxoEntry,
-};
+use crate::domain::model::{BlockPackage, ChainTip, CommitteeEpoch, OutPoint, UndoData, UtxoEntry};
 use crate::ports::storage::{
     AtomicBlockCommit, FOREST_CHECKPOINT_INTERVAL, MAX_UNDO_HISTORY, RepositoryError,
     StateRepository,
@@ -39,10 +37,13 @@ const ZK_TREE_CHECKPOINTS_TABLE: TableDefinition<u64, &[u8]> =
 const ZK_EPOCH_PROOFS_TABLE: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("zk_epoch_proofs");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+/// Committee epochs (`epoch -> postcard(CommitteeEpoch)`); epoch 0 comes from the genesis.
+const COMMITTEES_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("committees");
 
 const META_KEY_STUMP: &str = "stump";
 const META_KEY_TIP: &str = "tip";
-const META_KEY_COMMITTEE: &str = "committee";
+/// Hash of the genesis this database was created with (refuses to open under another one).
+const META_KEY_GENESIS_HASH: &str = "genesis_hash";
 
 const ADDR_INDEX_KEY_LEN: usize = 32 + 32 + 4;
 const PEGOUT_KEY_LEN: usize = 8 + 32 + 4;
@@ -169,6 +170,7 @@ impl RedbStore {
                 .open_table(ZK_EPOCH_PROOFS_TABLE)
                 .map_err(map_redb)?;
             write_txn.open_table(META_TABLE).map_err(map_redb)?;
+            write_txn.open_table(COMMITTEES_TABLE).map_err(map_redb)?;
         }
         write_txn.commit().map_err(map_redb)?;
         Ok(Self { db })
@@ -486,24 +488,58 @@ impl StateRepository for RedbStore {
         }
     }
 
-    fn load_committee(&self) -> Result<Option<CommitteeConfig>, RepositoryError> {
+    fn load_committee_epochs(&self) -> Result<Vec<CommitteeEpoch>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(COMMITTEES_TABLE).map_err(map_redb)?;
+        let mut epochs = Vec::new();
+        for entry in table.iter().map_err(map_redb)? {
+            let (_, value) = entry.map_err(map_redb)?;
+            epochs.push(postcard::from_bytes(value.value()).map_err(map_ser)?);
+        }
+        Ok(epochs)
+    }
+
+    fn save_committee_epoch(&self, epoch: &CommitteeEpoch) -> Result<(), RepositoryError> {
+        let bytes = postcard::to_allocvec(epoch).map_err(map_ser)?;
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut table = write_txn.open_table(COMMITTEES_TABLE).map_err(map_redb)?;
+            table
+                .insert(epoch.epoch, bytes.as_slice())
+                .map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    fn committee_epoch_at(&self, height: u64) -> Result<Option<CommitteeEpoch>, RepositoryError> {
+        Ok(self
+            .load_committee_epochs()?
+            .into_iter()
+            .filter(|e| e.activation_height <= height)
+            .max_by_key(|e| e.activation_height))
+    }
+
+    fn load_genesis_hash(&self) -> Result<Option<Hash256>, RepositoryError> {
         let read_txn = self.db.begin_read().map_err(map_redb)?;
         let table = read_txn.open_table(META_TABLE).map_err(map_redb)?;
-        if let Some(guard) = table.get(META_KEY_COMMITTEE).map_err(map_redb)? {
-            let cfg: CommitteeConfig = postcard::from_bytes(guard.value()).map_err(map_ser)?;
-            Ok(Some(cfg))
-        } else {
-            Ok(None)
+        match table.get(META_KEY_GENESIS_HASH).map_err(map_redb)? {
+            Some(guard) => {
+                let h: Hash256 = guard.value().try_into().map_err(|_| {
+                    RepositoryError::Serialization("stored genesis hash is not 32 bytes".into())
+                })?;
+                Ok(Some(h))
+            }
+            None => Ok(None),
         }
     }
 
-    fn save_committee(&self, committee: &CommitteeConfig) -> Result<(), RepositoryError> {
-        let bytes = postcard::to_allocvec(committee).map_err(map_ser)?;
+    fn save_genesis_hash(&self, genesis_hash: &Hash256) -> Result<(), RepositoryError> {
         let write_txn = self.db.begin_write().map_err(map_redb)?;
         {
             let mut table = write_txn.open_table(META_TABLE).map_err(map_redb)?;
             table
-                .insert(META_KEY_COMMITTEE, bytes.as_slice())
+                .insert(META_KEY_GENESIS_HASH, genesis_hash.as_slice())
                 .map_err(map_redb)?;
         }
         write_txn.commit().map_err(map_redb)?;

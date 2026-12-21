@@ -1,8 +1,6 @@
 use crate::domain::crypto::Hash256;
 use crate::domain::l1::{L1AnchorRecord, PegOutReceipt};
-use crate::domain::model::{
-    BlockPackage, ChainTip, CommitteeConfig, OutPoint, UndoData, UtxoEntry,
-};
+use crate::domain::model::{BlockPackage, ChainTip, CommitteeEpoch, OutPoint, UndoData, UtxoEntry};
 use crate::ports::zk_prover::{ZkAccumulatorState, ZkBlockProof, ZkEpochProof};
 use rustreexo::stump::Stump;
 use thiserror::Error;
@@ -58,8 +56,13 @@ pub trait StateRepository {
 
     fn load_tip(&self) -> Result<ChainTip, RepositoryError>;
     fn load_stump(&self) -> Result<Stump, RepositoryError>;
-    fn load_committee(&self) -> Result<Option<CommitteeConfig>, RepositoryError>;
-    fn save_committee(&self, committee: &CommitteeConfig) -> Result<(), RepositoryError>;
+    /// All persisted committee epochs (ascending epoch number).
+    fn load_committee_epochs(&self) -> Result<Vec<CommitteeEpoch>, RepositoryError>;
+    fn save_committee_epoch(&self, epoch: &CommitteeEpoch) -> Result<(), RepositoryError>;
+    /// Epoch with the greatest `activation_height <= height` (cold path: proofs, API).
+    fn committee_epoch_at(&self, height: u64) -> Result<Option<CommitteeEpoch>, RepositoryError>;
+    fn load_genesis_hash(&self) -> Result<Option<Hash256>, RepositoryError>;
+    fn save_genesis_hash(&self, genesis_hash: &Hash256) -> Result<(), RepositoryError>;
 
     fn get_block_package(&self, height: u64) -> Result<Option<BlockPackage>, RepositoryError>;
     fn get_undo_data(&self, height: u64) -> Result<Option<UndoData>, RepositoryError>;

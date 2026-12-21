@@ -168,7 +168,7 @@ O gossipsub roda com `validate_messages()`: nenhuma mensagem é repassada antes 
 
 | Veredito | Quando | Efeito |
 |---|---|---|
-| `Accept` | transação aceita na mempool, bloco aplicado, bloco compacto aguardando transações (quem já as tem consegue aplicá-lo), mensagens BFT com assinatura válida do comitê (ou que só decodificam, se o nó não tem `--committee-pk`) | repassada |
+| `Accept` | transação aceita na mempool, bloco aplicado, bloco compacto aguardando transações (quem já as tem consegue aplicá-lo), mensagens BFT com assinatura válida do comitê (ou que só decodificam, se o nó não tem `--genesis`) | repassada |
 | `Ignore` | erro que depende do estado local: UTXO desconhecido, altura futura ou antiga, duplicata, mempool cheia, envelope `Sealed` que não abrimos | descartada, sem penalidade |
 | `Reject` | culpa certa de quem enviou: zstd/postcard inválido, `Traced` aninhado, tipo de mensagem no tópico errado (ex.: transação em `bft/v1`), assinatura ML-DSA inválida, chave ou assinatura malformada, chain id errado, limites estruturais, raiz Merkle errada, voto de validador inválido ou duplicado, proposta/voto/evidência BFT com assinatura que não confere com o comitê ou proposta fora da rotação de proponentes | descartada e penaliza o peer que a repassou (P4) |
 
@@ -183,7 +183,7 @@ Métricas: `protocol="gossipsub", kind="validation_accept"|"validation_ignore"|"
 
 Teste: `rejected_gossip_is_not_forwarded_and_graylists_the_sender` (atacante → vítima → observador). Três transações publicadas no tópico BFT levam a pontuação do atacante abaixo de -80, o observador honesto não é penalizado e nada chega a ele. Trocando o `Reject` por `Accept`, o teste falha.
 
-Mensagens BFT: com o comitê configurado (`--committee-pk`, repassado em `P2pConfig::bft_committee`), propostas, votos e evidências de equivocação têm a assinatura ML-DSA verificada antes do repasse. A proposta também precisa vir do proponente da rotação para `(altura, rodada)`. Falsificações são descartadas antes de chegar ao motor BFT (que verifica de novo) e penalizam o remetente. Teste: `forged_bft_votes_are_dropped_and_graylist_the_sender`, em que um voto assinado por um membro é repassado e três votos assinados com uma chave de fora do comitê levam o atacante à graylist sem chegar ao observador. Sem o comitê configurado, o teste falha. Nós sem `--committee-pk` continuam repassando mensagens BFT que decodificam.
+Mensagens BFT: com o comitê configurado (da gênese, `--genesis`, repassado em `P2pConfig::bft_committee`), propostas, votos e evidências de equivocação têm a assinatura ML-DSA verificada antes do repasse. A proposta também precisa vir do proponente da rotação para `(altura, rodada)`. Falsificações são descartadas antes de chegar ao motor BFT (que verifica de novo) e penalizam o remetente. Teste: `forged_bft_votes_are_dropped_and_graylist_the_sender`, em que um voto assinado por um membro é repassado e três votos assinados com uma chave de fora do comitê levam o atacante à graylist sem chegar ao observador. Sem o comitê configurado, o teste falha. Nós sem `--genesis` continuam repassando mensagens BFT que decodificam.
 
 ## 9. Circuit Relay v2 + DCUtR (hole punching)
 

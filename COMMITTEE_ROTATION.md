@@ -228,7 +228,7 @@ Decisão D4.
 | Fase | Conteúdo | Testes |
 |---|---|---|
 | R0 ✅ | Correções que valem já, independentes da rotação (§14.1, §14.3): `chain_id` no cabeçalho e em todos os digests BFT; bloco com exatamente `quorum_threshold` votos | voto nil de outra rede rejeitado; bloco com votos a mais rejeitado; tamanho do bloco reduzido |
-| R1 | `CommitteeEpoch`/`CommitteeMember`, tabela `committees` com cache, `committee_at(h)`, `committee_hash` no cabeçalho e nos digests, `MAX_COMMITTEE_SIZE`, gênese com PeerIds e cofres, `PegOutBurnProof` com a época; ainda sem updates (cadeia nova) | blocos assinados por outro comitê são rejeitados; prova de Peg-Out com época errada falha; teste de ida e volta da gênese |
+| R1 ✅ | `CommitteeEpoch`/`CommitteeMember`, tabela `committees` com cache, `committee_at(h)`, `committee_hash` no cabeçalho e nos digests, `MAX_COMMITTEE_SIZE`, gênese com PeerIds e cofres, `PegOutBurnProof` com a época; ainda sem updates (cadeia nova) | blocos assinados por outro comitê são rejeitados; prova de Peg-Out com época errada falha; teste de ida e volta da gênese |
 | R2 | `CommitteeUpdate` com aprovações assinadas (`qtreexo committee propose/approve`), regras §5.3, ativação com atraso, índice de validador dinâmico | troca de chave 1 de 4 em rede de 4 nós em processo; update sem quorum de aprovações, expirado ou de outra época rejeitado; update que deixaria o comitê sem quorum rejeitado; prova de posse inválida (ML-DSA ou libp2p) rejeitada; validador que sai para de votar e o que entra começa |
 | R3 | `NodeEvent::CommitteeChanged` e rede acompanhando o comitê (verificação BFT por altura, horizonte, allowlist, builder clients, explicit peers) | membro removido perde a allowlist e é desconectado; membro novo é aceito sem reiniciar; **votos da altura de ativação vindos de um peer um bloco à frente não penalizam ninguém** |
 | R4 | API `/committee`, cadeia de épocas na prova de Peg-Out, rollback no `UndoData` | reorg desfaz a época; prova com cadeia de épocas verificável a partir da gênese |
@@ -294,3 +294,21 @@ Hoje um nó novo aceita qualquer cadeia que tenha quorum do comitê da gênese, 
 Os testes foram conferidos por mutação: sem o corte no quorum, e sem a checagem do chain id do cabeçalho, os testes correspondentes falham.
 
 **Cadeia nova:** o formato do cabeçalho e os digests mudaram, então blocos e votos anteriores não são mais válidos. Bancos de testnet existentes precisam ser recriados.
+
+### 14.5 R1 implementada
+
+| Mudança | Onde | Teste |
+|---|---|---|
+| `genesis.json` como fonte única: chain id, rede Bitcoin, timestamp, comitê (chave ML-DSA em hex + PeerId em base58) e no máximo um cofre. `genesis_hash` = BLAKE3 da codificação postcard canônica (formatação e ordem das chaves do JSON não importam). `qtreexo genesis init` / `genesis hash`; `start --genesis` (env `QTREEXO_GENESIS`) substitui `--committee-pk`, `--l1-vault-address` e `--validator-index`. `--chain-id`/`--btc-network` divergentes da gênese são erro | `domain/genesis.rs`, `adapters/genesis_file.rs`, `main.rs` | `genesis_json_round_trips_and_hash_ignores_formatting`, `invalid_genesis_files_are_rejected` (3 membros, chave/PeerId duplicados, PeerId inválido, endereço de outra rede, 2 cofres, campo desconhecido, > 32 membros, quorum não canônico) |
+| `CommitteeMember { ml_dsa_pk, p2p_peer_id }` (bytes, sem libp2p no domínio), `CommitteeEpoch { epoch, activation_height, members, quorum_threshold }`, `MAX_COMMITTEE_SIZE = 32`, quorum canônico validado. `CommitteeConfig` passa a ser uma época mais o `committee_hash` | `model.rs` | idem |
+| `committee_hash` (com chain id, época, ativação, membros e quorum) no `BlockHeader` e em `bft_proposal`/`bft_prevote`/`bft_precommit_nil` (contextos `blockchain v3`); conferido na validação de quorum e na proposta (`CommitteeHashMismatch`, ignorado no gossip para não penalizar peers na futura troca de época) | `crypto.rs`, `bft.rs`, `state.rs` | `committee_hash_binds_blocks_and_votes_to_one_epoch`: mesmas chaves, época diferente → voto nil e bloco rejeitados; cabeçalho reetiquetado invalida as assinaturas |
+| Tabela redb `committees` (época → `CommitteeEpoch`), `committee_epoch_at(h)`, `genesis_hash` no `meta`: o banco recusa outra gênese, um comitê ad hoc sem a gênese, e a adoção de uma cadeia criada sem gênese. O tip da altura 0 tem o hash da gênese, então o bloco 1 (e por ele a cadeia inteira) se compromete com ela | `redb_store.rs`, `node_actor.rs` | `database_is_pinned_to_its_genesis_and_block_1_commits_to_it` |
+| `PegOutBurnProof.committee` (a época que assinou), `verify_self_contained` (confere `H(época) == header.committee_hash` e o quorum) e `verify(trusted, …)` (além disso, exige um comitê conhecido) | `l1.rs` | `pegout_burn_proof_bft_quorum_and_odd_merkle_verification`: época trocada, outra rede, outro comitê confiável e construção com comitê errado falham |
+| Prefixo de 8 bytes da gênese no `protocol_version` do identify: nós com o mesmo chain id e outra gênese são desconectados | `p2p_network.rs` | `nodes_from_another_genesis_are_disconnected` |
+| Índice do validador derivado da chave do keystore no comitê; validador fora do comitê não inicia. A allowlist dos validadores e os builder clients do Bridge incluem os PeerIds do comitê automaticamente (as flags só acrescentam peers) | `main.rs` | testnet Docker |
+
+Mutação conferida: sem a checagem de `committee_hash` na validação, sem o `committee_hash` no digest nil, sem a trava de gênese no banco, sem o tip ligado à gênese, sem a gênese no identify, sem o `committee_hash` no hash do cabeçalho e sem o limite de 32 membros, algum teste falha.
+
+**Fora da R1 (decidido):** o cofre da gênese não tem `from_height`; janelas de validade de cofre chegam com o `VaultUpdate` (R5), para não ter na gênese um campo de consenso que nada aplica. Com uma única época, a tabela `committees` tem só a época 0 e o cache em memória é o próprio comitê vigente do `NodeActor`.
+
+**Cadeia nova:** cabeçalho e digests mudaram de novo; bancos existentes precisam ser recriados, agora com um `genesis.json`.

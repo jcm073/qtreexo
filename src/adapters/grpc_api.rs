@@ -183,7 +183,9 @@ fn map_node_error(err: NodeError) -> Status {
         | NodeError::InvalidPegOut(_)
         | NodeError::ZeroAmount
         | NodeError::InsufficientBalance { .. } => Status::invalid_argument(err.to_string()),
-        NodeError::BridgeModeRequired => Status::failed_precondition(err.to_string()),
+        NodeError::BridgeModeRequired | NodeError::GenesisMismatch(_) => {
+            Status::failed_precondition(err.to_string())
+        }
         NodeError::Settlement(
             SettlementError::InvalidOriginOutput(_) | SettlementError::OriginNotFound(_),
         ) => Status::invalid_argument(err.to_string()),

@@ -33,11 +33,15 @@ const CTX_TX_MAST_SIGHASH: &str = "blockchain v1 transaction-mast-sighash";
 const CTX_UTREEXO_LEAF: &str = "blockchain v1 utreexo-leaf";
 // v2: the header carries `chain_id` and every BFT digest is chain-scoped, so a vote (notably
 // a nil vote, otherwise identical on every network) signed on one chain is invalid on another.
-const CTX_BLOCK_HEADER: &str = "blockchain v2 block-header";
+// v3: the header and every BFT digest also commit to the signing committee (`committee_hash`),
+// so a vote cannot be replayed under another committee epoch either.
+const CTX_BLOCK_HEADER: &str = "blockchain v3 block-header";
 const CTX_BLOCK_VOTE: &str = "blockchain v2 bft-block-vote";
-const CTX_BFT_PROPOSAL: &str = "blockchain v2 bft-proposal";
-const CTX_BFT_PREVOTE: &str = "blockchain v2 bft-prevote";
-const CTX_BFT_PRECOMMIT_NIL: &str = "blockchain v2 bft-precommit-nil";
+const CTX_BFT_PROPOSAL: &str = "blockchain v3 bft-proposal";
+const CTX_BFT_PREVOTE: &str = "blockchain v3 bft-prevote";
+const CTX_BFT_PRECOMMIT_NIL: &str = "blockchain v3 bft-precommit-nil";
+const CTX_COMMITTEE_EPOCH: &str = "blockchain v3 committee-epoch";
+const CTX_GENESIS: &str = "blockchain v3 genesis";
 const CTX_MERKLE_LEAF: &str = "blockchain v1 merkle-leaf";
 const CTX_MERKLE_NODE: &str = "blockchain v1 merkle-node";
 const CTX_UTREEXO_STUMP: &str = "blockchain v1 utreexo-stump";
@@ -94,22 +98,37 @@ pub mod hash {
         blake3::derive_key(CTX_BLOCK_VOTE, header_hash)
     }
 
+    /// Common `chain_id || committee_hash || height || round` prefix of every BFT digest.
+    #[inline]
+    fn bft_prefix(
+        buf: &mut [u8],
+        chain_id: u32,
+        committee_hash: &Hash256,
+        height: u64,
+        round: u32,
+    ) -> usize {
+        buf[0..4].copy_from_slice(&chain_id.to_le_bytes());
+        buf[4..36].copy_from_slice(committee_hash);
+        buf[36..44].copy_from_slice(&height.to_le_bytes());
+        buf[44..48].copy_from_slice(&round.to_le_bytes());
+        48
+    }
+
     #[inline]
     pub fn bft_proposal(
         chain_id: u32,
+        committee_hash: &Hash256,
         height: u64,
         round: u32,
         block_hash: &Hash256,
         valid_round: Option<u32>,
     ) -> Hash256 {
-        let mut buf = [0u8; 4 + 8 + 4 + 32 + 1 + 4];
-        buf[0..4].copy_from_slice(&chain_id.to_le_bytes());
-        buf[4..12].copy_from_slice(&height.to_le_bytes());
-        buf[12..16].copy_from_slice(&round.to_le_bytes());
-        buf[16..48].copy_from_slice(block_hash);
+        let mut buf = [0u8; 48 + 32 + 1 + 4];
+        let o = bft_prefix(&mut buf, chain_id, committee_hash, height, round);
+        buf[o..o + 32].copy_from_slice(block_hash);
         if let Some(vr) = valid_round {
-            buf[48] = 1;
-            buf[49..53].copy_from_slice(&vr.to_le_bytes());
+            buf[o + 32] = 1;
+            buf[o + 33..o + 37].copy_from_slice(&vr.to_le_bytes());
         }
         blake3::derive_key(CTX_BFT_PROPOSAL, &buf)
     }
@@ -117,28 +136,42 @@ pub mod hash {
     #[inline]
     pub fn bft_prevote(
         chain_id: u32,
+        committee_hash: &Hash256,
         height: u64,
         round: u32,
         block_hash: Option<&Hash256>,
     ) -> Hash256 {
-        let mut buf = [0u8; 4 + 8 + 4 + 1 + 32];
-        buf[0..4].copy_from_slice(&chain_id.to_le_bytes());
-        buf[4..12].copy_from_slice(&height.to_le_bytes());
-        buf[12..16].copy_from_slice(&round.to_le_bytes());
+        let mut buf = [0u8; 48 + 1 + 32];
+        let o = bft_prefix(&mut buf, chain_id, committee_hash, height, round);
         if let Some(bh) = block_hash {
-            buf[16] = 1;
-            buf[17..49].copy_from_slice(bh);
+            buf[o] = 1;
+            buf[o + 1..o + 33].copy_from_slice(bh);
         }
         blake3::derive_key(CTX_BFT_PREVOTE, &buf)
     }
 
     #[inline]
-    pub fn bft_precommit_nil(chain_id: u32, height: u64, round: u32) -> Hash256 {
-        let mut buf = [0u8; 4 + 8 + 4];
-        buf[0..4].copy_from_slice(&chain_id.to_le_bytes());
-        buf[4..12].copy_from_slice(&height.to_le_bytes());
-        buf[12..16].copy_from_slice(&round.to_le_bytes());
+    pub fn bft_precommit_nil(
+        chain_id: u32,
+        committee_hash: &Hash256,
+        height: u64,
+        round: u32,
+    ) -> Hash256 {
+        let mut buf = [0u8; 48];
+        bft_prefix(&mut buf, chain_id, committee_hash, height, round);
         blake3::derive_key(CTX_BFT_PRECOMMIT_NIL, &buf)
+    }
+
+    /// Identity of a committee epoch (`material` = canonical epoch encoding with chain id).
+    #[inline]
+    pub fn committee_epoch(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_COMMITTEE_EPOCH, material)
+    }
+
+    /// Identity of a network genesis (`material` = canonical postcard encoding).
+    #[inline]
+    pub fn genesis(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_GENESIS, material)
     }
 
     #[inline]

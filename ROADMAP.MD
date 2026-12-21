@@ -54,7 +54,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 
 ## Marco 1 (Etapa 5A) — Consenso BFT Distribuído em Rede, Identidade Persistente & Sync Unicast
 - [x] Motor BFT puro no domínio (`src/domain/bft.rs`): `Propose -> Prevote -> Precommit`, rotação round-robin de líder, *locking/unlocking* estilo Tendermint, catch-up $f+1$ e detecção criptográfica de equívoco (`EquivocationEvidence`)
-- [x] Driver BFT assíncrono (`src/adapters/bft_driver.rs`) com rodadas temporizadas, backoff exponencial de view-change e flags CLI (`--validator-index`, `--validator-wallet`, `--block-interval-ms`, `--bft-timeout-ms`)
+- [x] Driver BFT assíncrono (`src/adapters/bft_driver.rs`) com rodadas temporizadas, backoff exponencial de view-change e flags CLI (`--validator-wallet` — índice derivado da gênese —, `--block-interval-ms`, `--bft-timeout-ms`)
 - [x] Identidade P2P persistente (`--p2p-key`, `load_or_generate_identity` Ed25519 com `0600`) mantendo `PeerId` estável entre reinícios
 - [x] Sincronização unicast dedicada via `libp2p::request_response` (`/qtreexo/sync/1.0.0`, `zstd` + `postcard`) para `GetBlocks` e `GetBlockTxs`
 
@@ -127,6 +127,7 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [x] Primeira release pública [`v0.2.0`](https://github.com/jcm073/qtreexo/releases/tag/v0.2.0): `ghcr.io/jcm073/qtreexo:0.2.0` público (pull anônimo), assinatura `cosign` verificada de fora e SBOMs anexados
 - [ ] Rotação do comitê BFT on-chain (entrada/saída de validadores e troca de chaves sem nova cadeia): desenho em [COMMITTEE_ROTATION.md](COMMITTEE_ROTATION.md), revisado (§14), aguardando as decisões D1–D8
   - [x] R0: `chain_id` no cabeçalho do bloco e em todos os digests BFT (votos nil não podem mais ser reaproveitados entre redes para forjar equivocação) e blocos com exatamente o quorum de votos (−25% de assinaturas por bloco com N = 4)
+  - [x] R1: `genesis.json` (chain id, rede Bitcoin, comitê com PeerIds, cofre) como fonte única no lugar de `--committee-pk`/`--l1-vault-address`/`--validator-index`; `CommitteeEpoch` e `committee_hash` no cabeçalho e nos digests BFT; tabela `committees`; banco preso à gênese; prova de Peg-Out com a época; gênese no identify; `MAX_COMMITTEE_SIZE = 32`
 - [ ] Transporte P2P pós-quântico (handshake híbrido X25519 + `ML-KEM-768`)
 - [x] mDNS opt-in (`--mdns` / `QTREEXO_MDNS`, `Toggle`, desligado por padrão) e `--chain-id` global (`QTREEXO_CHAIN_ID`, hex ou decimal) aplicado a transações, âncoras/Peg-Ins L1 e aos nomes P2P (`qtreexo/<chain_id>/{tx,blocks,bft}/v1`, `/qtreexo/<chain_id>/sync/1.0.0`); testnet Docker em chain id próprio `0x51545354` e teste de isolamento entre redes que compartilham um peer — fases 0–1 de [P2P_DISCOVERY.md](P2P_DISCOVERY.md)
 - [x] Remoção do sync legado por gossip (tópico `sync/v1` e `WireMessage::{SyncRequest, SyncResponse, GetBlockTxs, BlockTxs}`): só disparava sem peers conectados (nunca entregava) e permitia amplificação, pois qualquer peer fazia toda a malha re-publicar até 64 blocos; o sync é exclusivamente unicast `/qtreexo/<chain_id>/sync/1.0.0`

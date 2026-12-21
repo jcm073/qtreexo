@@ -559,10 +559,12 @@ async fn forged_bft_votes_are_dropped_and_graylist_the_sender() {
         .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
         .collect();
     let committee = CommitteeConfig::bft(seeds.iter().map(|s| s.public_key()).collect()).unwrap();
+    let committee_hash = committee.committee_hash;
     let line = ScoreLine::start("bft_score", Some(committee)).await;
 
     let valid = BftVote::sign(
         DEFAULT_CHAIN_ID,
+        &committee_hash,
         7,
         0,
         VoteKind::Prevote,
@@ -590,6 +592,7 @@ async fn forged_bft_votes_are_dropped_and_graylist_the_sender() {
     for height in 0..3u64 {
         let forged = BftVote::sign(
             DEFAULT_CHAIN_ID,
+            &committee_hash,
             100 + height,
             0,
             VoteKind::Prevote,

@@ -114,6 +114,14 @@ impl StumpValidator {
                 "quorum_threshold exceeds committee size",
             ));
         }
+        // The votes sign the header hash, so this binds them to the committee in force: a
+        // block signed by a different epoch (or for another network's committee) is foreign.
+        if block.header.committee_hash != committee.committee_hash {
+            return Err(DomainError::CommitteeHashMismatch {
+                expected: hex::encode(committee.committee_hash),
+                actual: hex::encode(block.header.committee_hash),
+            });
+        }
         if block.committee_votes.len() < committee.quorum_threshold {
             return Err(DomainError::InsufficientQuorum {
                 actual: block.committee_votes.len(),
@@ -738,6 +746,7 @@ impl StumpValidator {
         prev_stump: &Stump,
         prev_tip: &ChainTip,
         expected_chain_id: u32,
+        committee_hash: Hash256,
         current_l1_height: u64,
         transactions: Vec<Transaction>,
         spent_utxos: &[SpentUtxo],
@@ -760,6 +769,7 @@ impl StumpValidator {
         let merkle_root = compute_merkle_root(&transactions)?;
         let placeholder_header = BlockHeader {
             chain_id: expected_chain_id,
+            committee_hash,
             height: next_height,
             prev_block_hash: prev_tip.tip_hash,
             merkle_root,

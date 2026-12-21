@@ -146,6 +146,7 @@ fn build_stateless_block_fixture(
     let mut block = Block {
         header: BlockHeader {
             chain_id: DEFAULT_CHAIN_ID,
+            committee_hash: committee.committee_hash,
             height: 2,
             prev_block_hash: prev_tip.tip_hash,
             merkle_root,

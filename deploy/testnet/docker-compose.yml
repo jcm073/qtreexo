@@ -24,8 +24,9 @@ x-node: &node
   stop_grace_period: 30s
   environment: &node-env
     QTREEXO_API_TOKEN: ${QTREEXO_API_TOKEN:?run ./gen-keys.sh first}
-    # Testnet-only chain id ("QTST"): scopes txs, Peg-In OP_RETURNs and P2P topics/protocols.
-    QTREEXO_CHAIN_ID: ${QTREEXO_CHAIN_ID:-0x51545354}
+    # Network genesis (chain id "QTST", committee with PeerIds); written by gen-keys.sh.
+    # The L1 overlay switches to genesis-l1.json, which also registers the Peg-In vault.
+    QTREEXO_GENESIS: /genesis/genesis.json
     RUST_LOG: ${RUST_LOG:-info}
   healthcheck:
     test: ["CMD", "/usr/local/bin/qtreexo", "healthcheck", "--url", "http://127.0.0.1:8080/health"]
@@ -53,17 +54,10 @@ services:
       - --grpc-listen=0.0.0.0:50051
       - --metrics-listen=0.0.0.0:9090
       - --log-format=json
-      - --committee-pk=${COMMITTEE_PK_0:?run ./gen-keys.sh first}
-      - --committee-pk=${COMMITTEE_PK_1:?run ./gen-keys.sh first}
-      - --committee-pk=${COMMITTEE_PK_2:?run ./gen-keys.sh first}
-      - --committee-pk=${COMMITTEE_PK_3:?run ./gen-keys.sh first}
-      # Only the committee may ask this Bridge for candidate blocks.
-      - --block-builder-client=${VALIDATOR_PEER_ID_0:?run ./gen-keys.sh first}
-      - --block-builder-client=${VALIDATOR_PEER_ID_1:?run ./gen-keys.sh first}
-      - --block-builder-client=${VALIDATOR_PEER_ID_2:?run ./gen-keys.sh first}
-      - --block-builder-client=${VALIDATOR_PEER_ID_3:?run ./gen-keys.sh first}
     volumes:
       - ./data/bridge:/data
+      - ./keys/genesis.json:/genesis/genesis.json:ro
+      - ./keys/genesis-l1.json:/genesis/genesis-l1.json:ro
       - ./keys/bridge-p2p.key:/keys/bridge-p2p.key:ro
     ports:
       - "127.0.0.1:8080:8080"
@@ -82,17 +76,13 @@ services:
     command:
       - start
       - --mode=validator
-      - --validator-index=0
       - --validator-wallet=/keys/validator-0.key
       - --reward-to=${VALIDATOR_PKH_0:?run ./gen-keys.sh first}
       - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/keys/validator-0-p2p.key
-      # Validators only keep connections with the Bridge and the rest of the committee.
+      # Validators always allow the genesis committee; the Bridge is the only extra peer.
       - --p2p-allow-peer=${BRIDGE_PEER_ID}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_1:?run ./gen-keys.sh first}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_2:?run ./gen-keys.sh first}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_3:?run ./gen-keys.sh first}
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
       - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
       - --bootstrap-peer=/ip4/172.28.0.10/tcp/9001
@@ -101,12 +91,10 @@ services:
       - --bootstrap-peer=/ip4/172.28.0.14/tcp/9001
       - --rpc-listen=0.0.0.0:8080
       - --log-format=json
-      - --committee-pk=${COMMITTEE_PK_0}
-      - --committee-pk=${COMMITTEE_PK_1}
-      - --committee-pk=${COMMITTEE_PK_2}
-      - --committee-pk=${COMMITTEE_PK_3}
     volumes:
       - ./data/validator-0:/data
+      - ./keys/genesis.json:/genesis/genesis.json:ro
+      - ./keys/genesis-l1.json:/genesis/genesis-l1.json:ro
       - ./keys/validator-0.key:/keys/validator-0.key:ro
       - ./keys/validator-0-p2p.key:/keys/validator-0-p2p.key:ro
     ports:
@@ -124,17 +112,13 @@ services:
     command:
       - start
       - --mode=validator
-      - --validator-index=1
       - --validator-wallet=/keys/validator-1.key
       - --reward-to=${VALIDATOR_PKH_1:?run ./gen-keys.sh first}
       - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/keys/validator-1-p2p.key
-      # Validators only keep connections with the Bridge and the rest of the committee.
+      # Validators always allow the genesis committee; the Bridge is the only extra peer.
       - --p2p-allow-peer=${BRIDGE_PEER_ID}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_0:?run ./gen-keys.sh first}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_2:?run ./gen-keys.sh first}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_3:?run ./gen-keys.sh first}
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
       - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
       - --bootstrap-peer=/ip4/172.28.0.10/tcp/9001
@@ -143,12 +127,10 @@ services:
       - --bootstrap-peer=/ip4/172.28.0.14/tcp/9001
       - --rpc-listen=0.0.0.0:8080
       - --log-format=json
-      - --committee-pk=${COMMITTEE_PK_0}
-      - --committee-pk=${COMMITTEE_PK_1}
-      - --committee-pk=${COMMITTEE_PK_2}
-      - --committee-pk=${COMMITTEE_PK_3}
     volumes:
       - ./data/validator-1:/data
+      - ./keys/genesis.json:/genesis/genesis.json:ro
+      - ./keys/genesis-l1.json:/genesis/genesis-l1.json:ro
       - ./keys/validator-1.key:/keys/validator-1.key:ro
       - ./keys/validator-1-p2p.key:/keys/validator-1-p2p.key:ro
     ports:
@@ -166,17 +148,13 @@ services:
     command:
       - start
       - --mode=validator
-      - --validator-index=2
       - --validator-wallet=/keys/validator-2.key
       - --reward-to=${VALIDATOR_PKH_2:?run ./gen-keys.sh first}
       - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/keys/validator-2-p2p.key
-      # Validators only keep connections with the Bridge and the rest of the committee.
+      # Validators always allow the genesis committee; the Bridge is the only extra peer.
       - --p2p-allow-peer=${BRIDGE_PEER_ID}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_0:?run ./gen-keys.sh first}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_1:?run ./gen-keys.sh first}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_3:?run ./gen-keys.sh first}
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
       - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
       - --bootstrap-peer=/ip4/172.28.0.10/tcp/9001
@@ -185,12 +163,10 @@ services:
       - --bootstrap-peer=/ip4/172.28.0.14/tcp/9001
       - --rpc-listen=0.0.0.0:8080
       - --log-format=json
-      - --committee-pk=${COMMITTEE_PK_0}
-      - --committee-pk=${COMMITTEE_PK_1}
-      - --committee-pk=${COMMITTEE_PK_2}
-      - --committee-pk=${COMMITTEE_PK_3}
     volumes:
       - ./data/validator-2:/data
+      - ./keys/genesis.json:/genesis/genesis.json:ro
+      - ./keys/genesis-l1.json:/genesis/genesis-l1.json:ro
       - ./keys/validator-2.key:/keys/validator-2.key:ro
       - ./keys/validator-2-p2p.key:/keys/validator-2-p2p.key:ro
     ports:
@@ -208,17 +184,13 @@ services:
     command:
       - start
       - --mode=validator
-      - --validator-index=3
       - --validator-wallet=/keys/validator-3.key
       - --reward-to=${VALIDATOR_PKH_3:?run ./gen-keys.sh first}
       - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/keys/validator-3-p2p.key
-      # Validators only keep connections with the Bridge and the rest of the committee.
+      # Validators always allow the genesis committee; the Bridge is the only extra peer.
       - --p2p-allow-peer=${BRIDGE_PEER_ID}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_0:?run ./gen-keys.sh first}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_1:?run ./gen-keys.sh first}
-      - --p2p-allow-peer=${VALIDATOR_PEER_ID_2:?run ./gen-keys.sh first}
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
       - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
       - --bootstrap-peer=/ip4/172.28.0.10/tcp/9001
@@ -227,12 +199,10 @@ services:
       - --bootstrap-peer=/ip4/172.28.0.13/tcp/9001
       - --rpc-listen=0.0.0.0:8080
       - --log-format=json
-      - --committee-pk=${COMMITTEE_PK_0}
-      - --committee-pk=${COMMITTEE_PK_1}
-      - --committee-pk=${COMMITTEE_PK_2}
-      - --committee-pk=${COMMITTEE_PK_3}
     volumes:
       - ./data/validator-3:/data
+      - ./keys/genesis.json:/genesis/genesis.json:ro
+      - ./keys/genesis-l1.json:/genesis/genesis-l1.json:ro
       - ./keys/validator-3.key:/keys/validator-3.key:ro
       - ./keys/validator-3-p2p.key:/keys/validator-3-p2p.key:ro
     ports:

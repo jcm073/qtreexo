@@ -753,6 +753,7 @@ mod tests {
         let block = Block {
             header: BlockHeader {
                 chain_id: DEFAULT_CHAIN_ID,
+                committee_hash: [0; 32],
                 height: 1,
                 prev_block_hash: [0; 32],
                 merkle_root: [0; 32],
