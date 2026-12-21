@@ -148,6 +148,14 @@ pub enum DomainError {
     InvalidPossessionProof(u16),
     #[error("block committee_update_hash does not match its committee update")]
     CommitteeUpdateHashMismatch,
+    #[error("invalid vault descriptor: {0}")]
+    InvalidVaultDescriptor(&'static str),
+    #[error("invalid vault update: {0}")]
+    InvalidVaultUpdate(&'static str),
+    #[error("block vault_update_hash does not match its vault update")]
+    VaultUpdateHashMismatch,
+    #[error("Peg-In at L1 height {l1_height} pays no vault accepting deposits at that height")]
+    PegInVaultNotAccepted { l1_height: u64 },
     #[error("insufficient spendable balance: available {available}, needed {needed}")]
     InsufficientBalance { available: u64, needed: u64 },
     #[error("epoch chain has {steps} steps, above the limit {max}")]

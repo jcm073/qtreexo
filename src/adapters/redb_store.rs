@@ -39,6 +39,7 @@ const ZK_EPOCH_PROOFS_TABLE: TableDefinition<&[u8], &[u8]> =
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// Committee epochs (`epoch -> postcard(CommitteeEpoch)`); epoch 0 comes from the genesis.
 const COMMITTEES_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("committees");
+const VAULTS_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("vaults");
 
 const META_KEY_STUMP: &str = "stump";
 const META_KEY_TIP: &str = "tip";
@@ -171,6 +172,7 @@ impl RedbStore {
                 .map_err(map_redb)?;
             write_txn.open_table(META_TABLE).map_err(map_redb)?;
             write_txn.open_table(COMMITTEES_TABLE).map_err(map_redb)?;
+            write_txn.open_table(VAULTS_TABLE).map_err(map_redb)?;
         }
         write_txn.commit().map_err(map_redb)?;
         Ok(Self { db })
@@ -204,6 +206,10 @@ impl StateRepository for RedbStore {
         let undo_bytes = postcard::to_allocvec(commit.undo_data).map_err(map_ser)?;
         let epoch_item = match commit.new_committee_epoch {
             Some(e) => Some((e.epoch, postcard::to_allocvec(e).map_err(map_ser)?)),
+            None => None,
+        };
+        let vault_item = match commit.new_vault_epoch {
+            Some(e) => Some((e.seq, postcard::to_allocvec(e).map_err(map_ser)?)),
             None => None,
         };
 
@@ -240,6 +246,10 @@ impl StateRepository for RedbStore {
                 committees
                     .insert(*epoch, bytes.as_slice())
                     .map_err(map_redb)?;
+            }
+            if let Some((seq, bytes)) = &vault_item {
+                let mut vaults = write_txn.open_table(VAULTS_TABLE).map_err(map_redb)?;
+                vaults.insert(*seq, bytes.as_slice()).map_err(map_redb)?;
             }
             let mut blocks_table = write_txn.open_table(BLOCKS_TABLE).map_err(map_redb)?;
             blocks_table
@@ -347,9 +357,22 @@ impl StateRepository for RedbStore {
             .map_err(|e| RepositoryError::Stump(format!("{e:?}")))?;
         let prev_tip_bytes = postcard::to_allocvec(&undo.prev_tip).map_err(map_ser)?;
         // An epoch scheduled by the rolled-back block goes with it.
-        let scheduled_epoch = self
-            .get_block_package(current_tip.height)?
-            .and_then(|pkg| pkg.block.committee_update.map(|u| u.new_epoch));
+        let rolled_back = self.get_block_package(current_tip.height)?;
+        let scheduled_epoch = rolled_back
+            .as_ref()
+            .and_then(|pkg| pkg.block.committee_update.as_ref().map(|u| u.new_epoch));
+        // Likewise the vault epoch it created.
+        let created_vault = if rolled_back
+            .as_ref()
+            .is_some_and(|pkg| pkg.block.vault_update.is_some())
+        {
+            self.load_vault_epochs()?
+                .into_iter()
+                .find(|e| e.seq > 0 && e.inclusion_height == current_tip.height)
+                .map(|e| e.seq)
+        } else {
+            None
+        };
 
         let mut del_items: Vec<(OutPoint, Vec<u8>)> = Vec::new();
         let mut restore_items: Vec<(Vec<u8>, Vec<u8>, [u8; ADDR_INDEX_KEY_LEN])> = Vec::new();
@@ -374,6 +397,10 @@ impl StateRepository for RedbStore {
             if let Some(epoch) = scheduled_epoch {
                 let mut committees = write_txn.open_table(COMMITTEES_TABLE).map_err(map_redb)?;
                 committees.remove(epoch).map_err(map_redb)?;
+            }
+            if let Some(seq) = created_vault {
+                let mut vaults = write_txn.open_table(VAULTS_TABLE).map_err(map_redb)?;
+                vaults.remove(seq).map_err(map_redb)?;
             }
 
             let mut undo_table = write_txn.open_table(UNDO_TABLE).map_err(map_redb)?;
@@ -525,6 +552,33 @@ impl StateRepository for RedbStore {
             let mut table = write_txn.open_table(COMMITTEES_TABLE).map_err(map_redb)?;
             table
                 .insert(epoch.epoch, bytes.as_slice())
+                .map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    fn load_vault_epochs(&self) -> Result<Vec<crate::domain::vault::VaultEpoch>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn.open_table(VAULTS_TABLE).map_err(map_redb)?;
+        let mut epochs = Vec::new();
+        for entry in table.iter().map_err(map_redb)? {
+            let (_, value) = entry.map_err(map_redb)?;
+            epochs.push(postcard::from_bytes(value.value()).map_err(map_ser)?);
+        }
+        Ok(epochs)
+    }
+
+    fn save_vault_epoch(
+        &self,
+        epoch: &crate::domain::vault::VaultEpoch,
+    ) -> Result<(), RepositoryError> {
+        let bytes = postcard::to_allocvec(epoch).map_err(map_ser)?;
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut table = write_txn.open_table(VAULTS_TABLE).map_err(map_redb)?;
+            table
+                .insert(epoch.seq, bytes.as_slice())
                 .map_err(map_redb)?;
         }
         write_txn.commit().map_err(map_redb)?;

@@ -464,6 +464,7 @@ impl CommitteeTransition {
             transactions: Vec::new(),
             committee_votes: self.inclusion_votes.clone(),
             committee_update: None,
+            vault_update: None,
         };
         StumpValidator::verify_committee_quorum(parent, &header_only)?;
         CommitteeConfig::from_epoch(

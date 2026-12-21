@@ -35,7 +35,8 @@ const CTX_UTREEXO_LEAF: &str = "blockchain v1 utreexo-leaf";
 // a nil vote, otherwise identical on every network) signed on one chain is invalid on another.
 // v3: the header and every BFT digest also commit to the signing committee (`committee_hash`),
 // so a vote cannot be replayed under another committee epoch either.
-const CTX_BLOCK_HEADER: &str = "blockchain v3 block-header";
+// v4: the header also commits to the vault update (`vault_update_hash`).
+const CTX_BLOCK_HEADER: &str = "blockchain v4 block-header";
 const CTX_BLOCK_VOTE: &str = "blockchain v2 bft-block-vote";
 const CTX_BFT_PROPOSAL: &str = "blockchain v3 bft-proposal";
 const CTX_BFT_PREVOTE: &str = "blockchain v3 bft-prevote";
@@ -46,6 +47,13 @@ const CTX_COMMITTEE_UPDATE: &str = "blockchain v3 committee-update";
 const CTX_COMMITTEE_UPDATE_BODY: &str = "blockchain v3 committee-update-body";
 const CTX_COMMITTEE_APPROVAL: &str = "blockchain v3 committee-approval";
 const CTX_COMMITTEE_POSSESSION: &str = "blockchain v3 committee-possession";
+const CTX_VAULT_DESCRIPTOR: &str = "blockchain v1 vault-descriptor";
+const CTX_VAULT_STATE: &str = "blockchain v1 vault-state";
+const CTX_VAULT_UPDATE: &str = "blockchain v1 vault-update";
+const CTX_VAULT_UPDATE_BODY: &str = "blockchain v1 vault-update-body";
+const CTX_VAULT_APPROVAL: &str = "blockchain v1 vault-approval";
+const CTX_VAULT_CONSENT: &str = "blockchain v1 vault-current-consent";
+const CTX_VAULT_POSSESSION: &str = "blockchain v1 vault-possession";
 const CTX_MERKLE_LEAF: &str = "blockchain v1 merkle-leaf";
 const CTX_MERKLE_NODE: &str = "blockchain v1 merkle-node";
 const CTX_UTREEXO_STUMP: &str = "blockchain v1 utreexo-stump";
@@ -197,6 +205,44 @@ pub mod hash {
     #[inline]
     pub fn committee_possession(material: &[u8]) -> Hash256 {
         blake3::derive_key(CTX_COMMITTEE_POSSESSION, material)
+    }
+
+    /// Identity of a Peg-In vault descriptor (`vault_id`).
+    #[inline]
+    pub fn vault_descriptor(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_VAULT_DESCRIPTOR, material)
+    }
+
+    /// State of the vault schedule that a vault update builds on (`vault_set_hash`).
+    #[inline]
+    pub fn vault_state(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_VAULT_STATE, material)
+    }
+
+    /// Commitment to a full vault update (`BlockHeader::vault_update_hash`).
+    #[inline]
+    pub fn vault_update(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_VAULT_UPDATE, material)
+    }
+
+    #[inline]
+    pub fn vault_update_body(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_VAULT_UPDATE_BODY, material)
+    }
+
+    #[inline]
+    pub fn vault_approval(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_VAULT_APPROVAL, material)
+    }
+
+    #[inline]
+    pub fn vault_consent(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_VAULT_CONSENT, material)
+    }
+
+    #[inline]
+    pub fn vault_possession(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_VAULT_POSSESSION, material)
     }
 
     #[inline]

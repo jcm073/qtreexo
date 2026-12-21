@@ -92,6 +92,17 @@ pub enum BitcoinNetwork {
 }
 
 impl BitcoinNetwork {
+    /// Canonical name (as accepted by `FromStr` and written in `genesis.json`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Testnet => "testnet",
+            Self::Testnet4 => "testnet4",
+            Self::Signet => "signet",
+            Self::Regtest => "regtest",
+        }
+    }
+
     pub fn to_bitcoin_network(self) -> Network {
         match self {
             Self::Mainnet => Network::Bitcoin,
@@ -310,6 +321,31 @@ pub fn parse_bitcoin_address_script(
     Ok(checked.script_pubkey().into_bytes())
 }
 
+/// P2TR address of a Peg-In vault descriptor on `network`.
+pub fn vault_address(
+    descriptor: &crate::domain::vault::VaultDescriptor,
+    network: BitcoinNetwork,
+) -> Result<String, BitcoinL1Error> {
+    let spk = descriptor
+        .script_pubkey()
+        .map_err(|e| BitcoinL1Error::Script(e.to_string()))?;
+    Address::from_script(&ScriptBuf::from_bytes(spk), network.to_bitcoin_network())
+        .map(|a| a.to_string())
+        .map_err(|e| BitcoinL1Error::Script(e.to_string()))
+}
+
+/// Address of a raw `script_pubkey` on `network` (for Esplora address queries).
+pub fn script_address(
+    script_pubkey: &[u8],
+    network: BitcoinNetwork,
+) -> Result<Address, BitcoinL1Error> {
+    Address::from_script(
+        &ScriptBuf::from_bytes(script_pubkey.to_vec()),
+        network.to_bitcoin_network(),
+    )
+    .map_err(|e| BitcoinL1Error::Script(e.to_string()))
+}
+
 /// BIP-341 Taproot federation vault supporting:
 /// - **Key-path**: cooperative Peg-Out / vault management by the federation internal key.
 /// - **Script-path (escape hatch)**: `<timelock_blocks> OP_CSV OP_DROP <recovery_pk> OP_CHECKSIG`
@@ -369,6 +405,20 @@ impl TaprootVault {
             control_block,
             script_pubkey,
         })
+    }
+
+    /// The vault of an on-chain descriptor (same derivation as `VaultDescriptor::script_pubkey`).
+    pub fn from_descriptor(
+        d: &crate::domain::vault::VaultDescriptor,
+    ) -> Result<Self, BitcoinL1Error> {
+        let key = |b: &[u8; 32]| {
+            XOnlyPublicKey::from_slice(b).map_err(|e| BitcoinL1Error::Script(e.to_string()))
+        };
+        Self::new(
+            key(&d.internal_key)?,
+            key(&d.recovery_key)?,
+            d.timelock_blocks,
+        )
     }
 
     pub fn script_pubkey(&self) -> ScriptBuf {

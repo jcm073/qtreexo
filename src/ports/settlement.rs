@@ -9,6 +9,17 @@ pub struct ObservedL1PegIn {
     pub origin: BitcoinL1Origin,
     pub amount_sats: u64,
     pub recipient_pk_hash: Hash256,
+    /// `script_pubkey` the deposit paid. Whether that vault accepted deposits at
+    /// `origin.l1_block_height` is a consensus rule decided by the node (`VaultSchedule`).
+    pub vault_script: Vec<u8>,
+}
+
+/// An L1 output proven to exist with the claimed value and QPI1 recipient.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedPegIn {
+    pub confirmations: u64,
+    /// `script_pubkey` the output paid (checked by the node against the vault schedule).
+    pub vault_script: Vec<u8>,
 }
 
 #[derive(Debug, Error)]
@@ -41,15 +52,17 @@ pub trait L1Settlement: Send + Sync {
     fn verify_pegin_confirmations(&self, origin: &BitcoinL1Origin) -> Result<u64, SettlementError>;
 
     /// Verifies that `origin` exists on Bitcoin L1 AND matches `expected_value` +
-    /// `expected_recipient_pk_hash`, returning its confirmation count.
+    /// `expected_recipient_pk_hash`, returning its confirmations and the script it paid.
     fn verify_pegin_output(
         &self,
         origin: &BitcoinL1Origin,
-        _expected_value: u64,
-        _expected_recipient_pk_hash: &Hash256,
-    ) -> Result<u64, SettlementError> {
-        self.verify_pegin_confirmations(origin)
-    }
+        expected_value: u64,
+        expected_recipient_pk_hash: &Hash256,
+    ) -> Result<VerifiedPegIn, SettlementError>;
+
+    /// Vault scripts whose deposits the observer must report (the node keeps this in sync
+    /// with the chain's vault schedule).
+    fn set_watched_vaults(&self, _scripts: Vec<Vec<u8>>) {}
 
     /// Returns the most recently anchored Bitcoin L1 transaction ID (all zeros if none).
     fn latest_anchor_txid(&self) -> Hash256 {

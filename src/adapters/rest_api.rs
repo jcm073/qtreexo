@@ -5,6 +5,7 @@ use crate::adapters::node_actor::{BalanceInfo, NodeError, NodeHandle, NodeStatus
 use crate::adapters::observability::{
     QtreexoMetrics, extract_http_context, prometheus_http_response,
 };
+use crate::adapters::vault_file::{VaultUpdateJson, VaultsJson};
 use crate::domain::crypto::{PqKem, PqKemPublicKey, PqKemSecretKey, PqSealedEnvelope};
 use crate::domain::l1::{L1AnchorRecord, PegOutBurnProof, PegOutReceipt};
 use crate::domain::model::{Block, Transaction};
@@ -339,6 +340,8 @@ pub fn build_router(state: RpcState) -> Router {
         .route("/l1/anchor", post(post_l1_anchor))
         .route("/committee", get(get_committee))
         .route("/committee/updates", post(post_committee_update))
+        .route("/vaults", get(get_vaults))
+        .route("/vaults/updates", post(post_vault_update))
         .layer(middleware::from_fn_with_state(
             guard_state,
             rest_observability_and_guard,
@@ -401,6 +404,49 @@ async fn post_committee_update(
         accepted,
         new_epoch,
     }))
+}
+
+/// Peg-In vaults: the deposit address now, every vault with its L1 window, any pooled update
+/// and what signers of a new update need (`vault_state_hash`, approving committee).
+async fn get_vaults(State(state): State<RpcState>) -> Result<Json<VaultsJson>, ApiError> {
+    let status = state.handle.status().await?;
+    let snap = state.handle.vaults().await?;
+    Ok(Json(VaultsJson::new(status.chain_id, &snap).map_err(
+        |e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    )?))
+}
+
+#[derive(Serialize)]
+struct SubmitVaultUpdateResponse {
+    /// `false` when the same update was already pooled.
+    accepted: bool,
+}
+
+/// Submits a fully signed vault update (proposal file) to this node's pool; the block
+/// builder includes it once no other vault change is pending or draining.
+async fn post_vault_update(
+    State(state): State<RpcState>,
+    Json(req): Json<VaultUpdateJson>,
+) -> Result<Json<SubmitVaultUpdateResponse>, ApiError> {
+    let proposal = req
+        .decode()
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let status = state.handle.status().await?;
+    if proposal.chain_id != status.chain_id {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "update chain_id does not match this node",
+        ));
+    }
+    let snap = state.handle.vaults().await?;
+    if proposal.vault_state_hash != snap.state_hash {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "update was signed for another vault state (see GET /vaults vault_state_hash)",
+        ));
+    }
+    let accepted = state.handle.submit_vault_update(proposal.update).await?;
+    Ok(Json(SubmitVaultUpdateResponse { accepted }))
 }
 
 async fn get_health(State(state): State<RpcState>) -> Result<Json<NodeStatus>, ApiError> {

@@ -1,5 +1,6 @@
 //! Network genesis: the single source of truth every node of one network must share
-//! (chain id, Bitcoin L1 network, genesis committee with PeerIds, Peg-In vaults).
+//! (chain id, Bitcoin L1 network, genesis committee with PeerIds, the first Peg-In vault and
+//! the rotation rules of committees and vaults).
 //!
 //! `genesis_hash` covers the canonical postcard encoding, not the file bytes, so formatting
 //! or key order of the JSON file never changes a network's identity.
@@ -8,24 +9,14 @@ use crate::domain::crypto::{Hash256, hash};
 use crate::domain::error::DomainError;
 use crate::domain::model::{CommitteeConfig, CommitteeEpoch, CommitteeMember};
 use crate::domain::rotation::RotationParams;
+use crate::domain::vault::{VaultDescriptor, VaultRotationParams, VaultSchedule};
 use serde::{Deserialize, Serialize};
 
-/// Maximum number of Peg-In vaults a genesis may declare. Vault rotation (`VaultUpdate`,
-/// with transition windows) comes later; until then a network has exactly one vault or none.
+/// A genesis declares at most the first Peg-In vault; later vaults come from `VaultUpdate`s.
 pub const MAX_GENESIS_VAULTS: usize = 1;
-
-/// Maximum length of a Bitcoin address string (bech32m P2TR/P2MR fit well within it).
-pub const MAX_VAULT_ADDRESS_LEN: usize = 128;
 
 /// Maximum length of the Bitcoin L1 network name (`mainnet|testnet|testnet4|signet|regtest`).
 pub const MAX_BTC_NETWORK_LEN: usize = 16;
-
-/// Bitcoin L1 Peg-In vault: deposits to this address mint L2 coins. Part of consensus, since
-/// every node checks a block's Peg-Ins against it.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GenesisVault {
-    pub address: String,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Genesis {
@@ -35,9 +26,12 @@ pub struct Genesis {
     /// chain id but different launch times are different networks).
     pub timestamp: u64,
     pub committee: Vec<CommitteeMember>,
-    pub vaults: Vec<GenesisVault>,
+    /// First Peg-In vault (at most one; empty: no Peg-Ins until a `VaultUpdate` adds one).
+    pub vaults: Vec<VaultDescriptor>,
     /// Committee rotation rules of this network (activation delay, optional change limit).
     pub rotation: RotationParams,
+    /// Vault replacement windows, in Bitcoin blocks.
+    pub vault_rotation: VaultRotationParams,
 }
 
 impl Genesis {
@@ -61,13 +55,10 @@ impl Genesis {
                 "at most one Peg-In vault is supported",
             ));
         }
-        if self
-            .vaults
-            .iter()
-            .any(|v| v.address.is_empty() || v.address.len() > MAX_VAULT_ADDRESS_LEN)
-        {
-            return Err(DomainError::InvalidGenesis("invalid vault address"));
+        for v in &self.vaults {
+            v.validate()?;
         }
+        self.vault_rotation.validate()?;
         Ok(())
     }
 
@@ -88,8 +79,13 @@ impl Genesis {
         CommitteeConfig::from_epoch(self.chain_id, self.committee_epoch()?)
     }
 
-    /// The vault in force (R1: the single genesis vault, if any).
-    pub fn vault_address(&self) -> Option<&str> {
-        self.vaults.first().map(|v| v.address.as_str())
+    /// The genesis vault, if any.
+    pub fn vault(&self) -> Option<VaultDescriptor> {
+        self.vaults.first().copied()
+    }
+
+    /// Vault schedule at block 0.
+    pub fn vault_schedule(&self) -> Result<VaultSchedule, DomainError> {
+        VaultSchedule::from_genesis(self.vault())
     }
 }

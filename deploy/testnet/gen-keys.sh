@@ -6,6 +6,7 @@
 #   keys/genesis.json     committee (ML-DSA keys + PeerIds), no vault  -> base testnet
 #                         (rotation.activation_delay = 16: committee changes activate fast)
 #   keys/genesis-l1.json  same committee + the regtest Peg-In vault     -> L1 overlay
+#                         (vault descriptor; a 2nd vault's keys for --vault-rotate)
 # The two are different networks (different genesis hashes), as they must be: a vault is
 # part of consensus.
 #
@@ -113,33 +114,53 @@ echo "bridge:      peer_id=$bridge_peer_id"
 
 # Bitcoin L1 regtest material for docker-compose.l1.yml (unused by the base testnet).
 # `l1-keygen` prints {"secret_key_hex","x_only_pubkey_hex","p2tr_address",...} on one line.
+# The Peg-In vault is a descriptor (internal key + Forced Exit recovery key); a second one
+# is generated for `smoke-l1.sh --vault-rotate` (on-chain vault replacement).
 json_field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" <<<"$2"; }
 anchor="$(run l1-keygen --btc-network regtest)"
-vault="$(run l1-keygen --btc-network regtest)"
-for f in secret_key_hex x_only_pubkey_hex p2tr_address; do
-  if [[ -z "$(json_field "$f" "$anchor")" || -z "$(json_field "$f" "$vault")" ]]; then
-    echo "error: could not parse l1-keygen output ($f)" >&2
-    exit 1
-  fi
+v1i="$(run l1-keygen --btc-network regtest)"
+v1r="$(run l1-keygen --btc-network regtest)"
+v2i="$(run l1-keygen --btc-network regtest)"
+v2r="$(run l1-keygen --btc-network regtest)"
+for k in "$anchor" "$v1i" "$v1r" "$v2i" "$v2r"; do
+  for f in secret_key_hex x_only_pubkey_hex p2tr_address; do
+    if [[ -z "$(json_field "$f" "$k")" ]]; then
+      echo "error: could not parse l1-keygen output ($f)" >&2
+      exit 1
+    fi
+  done
 done
 {
   echo "L1_ANCHOR_SK=$(json_field secret_key_hex "$anchor")"
   echo "L1_ANCHOR_XONLY=$(json_field x_only_pubkey_hex "$anchor")"
   echo "L1_ANCHOR_ADDRESS=$(json_field p2tr_address "$anchor")"
-  echo "L1_VAULT_SK=$(json_field secret_key_hex "$vault")"
-  echo "L1_VAULT_ADDRESS=$(json_field p2tr_address "$vault")"
+  echo "L1_VAULT_INTERNAL_SK=$(json_field secret_key_hex "$v1i")"
+  echo "L1_VAULT_INTERNAL_XONLY=$(json_field x_only_pubkey_hex "$v1i")"
+  echo "L1_VAULT_RECOVERY_SK=$(json_field secret_key_hex "$v1r")"
+  echo "L1_VAULT_RECOVERY_XONLY=$(json_field x_only_pubkey_hex "$v1r")"
+  echo "L1_VAULT2_INTERNAL_SK=$(json_field secret_key_hex "$v2i")"
+  echo "L1_VAULT2_INTERNAL_XONLY=$(json_field x_only_pubkey_hex "$v2i")"
+  echo "L1_VAULT2_RECOVERY_SK=$(json_field secret_key_hex "$v2r")"
+  echo "L1_VAULT2_RECOVERY_XONLY=$(json_field x_only_pubkey_hex "$v2r")"
 } >> "$ENV_FILE.tmp"
 echo "l1 anchor: $(json_field p2tr_address "$anchor")"
-echo "l1 vault:  $(json_field p2tr_address "$vault")"
 
 # Network genesis: the committee (validator index = position in this list) and, for the L1
-# overlay, the Peg-In vault. Nodes refuse a database created under another genesis.
+# overlay, the first Peg-In vault (descriptor; the address is derived and written to the
+# file). Short vault windows (in L1 blocks) keep `smoke-l1.sh --vault-rotate` fast.
+# Nodes refuse a database created under another genesis.
+VAULT_GRACE_L1_BLOCKS="${VAULT_GRACE_L1_BLOCKS:-24}"
 rm -f "$KEYS/genesis.json" "$KEYS/genesis-l1.json"
 run --chain-id "$CHAIN_ID" genesis init --btc-network regtest --timestamp "$GENESIS_TS" \
   --activation-delay "$ACTIVATION_DELAY" "${members[@]}" --out "$KEY_DIR/genesis.json"
 run --chain-id "$CHAIN_ID" genesis init --btc-network regtest --timestamp "$GENESIS_TS" \
-  --activation-delay "$ACTIVATION_DELAY" "${members[@]}" --vault-address "$(json_field p2tr_address "$vault")" \
+  --activation-delay "$ACTIVATION_DELAY" "${members[@]}" \
+  --vault-internal-key "$(json_field x_only_pubkey_hex "$v1i")" \
+  --vault-recovery-key "$(json_field x_only_pubkey_hex "$v1r")" \
+  --vault-grace-l1-blocks "$VAULT_GRACE_L1_BLOCKS" \
+  --vault-emergency-delay-l1-blocks "$VAULT_GRACE_L1_BLOCKS" \
   --out "$KEY_DIR/genesis-l1.json"
+echo "l1 vault:  $(sed -n 's/.*"address": "\([^"]*\)".*/\1/p' "$KEYS/genesis-l1.json")"
 # Not secret, but the keys directory is private (umask 077); containers run as this user.
 chmod 0644 "$KEYS/genesis.json" "$KEYS/genesis-l1.json"
 

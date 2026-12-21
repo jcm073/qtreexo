@@ -28,9 +28,13 @@ use crate::domain::rotation::{
     PeerSignatureVerifier, RotationParams, validate_included_update, verify_update_authorization,
 };
 use crate::domain::state::StumpValidator;
+use crate::domain::vault::{
+    VaultDescriptor, VaultEpoch, VaultRotationParams, VaultSchedule, VaultUpdate, VaultWindow,
+    validate_included_vault_update, verify_vault_update_authorization,
+};
 use crate::domain::wallet::build_signed_transfer;
 use crate::ports::proof_provider::{ProofService, ProofServiceError};
-use crate::ports::settlement::{L1Settlement, SettlementError};
+use crate::ports::settlement::{L1Settlement, ObservedL1PegIn, SettlementError};
 use crate::ports::storage::{
     AtomicBlockCommit, FOREST_CHECKPOINT_INTERVAL, RepositoryError, StateRepository,
 };
@@ -42,7 +46,7 @@ use rustreexo::node_hash::BitcoinNodeHash;
 use rustreexo::proof::Proof;
 use rustreexo::stump::Stump;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,6 +108,12 @@ pub struct NodeConfig {
     pub genesis_hash: Option<Hash256>,
     /// Committee rotation rules of the network (from the genesis).
     pub rotation: RotationParams,
+    /// First Peg-In vault (from the genesis); `None`: no Peg-Ins until a `VaultUpdate`.
+    pub vault: Option<VaultDescriptor>,
+    /// Vault replacement windows of the network (from the genesis).
+    pub vault_rotation: VaultRotationParams,
+    /// Bitcoin network of the vaults (for addresses served by the API).
+    pub btc_network: crate::adapters::bitcoin_taproot::BitcoinNetwork,
     /// Verifies the libp2p half of committee possession proofs.
     pub peer_verifier: Arc<dyn PeerSignatureVerifier>,
     pub mempool_config: MempoolConfig,
@@ -122,6 +132,9 @@ impl NodeConfig {
             committee: None,
             genesis_hash: None,
             rotation: RotationParams::default(),
+            vault: None,
+            vault_rotation: VaultRotationParams::default(),
+            btc_network: Default::default(),
             peer_verifier: Arc::new(Libp2pPeerVerifier),
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
@@ -139,6 +152,9 @@ impl NodeConfig {
             committee: None,
             genesis_hash: None,
             rotation: RotationParams::default(),
+            vault: None,
+            vault_rotation: VaultRotationParams::default(),
+            btc_network: Default::default(),
             peer_verifier: Arc::new(Libp2pPeerVerifier),
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
@@ -153,6 +169,27 @@ impl NodeConfig {
         self.chain_id = chain_id;
         self
     }
+}
+
+/// The chain's Peg-In vaults as seen at the local tip (`GET /vaults`).
+#[derive(Clone, Debug)]
+pub struct VaultsSnapshot {
+    /// Every vault with its accepting window in L1 heights, oldest first.
+    pub windows: Vec<VaultWindow>,
+    /// The vault a depositor should pay now (newest one accepting at the next L1 height).
+    pub deposit_vault: Option<VaultWindow>,
+    /// A replacement is pending or draining: no other one can be included yet.
+    pub busy: bool,
+    /// What a new vault update must be signed for (`vault_state_hash`).
+    pub state_hash: Hash256,
+    pub tip_height: u64,
+    /// L1 height anchored by the tip.
+    pub l1_anchor_height: u64,
+    pub params: VaultRotationParams,
+    /// Committee whose quorum approves an update included in the next block.
+    pub approving_committee_hash: Hash256,
+    pub pending_update: Option<VaultUpdate>,
+    pub btc_network: crate::adapters::bitcoin_taproot::BitcoinNetwork,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -338,6 +375,13 @@ enum NodeCommand {
     GetPendingCommitteeUpdate {
         reply: oneshot::Sender<Option<CommitteeUpdate>>,
     },
+    SubmitVaultUpdate {
+        update: Box<VaultUpdate>,
+        reply: oneshot::Sender<Result<bool, NodeError>>,
+    },
+    GetVaults {
+        reply: oneshot::Sender<VaultsSnapshot>,
+    },
     MissingMaturedPegins {
         package: BlockPackage,
         reply: oneshot::Sender<Option<Vec<BitcoinL1Origin>>>,
@@ -408,6 +452,8 @@ impl NodeCommand {
             Self::SubmitCommitteeUpdate { .. } => "submit_committee_update",
             Self::GetCommitteeSchedule { .. } => "get_committee_schedule",
             Self::GetPendingCommitteeUpdate { .. } => "get_pending_committee_update",
+            Self::SubmitVaultUpdate { .. } => "submit_vault_update",
+            Self::GetVaults { .. } => "get_vaults",
             Self::MissingMaturedPegins { .. } => "missing_matured_pegins",
             Self::CommitBftBlock { .. } => "commit_bft_block",
             Self::RollbackTip { .. } => "rollback_tip",
@@ -810,6 +856,25 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::ActorClosed)
     }
 
+    /// Validates a fully signed vault update against the current vaults and committee and adds
+    /// it to the pool; `Ok(true)` when it is new.
+    pub async fn submit_vault_update(&self, update: VaultUpdate) -> Result<bool, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::SubmitVaultUpdate {
+            update: Box::new(update),
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    /// The chain's Peg-In vaults, the pooled update and what signers need to build one.
+    pub async fn vaults(&self) -> Result<VaultsSnapshot, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::GetVaults { reply }).await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)
+    }
+
     pub async fn rollback_tip(&self) -> Result<UndoData, NodeError> {
         let (reply, rx) = oneshot::channel();
         self.send_cmd(NodeCommand::RollbackTip { reply }).await?;
@@ -1182,6 +1247,15 @@ struct NodeActor {
     peer_verifier: Arc<dyn PeerSignatureVerifier>,
     /// Approved committee update waiting for inclusion (at most one).
     pending_update: Option<CommitteeUpdate>,
+    vaults: VaultSchedule,
+    vault_rotation: VaultRotationParams,
+    btc_network: crate::adapters::bitcoin_taproot::BitcoinNetwork,
+    /// Signed vault update waiting for inclusion (at most one).
+    pending_vault_update: Option<VaultUpdate>,
+    /// Vault scripts last handed to the L1 observer.
+    watched_vault_scripts: Vec<Vec<u8>>,
+    /// Deposits already reported as paying a vault closed at their height (alert once).
+    alerted_vault_deposits: std::cell::RefCell<HashSet<(Hash256, u32)>>,
     mempool: Mempool,
     bridge: Option<BridgeService>,
     zk_tree: Option<Poseidon2UtxoTree>,
@@ -1404,6 +1478,13 @@ impl NodeActor {
             }
             NodeCommand::GetPendingCommitteeUpdate { reply } => {
                 let _ = reply.send(self.pending_update.clone());
+            }
+            NodeCommand::SubmitVaultUpdate { update, reply } => {
+                let res = self.submit_vault_update(*update);
+                let _ = reply.send(res);
+            }
+            NodeCommand::GetVaults { reply } => {
+                let _ = reply.send(self.vaults_snapshot());
             }
             NodeCommand::MissingMaturedPegins { package, reply } => {
                 let res = self.missing_matured_pegins(&package.block);
@@ -1979,11 +2060,20 @@ impl NodeActor {
             if tx.is_pegin() {
                 for out in &tx.body.outputs {
                     if let Some(ref origin) = out.origin_l1 {
-                        self.l1_settlement.verify_pegin_output(
+                        let verified = self.l1_settlement.verify_pegin_output(
                             origin,
                             out.value,
                             &out.recipient_pk_hash,
                         )?;
+                        if !self
+                            .vaults
+                            .accepts(&verified.vault_script, origin.l1_block_height)
+                        {
+                            return Err(DomainError::PegInVaultNotAccepted {
+                                l1_height: origin.l1_block_height,
+                            }
+                            .into());
+                        }
                     }
                 }
             }
@@ -2018,6 +2108,7 @@ impl NodeActor {
         self.verify_block_pegin_outputs(&package.block)?;
         let current_l1_height = self.observed_l1_height_for(package.block.header.l1_anchor_height);
         let scheduled = self.check_committee_update(&package.block)?;
+        let new_vault = self.check_vault_update(&package.block)?;
 
         // 100% pure stateless validation with parallel rayon ML-DSA-65 verification!
         let transition = StumpValidator::validate_block_stateless(
@@ -2044,6 +2135,7 @@ impl NodeActor {
             forest_checkpoint_bytes: None,
             pegout_receipts: &transition.pegout_receipts,
             new_committee_epoch: scheduled.as_ref().map(|c| c.epoch()),
+            new_vault_epoch: new_vault.as_ref(),
         };
         self.store.commit_block_atomic(&commit)?;
         if let Some(next) = scheduled {
@@ -2099,9 +2191,26 @@ impl NodeActor {
             }
         }
 
+        if let Some(epoch) = new_vault {
+            tracing::warn!(
+                seq = epoch.seq,
+                start_l1 = epoch.start_l1,
+                previous_vault_closes_at_l1 = epoch.predecessor_close_l1,
+                emergency = package
+                    .block
+                    .vault_update
+                    .as_ref()
+                    .is_some_and(|u| u.kind == crate::domain::vault::VaultUpdateKind::Emergency),
+                "Peg-In vault replacement included"
+            );
+            self.vaults.push(epoch)?;
+        }
+
         self.stump = transition.new_stump;
         self.tip = transition.new_tip;
         self.prune_pending_update();
+        self.prune_pending_vault_update();
+        self.sync_watched_vaults();
         self.block_hash_index
             .insert(self.tip.tip_hash, self.tip.height);
 
@@ -2223,7 +2332,149 @@ impl NodeActor {
         let mut package =
             self.build_candidate_package_inner(reward_to, extra_txs, anchor_txid, max_txs)?;
         self.attach_committee_update(&mut package.block)?;
+        self.attach_vault_update(&mut package.block)?;
         Ok(package)
+    }
+
+    /// Includes the pooled vault update when it is valid in this block (no other change
+    /// pending or draining at the block's L1 anchor, not expired).
+    fn attach_vault_update(&self, block: &mut Block) -> Result<(), NodeError> {
+        let Some(update) = &self.pending_vault_update else {
+            return Ok(());
+        };
+        let height = block.header.height;
+        if let Err(e) = validate_included_vault_update(
+            update,
+            &self.vaults,
+            self.schedule.at(height),
+            &self.vault_rotation,
+            self.chain_id,
+            height,
+            block.header.l1_anchor_height,
+        ) {
+            tracing::debug!(height, error = %e, "pooled vault update not includable here");
+            return Ok(());
+        }
+        block.header.vault_update_hash = update.hash()?;
+        block.vault_update = Some(Box::new(update.clone()));
+        Ok(())
+    }
+
+    /// Rules of the block's vault update (if any); returns the vault epoch it creates.
+    fn check_vault_update(&self, block: &Block) -> Result<Option<VaultEpoch>, NodeError> {
+        let Some(update) = &block.vault_update else {
+            return Ok(None);
+        };
+        Ok(Some(validate_included_vault_update(
+            update,
+            &self.vaults,
+            self.schedule.at(block.header.height),
+            &self.vault_rotation,
+            self.chain_id,
+            block.header.height,
+            block.header.l1_anchor_height,
+        )?))
+    }
+
+    /// Pool admission: fully signed for the current vault state and the committee of the
+    /// next block. A change still pending or draining is fine: the update waits for it.
+    fn submit_vault_update(&mut self, update: VaultUpdate) -> Result<bool, NodeError> {
+        if let Some(existing) = &self.pending_vault_update
+            && existing.hash()? == update.hash()?
+        {
+            return Ok(false);
+        }
+        let next = self.tip.height.saturating_add(1);
+        if next > update.valid_until_height {
+            return Err(DomainError::InvalidVaultUpdate("vault update expired").into());
+        }
+        verify_vault_update_authorization(
+            &update,
+            &self.vaults,
+            self.current_committee(),
+            self.chain_id,
+        )?;
+        tracing::info!(
+            kind = ?update.kind,
+            valid_until_height = update.valid_until_height,
+            "vault update accepted into the pool"
+        );
+        self.pending_vault_update = Some(update);
+        Ok(true)
+    }
+
+    /// Drops the pooled vault update once it can no longer be included (expired, or the vault
+    /// state it was signed for changed).
+    fn prune_pending_vault_update(&mut self) {
+        let next = self.tip.height.saturating_add(1);
+        let stale = self.pending_vault_update.as_ref().is_some_and(|u| {
+            next > u.valid_until_height
+                || verify_vault_update_authorization(
+                    u,
+                    &self.vaults,
+                    self.schedule.at(next),
+                    self.chain_id,
+                )
+                .is_err()
+        });
+        if stale {
+            self.pending_vault_update = None;
+        }
+    }
+
+    /// Hands the L1 observer the vault scripts whose deposits can still be minted.
+    fn sync_watched_vaults(&mut self) {
+        let scripts = self.vaults.watched_scripts(self.tip.l1_anchor_height);
+        if scripts != self.watched_vault_scripts {
+            self.l1_settlement.set_watched_vaults(scripts.clone());
+            self.watched_vault_scripts = scripts;
+        }
+    }
+
+    /// Keeps only deposits to a vault accepting them at their L1 height; others are reported
+    /// once (metric + warning) and never minted.
+    fn retain_accepted_pegins(&self, pegins: &mut Vec<ObservedL1PegIn>) {
+        let vaults = &self.vaults;
+        let mut rejected = Vec::new();
+        pegins.retain(|p| {
+            let ok = vaults.accepts(&p.vault_script, p.origin.l1_block_height);
+            if !ok {
+                rejected.push(p.origin.clone());
+            }
+            ok
+        });
+        let mut alerted = self.alerted_vault_deposits.borrow_mut();
+        for origin in rejected {
+            if alerted.len() >= 10_000 {
+                alerted.clear();
+            }
+            if alerted.insert((origin.l1_txid, origin.l1_vout)) {
+                self.metrics.record_pegin_expired_vault();
+                tracing::warn!(
+                    l1_txid = %hex::encode(origin.l1_txid),
+                    l1_vout = origin.l1_vout,
+                    l1_height = origin.l1_block_height,
+                    "deposit to a vault closed at its L1 height: not minted (refund off-node)"
+                );
+            }
+        }
+    }
+
+    fn vaults_snapshot(&self) -> VaultsSnapshot {
+        let next = self.tip.height.saturating_add(1);
+        let l1 = self.tip.l1_anchor_height;
+        VaultsSnapshot {
+            windows: self.vaults.windows(),
+            deposit_vault: self.vaults.deposit_vault_at(l1.saturating_add(1)),
+            busy: self.vaults.is_busy(l1),
+            state_hash: self.vaults.state_hash(self.chain_id),
+            tip_height: self.tip.height,
+            l1_anchor_height: l1,
+            params: self.vault_rotation,
+            approving_committee_hash: self.schedule.at(next).committee_hash,
+            pending_update: self.pending_vault_update.clone(),
+            btc_network: self.btc_network,
+        }
     }
 
     /// Includes the pooled committee update when it is valid at this height (no change
@@ -2351,9 +2602,10 @@ impl NodeActor {
                 } else {
                     self.tip.l1_anchor_height
                 };
-                let matured = self
+                let mut matured = self
                     .l1_settlement
                     .fetch_matured_pegins(prev_anchor, current_l1_height)?;
+                self.retain_accepted_pegins(&mut matured);
                 for chunk in matured.chunks(MAX_OUTPUTS_PER_TX) {
                     let pegin_outputs: Vec<TxOut> = chunk
                         .iter()
@@ -2468,9 +2720,14 @@ impl NodeActor {
         } else {
             self.tip.l1_anchor_height
         };
-        let expected = self
+        let mut expected = self
             .l1_settlement
             .cached_matured_pegins(prev_anchor, block.header.l1_anchor_height)?;
+        // Deposits to a vault closed at their height are not owed to anyone on L2.
+        expected.retain(|p| {
+            self.vaults
+                .accepts(&p.vault_script, p.origin.l1_block_height)
+        });
         let minted: std::collections::HashSet<(Hash256, u32)> = block
             .transactions
             .iter()
@@ -2506,6 +2763,7 @@ impl NodeActor {
             .into());
         }
         self.check_committee_update(&package.block)?;
+        self.check_vault_update(&package.block)?;
         let _ = StumpValidator::validate_block_stateless(
             &self.stump,
             &self.tip,
@@ -2570,6 +2828,17 @@ impl NodeActor {
                 .events
                 .send(NodeEvent::CommitteeChanged(self.schedule.clone()));
         }
+
+        let reloaded_vaults = VaultSchedule::from_epochs(self.store.load_vault_epochs()?)?;
+        if reloaded_vaults != self.vaults {
+            tracing::warn!(
+                height = rolled_back_height,
+                "rolled back a block that replaced the Peg-In vault"
+            );
+            self.vaults = reloaded_vaults;
+        }
+        self.prune_pending_vault_update();
+        self.sync_watched_vaults();
 
         if self.mode == NodeMode::Bridge {
             self.bridge = Some(recover_bridge_at_height(
@@ -2875,6 +3144,24 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     (None, None) => CommitteeSchedule::new(CommitteeConfig::open_test()),
                 };
 
+                let stored_vaults = store.load_vault_epochs()?;
+                let vaults = if stored_vaults.is_empty() {
+                    let s = VaultSchedule::from_genesis(config.vault)?;
+                    if let Some(e) = s.latest() {
+                        store.save_vault_epoch(e)?;
+                    }
+                    s
+                } else {
+                    let s = VaultSchedule::from_epochs(stored_vaults)?;
+                    let genesis_vault = s.epochs().first().filter(|e| e.inclusion_height == 0);
+                    if genesis_vault.map(|e| e.descriptor) != config.vault {
+                        return Err(NodeError::GenesisMismatch(
+                            "database vault history starts with another genesis vault".into(),
+                        ));
+                    }
+                    s
+                };
+
                 let bridge = match config.mode {
                     NodeMode::Bridge => Some(recover_bridge_at_height(&store, tip.height, &stump)?),
                     NodeMode::Validator => None,
@@ -2901,6 +3188,12 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     rotation: config.rotation,
                     peer_verifier: config.peer_verifier,
                     pending_update: None,
+                    vaults,
+                    vault_rotation: config.vault_rotation,
+                    btc_network: config.btc_network,
+                    pending_vault_update: None,
+                    watched_vault_scripts: Vec::new(),
+                    alerted_vault_deposits: std::cell::RefCell::new(HashSet::new()),
                     mempool: Mempool::new(config.mempool_config),
                     bridge,
                     zk_tree,
@@ -2916,6 +3209,7 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
             match init_res {
                 Ok(mut actor) => {
                     actor.refresh_chain_gauges();
+                    actor.sync_watched_vaults();
                     let _ = init_tx.send(Ok(()));
                     let mut shutdown_reply = None;
                     while let Some(traced) = cmd_rx.blocking_recv() {

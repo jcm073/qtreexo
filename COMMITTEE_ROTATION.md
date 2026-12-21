@@ -1,6 +1,6 @@
 # Rotação do Comitê BFT On-Chain — Desenho
 
-Status: **proposta de desenho, sem código**, revisada quanto a segurança e performance (§14). Corresponde ao item "Rotação do comitê BFT on-chain" da Etapa 7 do [ROADMAP](ROADMAP.MD). As decisões em aberto estão na §13.
+Status: **R0–R5 implementadas** (§14.4–§14.8); R6 pendente. Revisada quanto a segurança e performance (§14). Corresponde ao item "Rotação do comitê BFT on-chain" da Etapa 7 do [ROADMAP](ROADMAP.MD). As decisões em aberto estão na §13.
 
 ## 1. Estado atual
 
@@ -202,23 +202,164 @@ Com isso o `PeerId` entra no `CommitteeMember` (§3): sem ele, a allowlist dos v
 
 ## 10. Custódia L1 (o cofre de Peg-In)
 
-Como está hoje: endereço de cofre configurado, chave secp256k1 fora do nó, pagamentos de Peg-Out feitos fora do nó. Trocar o comitê da L2 não move nada na L1.
+Como está hoje: o cofre vem da gênese (`vaults[0].address`, no máximo um), a chave secp256k1 fica fora do nó e os pagamentos de Peg-Out são feitos fora do nó. Trocar o comitê da L2 não move nada na L1.
 
-**O endereço do cofre já afeta o consenso hoje:** cada nó confere os Peg-Ins de um bloco contra o próprio `--l1-vault-address` (`verify_block_pegin_outputs` → `verify_pegin_output` → `scan_vault_pegins`). Dois nós com cofres diferentes discordam sobre a validade do mesmo bloco. Qualquer troca de cofre precisa, portanto, ser **on-chain** e não uma flag por nó.
+**O endereço do cofre afeta o consenso:** cada nó confere os Peg-Ins de um bloco contra o cofre (`verify_block_pegin_outputs` → `verify_pegin_output` → `fetch_and_inspect_pegin`, que exige `scriptpubkey == vault_script`). Qualquer troca de cofre precisa, portanto, ser **on-chain**, determinista e igual para todos os nós.
 
-**Opção A (recomendada agora): custódia separada, cofres registrados na cadeia**
-- A lista de cofres vai para a gênese e para um `VaultUpdate` com o mesmo mecanismo de aprovações (§5.2): `endereço, altura_inicial, altura_final`. O observador de Peg-In reconhece depósitos no cofre antigo durante uma janela de transição e depois só no novo; `--l1-vault-address` deixa de ser fonte de verdade.
-- Depósitos que chegam ao cofre antigo depois da janela ficam sob a chave antiga: é preciso um procedimento de devolução documentado, e o nó emite um alerta.
-- A migração de fundos (transação que move os UTXOs do cofre antigo para o novo) continua sendo um procedimento dos detentores da chave L1, agora documentado e com suporte do nó:
-  - listagem dos UTXOs a migrar;
-  - aviso se chegar depósito no cofre antigo fora da janela.
-- O Forced Exit continua funcionando: cada cofre tem seu próprio script de saída por timelock.
+Decisão D4: **opção A** (custódia separada, cofres registrados na cadeia) agora; **opção B** (custódia por limiar amarrada ao comitê, FROST/MuSig2) fica como item futuro (§10.9).
 
-**Opção B (futuro): custódia por limiar amarrada ao comitê**
+### 10.1 O que a R5 entrega e o que fica fora
+
+Entrega:
+- cofres descritos na cadeia (gênese + `VaultUpdate`), com o endereço **derivado** e não digitado;
+- a validade de cada Peg-In decidida pelo cronograma de cofres na altura L1 do depósito;
+- dois caminhos de aprovação, normal e de emergência;
+- superfície de operação: API, CLI, métrica e alerta.
+
+Fica fora, de propósito:
+- **migração de fundos pelo nó.** Mover os UTXOs do cofre antigo para o novo é uma transação L1 assinada por quem tem a chave antiga. O nó não guarda essa chave e não deve guardar. O procedimento é documentado, e o nó só informa o que existe no cofre antigo (§10.7);
+- **veto pela chave do cofre atual.** Foi descartado: o mesmo quorum que aprova a troca poderia censurar a transação de veto, então ele não protege contra o comitê e ainda adiciona um caminho de travamento.
+
+### 10.2 Descritor de cofre
+
+```text
+VaultDescriptor {
+    internal_key:    [u8; 32],  // x-only, caminho cooperativo (key path)
+    recovery_key:    [u8; 32],  // x-only, folha de saída por timelock
+    timelock_blocks: u16,       // CSV da folha de saída (Forced Exit)
+}
+```
+
+- O endereço é `P2TR(internal_key, merkle_root(<timelock_blocks> OP_CSV OP_DROP <recovery_key> OP_CHECKSIG))` na rede `btc_network` da gênese, o mesmo cálculo de `TaprootVault` (`bitcoin_taproot.rs`). Todo nó deriva o `script_pubkey` do descritor; ninguém confere um endereço digitado.
+- Com isso um erro de digitação no endereço deixa de existir, e o script de saída (Forced Exit) do cofre fica auditável na própria cadeia.
+- Limites: as duas chaves precisam ser pontos válidos e diferentes; `timelock_blocks` entre 144 e 65.535 (o máximo do CSV em blocos).
+- `vault_id = H("qtreexo/vault-descriptor" || chain_id || descritor)`.
+
+**Gênese (formato muda, cadeia nova):** `vaults` passa a ser uma lista de descritores. A lista continua com no máximo um item; cofre vazio continua permitido (rede sem Peg-In). O `genesis init` recebe o descritor gerado pelo `l1-keygen` em vez de `--vault-address`.
+
+Parâmetros novos no `genesis.json`, cobertos pelo `genesis_hash` como a seção `rotation`:
+
+```json
+"vault_rotation": {
+  "grace_l1_blocks": 144,
+  "emergency_delay_l1_blocks": 1008
+}
+```
+
+| Parâmetro | Padrão | Limites | Para que serve |
+|---|---|---|---|
+| `grace_l1_blocks` | 144 (cerca de 1 dia) | 6 a 4.032 (6 só em regtest) | janela em que o cofre antigo ainda vale |
+| `emergency_delay_l1_blocks` | 1.008 (cerca de 1 semana) | ≥ `grace_l1_blocks`, ≤ 52.560 | atraso antes do cofre novo valer no caminho de emergência |
+
+### 10.3 O `VaultUpdate`
+
+Fica no bloco, ao lado do `committee_update`, com compromisso próprio no cabeçalho:
+
+```text
+BlockHeader { ..., committee_update_hash, vault_update_hash, ... }   // zero quando não há update
+
+VaultUpdate {
+    kind:               Normal | Emergency,
+    new_vault:          VaultDescriptor,
+    valid_until_height: u64,                // altura L2 máxima para inclusão
+    approvals:          Vec<ValidatorVote>,  // exatamente o quorum do comitê da altura de inclusão (D1)
+    current_vault_sig:  Option<[u8; 64]>,    // BIP-340 da internal_key do cofre vigente (só Normal)
+    new_internal_pop:   [u8; 64],            // BIP-340 da nova internal_key
+    new_recovery_pop:   [u8; 64],            // BIP-340 da nova recovery_key
+}
+```
+
+Digests, todos escopados pelo `chain_id` (como em §14.6):
+
+| Digest | Conteúdo | Assinado por |
+|---|---|---|
+| `vault-update-body` | chain, `kind`, `new_vault`, `valid_until_height`, `vault_set_hash` atual | base dos demais |
+| `vault-approval` | chain, `parent_committee_hash`, corpo | quorum do comitê (ML-DSA, chave de consenso) |
+| `vault-current-consent` | chain, `vault_id` vigente, corpo | `internal_key` do cofre vigente (BIP-340) |
+| `vault-possession` | chain, `vault_id` novo, papel (`internal`/`recovery`) | cada chave nova (BIP-340) |
+
+O `vault_set_hash` amarra o update ao estado atual dos cofres: uma aprovação antiga não pode ser reaproveitada depois que outra troca aconteceu.
+
+**Por que um campo separado no cabeçalho, e não um `governance_update_hash` genérico:** cada compromisso continua com um significado só, a prova de Peg-Out (R4) não precisa carregar o update de cofre, e um bloco pode carregar as duas mudanças sem ambiguidade. O custo é 32 bytes por cabeçalho (D10).
+
+### 10.4 Caminhos de aprovação
+
+| | Normal | Emergência |
+|---|---|---|
+| Quando usar | troca planejada, a chave do cofre atual está disponível | chave do cofre atual perdida ou comprometida |
+| Quorum do comitê | sim | sim |
+| Assinatura da chave do cofre atual | **sim** | não |
+| Posse das chaves novas | sim | sim |
+| Cofre novo passa a valer | logo depois da âncora L1 do bloco de inclusão | `emergency_delay_l1_blocks` depois |
+| Cofre antigo deixa de valer | depois de `grace_l1_blocks` | depois de `grace_l1_blocks` |
+
+- **Normal:** o comitê sozinho não troca o cofre. É preciso também a concordância de quem guarda os fundos, o que fecha o caminho "comitê comprometido redireciona os depósitos novos para uma chave sua".
+- **Emergência:** existe para a rede não ficar presa a um cofre cuja chave sumiu. O atraso longo e público (`GET /vaults`, alerta nos nós, aviso nas carteiras) dá tempo para usuários e operadores reagirem a uma troca hostil antes que qualquer depósito vá para o cofre novo.
+- O cofre antigo **fecha** depois da janela também na emergência. Se a chave foi comprometida, continuar aceitando depósitos nele seria cunhar L2 contra fundos que um terceiro pode levar. Isso cria um intervalo sem nenhum cofre válido (de `A + grace` até `A + emergency_delay`), em que Peg-Ins ficam suspensos (D11).
+- **Primeiro cofre** de uma rede criada sem cofre: caminho Normal sem `current_vault_sig` (não há cofre atual); o cofre vale a partir da âncora do bloco de inclusão.
+
+### 10.5 Janelas em altura L1
+
+As janelas são medidas na altura do **Bitcoin**, não da L2, porque é ela que decide se um depósito já existia: um depósito com 6 confirmações pode ser cunhado vários blocos L2 depois.
+
+Seja `A = header.l1_anchor_height` do bloco que inclui o update (o campo é monotônico e já é regra de consenso). O cronograma (`VaultSchedule`) passa a ter, por cofre, um intervalo `[início, fim)` em altura L1:
+
+```text
+Normal:      novo   = [A + 1, ∞)                 antigo = [início_antigo, A + 1 + grace)
+Emergência:  novo   = [A + 1 + emergency_delay, ∞)  antigo = [início_antigo, A + 1 + grace)
+```
+
+Um Peg-In é válido se o `script_pubkey` da saída é o de um cofre cujo intervalo contém `origin.l1_block_height` (a altura do bloco L1 do depósito). Continuam valendo `MIN_L1_CONFIRMATIONS` e a janela de maturação `pegin_in_window`; a R5 só troca "o cofre" por "o cofre vigente na altura do depósito".
+
+Propriedades:
+- **Determinista:** `A` e os parâmetros estão na cadeia; nenhum nó consulta configuração local.
+- **Sem corrida com depósitos em trânsito:** um depósito no cofre antigo feito até `A + grace` é cunhado quando amadurecer, mesmo que isso ocorra depois do fim da janela.
+- **No máximo dois cofres valem ao mesmo tempo.** Regra de inclusão: um `VaultUpdate` só entra se nenhum outro estiver pendente (cofre novo ainda não começou) ou drenando (cofre antigo ainda dentro da janela), comparando com a âncora do bloco candidato.
+- **Reorg da L2:** o cronograma é derivado dos blocos, então desfazer o bloco de inclusão desfaz a troca (mesma tabela e rollback das épocas de comitê).
+
+### 10.6 Regras de validade (checadas por todos os nós)
+
+1. `vault_update_hash` do cabeçalho igual ao hash do `VaultUpdate` (ou zero sem update).
+2. Altura do bloco ≤ `valid_until_height`.
+3. Aprovações: exatamente o quorum do comitê vigente na altura, índices distintos e crescentes, assinaturas válidas (as mesmas regras de `verify_update_authorization`).
+4. `Normal` com cofre vigente: `current_vault_sig` válida pela `internal_key` vigente. `Emergency`: o campo precisa estar vazio. Rede sem cofre: só `Normal`, sem assinatura.
+5. Provas de posse das duas chaves novas válidas.
+6. Descritor dentro dos limites (§10.2) e diferente do vigente.
+7. Nenhuma troca pendente ou drenando (§10.5).
+
+### 10.7 Superfície do nó e do operador
+
+- `GET /vaults`: cofre de depósito atual (endereço e descritor), troca pendente (tipo, início em altura L1, blocos L1 restantes) e cofre drenando (fim da janela). Carteiras e o comando `peg-in` passam a ler o endereço daqui ou da gênese mais o cronograma, nunca de flag.
+- `POST /vaults/updates`: envia um update completo ao pool do nó. Diferente do update de comitê, **não há gossip**: o update vai ao Bridge, que monta os blocos (os validadores *stateless* pedem o candidato a ele) e é o único que observa os depósitos L1.
+- CLI `qtreexo vault`:
+  - `propose --descriptor <arquivo> [--emergency]` monta o corpo;
+  - `pop` assina as provas de posse com as chaves novas;
+  - `sign-current` assina a concordância com a chave do cofre atual;
+  - `approve` assina com a chave de consenso de um validador;
+  - `submit` junta tudo e envia;
+  - `show` e `status` leem `/vaults`.
+- Observador de Peg-In: depósito com QPI1 em cofre fora da janela gera métrica (`qtreexo_l1_pegin_expired_vault_total`) e alerta no log; não é cunhado.
+- Procedimento documentado (fora do nó) para os detentores da chave antiga: varrer o cofre antigo para o novo depois do fim da janela e devolver depósitos tardios. Na emergência, os fundos do cofre antigo só saem pela folha de saída (`recovery_key` + timelock).
+
+**Proteção na carteira (regra de cliente, não de consenso):** o `qtreexo vault deposit-address` lê `GET /vaults` e se recusa a devolver um endereço quando a janela do cofre fecha em menos de `MIN_L1_CONFIRMATIONS + 6` = 12 blocos L1 (`--min-remaining-l1-blocks`), ou quando nenhum cofre aceita depósitos (cofre de emergência que ainda não começou). Isso evita que um usuário perca o depósito por engano numa troca em andamento.
+
+**Provas de posse:** um único formato de digest (`vault-possession`) para as duas chaves novas, com o papel (`internal` ou `recovery`) dentro do digest; uma prova não serve para o outro papel.
+
+### 10.8 Testes
+
+- Domínio: cada regra de §10.6 com teste próprio; derivação de endereço igual à do `TaprootVault`; janela de emergência com intervalo sem cofre; reorg desfaz a troca.
+- Mutação nas regras de autorização e janela, como nas fases anteriores.
+- Testnet: `smoke-l1.sh --vault-rotate` com `grace_l1_blocks` pequeno na gênese de regtest:
+  - depósito no cofre novo é cunhado;
+  - depósito no cofre antigo dentro da janela é cunhado;
+  - depósito no cofre antigo depois da janela não é cunhado, e a métrica sobe;
+  - os nós continuam concordando (nenhum gossip rejeitado).
+
+### 10.9 Opção B (futuro): custódia por limiar amarrada ao comitê
+
 - Cada membro também tem uma chave secp256k1, e o cofre é um agregado t-de-n (FROST/MuSig2) do comitê. A rotação do comitê dispara a migração do cofre para o novo agregado.
 - É um projeto grande: geração distribuída de chaves, cerimônia de nonces, sweep automático e falhas parciais. Além disso a criptografia é **clássica** (secp256k1), não pós-quântica, porque o Bitcoin ainda não tem assinaturas PQ.
-
-Decisão D4.
+- O `VaultUpdate` da R5 é o ponto de encaixe: o agregado novo vira um `VaultDescriptor` com `internal_key` agregada.
 
 ## 11. Ameaças
 
@@ -235,8 +376,13 @@ Decisão D4.
 | Update que ativa um comitê sem quorum para a cadeia | regra de continuidade com liveness (§5.3) |
 | `PeerId` de terceiro registrado num membro | prova de posse também com a chave libp2p (§5.3) |
 | Votos honestos rejeitados na troca de época, peers honestos na graylist | verificação por `committee_at(altura)` + `Ignore` além do horizonte (§6, §9) |
-| Nós com cofres L1 diferentes discordam | cofres registrados na cadeia (§10) |
-| Cofre L1 antigo continua recebendo depósitos depois da migração | janela de validade por endereço e alerta (§10 A) |
+| Nós com cofres L1 diferentes discordam | cofres e cronograma derivados só da cadeia (§10.5) |
+| Comitê comprometido redireciona depósitos para uma chave sua | caminho normal exige a assinatura da chave do cofre atual; o de emergência tem atraso longo e público (§10.4) |
+| Endereço de cofre digitado errado ou chave que ninguém controla | endereço derivado do descritor e prova de posse das duas chaves novas (§10.2, §10.6) |
+| Chave do cofre atual perdida | caminho de emergência; fundos antigos saem pela folha de saída com timelock (§10.4, §10.7) |
+| Abuso do caminho de emergência por um comitê comprometido | não alcança depósitos já feitos; o que ele consegue é pausar Peg-Ins (DoS) e, depois do atraso, receber depósitos de quem ignorar o aviso. Por isso o atraso é longo e a troca fica visível em `GET /vaults`, nos alertas dos nós e nas carteiras durante todo o período; a defesa completa contra o comitê é a opção B (§10.9) |
+| Cofre antigo continua recebendo depósitos depois da troca | janela em altura L1, depois disso não cunha; métrica e alerta (§10.5, §10.7) |
+| Aprovação de troca de cofre reaproveitada | digests com `chain_id`, `parent_committee_hash` e `vault_set_hash` (§10.3) |
 
 ## 12. Fases de implementação
 
@@ -247,13 +393,13 @@ Decisão D4.
 | R2 ✅ | `CommitteeUpdate` com aprovações assinadas (`qtreexo committee propose/approve`), regras §5.3, ativação com atraso, índice de validador dinâmico | troca de chave 1 de 4 em rede de 4 nós em processo; update sem quorum de aprovações, expirado ou de outra época rejeitado; update que deixaria o comitê sem quorum rejeitado; prova de posse inválida (ML-DSA ou libp2p) rejeitada; validador que sai para de votar e o que entra começa |
 | R3 ✅ | `NodeEvent::CommitteeChanged` e rede acompanhando o comitê (verificação BFT por altura, horizonte, allowlist, builder clients, explicit peers) | membro removido perde a allowlist e é desconectado; membro novo é aceito sem reiniciar; **votos da altura de ativação vindos de um peer um bloco à frente não penalizam ninguém** |
 | R4 ✅ | API `/committee` e rollback da época (entregues com R2/R3); cadeia de épocas na prova de Peg-Out, cada passo com o bloco de inclusão (§8, §14.7) | reorg desfaz a época; prova com cadeia de épocas verificável a partir da gênese ou de uma época confiável; proposta aprovada e não incluída não forja época |
-| R5 | Cofres L1 na cadeia (`VaultUpdate`) com janelas de validade e ferramentas de migração (§10 A) | depósito no cofre antigo dentro e fora da janela; nós sem `--l1-vault-address` concordam com os demais; smoke L1 com troca de cofre |
+| R5 ✅ | Cofres L1 na cadeia (§10): `VaultDescriptor` na gênese, `VaultUpdate` com caminhos normal e de emergência, `vault_update_hash` no cabeçalho, cronograma em altura L1, `GET /vaults` e `qtreexo vault` | regras de §10.6; depósito no cofre antigo dentro e fora da janela; emergência com intervalo sem cofre; reorg desfaz a troca; `smoke-l1.sh --vault-rotate` |
 | R6 | Sync e provas conferidos contra âncoras L1 ou checkpoints (§14.2) | cadeia alternativa assinada por chaves aposentadas rejeitada por um nó novo |
 | Testnet ✅ | `smoke.sh --rotate`: troca a chave de um validador com a rede no ar | consenso contínuo durante a troca e na ativação |
 
 ## 13. Decisões
 
-D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta.
+D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 decididas para a R5.
 
 | # | Decisão | Proposta |
 |---|---|---|
@@ -265,6 +411,10 @@ D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta.
 | D6 | Gênese | arquivo de gênese (`genesis.json`: chain id, comitê com PeerIds, cofres L1, parâmetros) em vez de `--committee-pk` e `--l1-vault-address` |
 | D7 | `MAX_COMMITTEE_SIZE` | 32 (§14.3) |
 | D8 | R0 antes da rotação | sim: as correções de §14.1 e §14.3 valem para a cadeia atual |
+| D9 | Aprovação da troca de cofre | normal = quorum do comitê + chave do cofre atual + posse das chaves novas; emergência = quorum + posse, com atraso longo (§10.4). A emergência usa o mesmo quorum: exigir mais travaria a rede justamente quando chaves foram perdidas |
+| D10 | Compromisso no cabeçalho | campo próprio `vault_update_hash` (§10.3) |
+| D11 | Cofre antigo na emergência | fecha após `grace_l1_blocks`, aceitando um intervalo sem Peg-In (§10.4) |
+| D12 | Janelas padrão | `grace_l1_blocks` 144, `emergency_delay_l1_blocks` 1.008, configuráveis na gênese (§10.2) |
 
 ## 14. Revisão de segurança e performance
 
@@ -387,3 +537,26 @@ Os dois primeiros sobreviventes (autorização do update dentro de um bloco assi
 **Testnet:** `smoke.sh --rotate`, depois da troca do validador 3 pelo 4, faz o validador 0 queimar recompensas com `qtreexo peg-out --rpc-url` (assinado dentro do container, enviado ao Bridge). A prova do burn, assinada pela época 1, precisa trazer 1 passo e passar em `verify-peg-out-proof` só com o `genesis.json`. A mesma prova sem a cadeia é recusada, e `?from_epoch=1` devolve 0 passos.
 
 **Fica para a R6:** a cadeia de épocas sozinha não protege contra chaves aposentadas (§14.2). Os passos já trazem as alturas reais de inclusão, então exigir âncoras L1 desses blocos não muda o formato da prova.
+
+### 14.8 R5 implementada
+
+| Mudança | Onde | Teste |
+|---|---|---|
+| `VaultDescriptor { internal_key, recovery_key, timelock_blocks }`: chaves x-only válidas e diferentes, timelock ≥ 144; `script_pubkey` P2TR derivado (independe da rede), `vault_id` escopado pelo chain id; `TaprootVault::from_descriptor` usa a mesma derivação | `domain/vault.rs`, `bitcoin_taproot.rs` | `descriptor_derives_the_taproot_vault_and_rejects_bad_keys` |
+| Gênese com descritores (`vaults`, no máximo 1) e `vault_rotation { grace_l1_blocks, emergency_delay_l1_blocks }` (6..=4032; ≥ grace e ≤ 52.560), cobertos pelo `genesis_hash`; o arquivo traz o endereço derivado e o loader recusa um endereço que não bate; `genesis init --vault-internal-key/--vault-recovery-key/...` no lugar de `--vault-address` | `genesis.rs`, `genesis_file.rs`, `main.rs` | `rotation_params_are_bounded`, `genesis_tests` |
+| `VaultUpdate` no bloco, `vault_update_hash` no cabeçalho (contexto do hash do cabeçalho v4) e no `CompactBlock`; digests `vault-update-body` / `vault-approval` / `vault-current-consent` / `vault-possession` com chain id, `committee_hash`, `vault_state_hash` e papel da chave | `model.rs`, `state.rs`, `crypto.rs`, `vault.rs` | `updates_are_bound_to_the_vault_state_they_replace`, `possession_proofs_are_required_and_bound_to_their_role` |
+| Regras §10.6: caminho normal exige a concordância BIP-340 da chave interna vigente; emergência não leva essa assinatura; primeiro cofre só pelo caminho normal; descritor nunca usado antes; exatamente o quorum do comitê da altura, em ordem; só comitê BFT; expiração; nenhuma troca pendente ou drenando na âncora L1 do bloco | `vault.rs` | `normal_path_needs_the_current_vault_key`, `approvals_must_be_exactly_the_quorum_of_the_committee_in_force`, `inclusion_rules_expiry_and_first_vault` |
+| `VaultSchedule`: janelas `[start_l1, end_l1)` por cofre, `accepts(script, altura L1 do depósito)`, `deposit_vault_at`, `watched_scripts` (cofre fechado continua observado até seus últimos depósitos amadurecerem), `is_busy`, `state_hash` | `vault.rs` | `normal_replacement_opens_the_new_vault_and_drains_the_old_one`, `emergency_replacement_is_delayed_and_closes_the_old_vault`, `a_network_without_vaults_accepts_no_pegin` |
+| Observador L1 sem "o cofre": vigia os scripts que o nó informa (`set_watched_vaults`) e devolve o script pago (`VerifiedPegIn`, `ObservedL1PegIn.vault_script`); o nó confere cada Peg-In do bloco contra o cronograma (`PegInVaultNotAccepted`), o builder só cunha depósitos aceitos, e a checagem anticensura ignora depósitos em cofre fechado | `ports/settlement.rs`, `l1_settlement.rs`, `node_actor.rs` | teste de nó abaixo; `esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc` |
+| Épocas de cofre gravadas na tabela `vaults` na mesma transação do bloco e removidas no rollback; banco preso ao cofre da gênese; pool com um update, descartado quando expira ou o estado muda | `redb_store.rs`, `node_actor.rs` | `bridge_includes_a_vault_replacement_and_mints_by_the_new_schedule` (inclusão, rollback, reinclusão, cunhagem pelo cronograma novo, bloco com depósito tardio recusado) |
+| `GET /vaults`, `POST /vaults/updates`; CLI `qtreexo vault status/deposit-address/propose/pop/sign-current/approve/show/submit`; métrica `qtreexo.l1.pegin.expired_vault` com aviso único por depósito | `vault_file.rs`, `rest_api.rs`, `main.rs`, `observability.rs` | `proposal_file_round_trips` |
+
+Mutação conferida (21 mutantes, 20 mortos, 1 equivalente):
+
+- descritor (chaves iguais, timelock), reuso de cofre, concordância da chave atual, assinatura proibida na emergência, emergência como primeiro cofre, provas de posse, só comitê BFT, contagem, ordem e assinaturas das aprovações, expiração, troca pendente/drenando, atraso da emergência, início e fim da janela;
+- no nó: conferência do Peg-In contra o cronograma, filtro do builder, registro da época nova, rollback.
+
+O sobrevivente do "só comitê BFT" apontou uma lacuna de teste (update sem aprovações contra um comitê aberto), fechada em `approvals_must_be_exactly_the_quorum_of_the_committee_in_force`. O equivalente é tirar `seq` do `vault_state_hash`: como um descritor nunca volta a ser usado, o descritor do cofre vigente já identifica o estado; o `seq` fica como defesa em profundidade.
+
+**Testnet:** `gen-keys.sh` gera dois descritores de cofre; a gênese L1 usa janelas de 24 blocos L1. `smoke-l1.sh --vault-rotate` faz a troca normal com a CLI (posse das chaves novas, concordância da chave atual, aprovação dos validadores 0..2, envio ao Bridge). Em seguida confere que os 5 nós têm o mesmo `vault_state_hash`, que o depósito no cofre novo e o depósito no antigo dentro da janela são cunhados, que um depósito no antigo depois da janela não é, e que os nós seguem no mesmo bloco.
+

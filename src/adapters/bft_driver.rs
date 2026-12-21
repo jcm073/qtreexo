@@ -783,6 +783,7 @@ mod tests {
                 chain_id: DEFAULT_CHAIN_ID,
                 committee_hash: [0; 32],
                 committee_update_hash: [0; 32],
+                vault_update_hash: [0u8; 32],
                 height: 1,
                 prev_block_hash: [0; 32],
                 merkle_root: [0; 32],
@@ -794,6 +795,7 @@ mod tests {
             transactions: vec![coinbase, a, b],
             committee_votes: Vec::new(),
             committee_update: None,
+            vault_update: None,
         };
         let pkg = BlockPackage {
             block,

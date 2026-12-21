@@ -11,6 +11,15 @@ use blockchain::adapters::grpc_api::proto::{
 };
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::l1_settlement::StaticL1Settlement;
+
+fn test_vault() -> blockchain::domain::vault::VaultDescriptor {
+    use blockchain::domain::vault::{VaultDescriptor, x_only_public_key};
+    VaultDescriptor {
+        internal_key: x_only_public_key(&[0x41; 32]).unwrap(),
+        recovery_key: x_only_public_key(&[0x42; 32]).unwrap(),
+        timelock_blocks: 144,
+    }
+}
 use blockchain::adapters::node_actor::{NodeConfig, spawn_node_actor, spawn_zk_prover_worker};
 use blockchain::adapters::observability::{QtreexoMetrics, render_prometheus_metrics};
 use blockchain::adapters::plonky3_prover::{
@@ -132,6 +141,10 @@ async fn plonky3_block_proof_roundtrip_and_tamper_rejection() {
     let l1 = Arc::new(StaticL1Settlement::new(100));
     let mut cfg = NodeConfig::bridge(&db.path);
     cfg.committee = Some(committee);
+    // Dev-mode L1: unregistered deposits are reported as paying the network's vault.
+    let vault = test_vault();
+    l1.set_default_vault_script(vault.script_pubkey().unwrap());
+    cfg.vault = Some(vault);
     cfg.l1_settlement = l1.clone();
     let handle = spawn_node_actor(cfg).expect("spawn bridge");
 
@@ -697,6 +710,10 @@ async fn plonky3_epoch_merkle_air_soundness_rejects_fake_utxo_value_and_double_s
     let l1 = Arc::new(StaticL1Settlement::new(100));
     let mut cfg = NodeConfig::bridge(&db.path);
     cfg.committee = Some(committee);
+    // Dev-mode L1: unregistered deposits are reported as paying the network's vault.
+    let vault = test_vault();
+    l1.set_default_vault_script(vault.script_pubkey().unwrap());
+    cfg.vault = Some(vault);
     cfg.l1_settlement = l1.clone();
     let handle = spawn_node_actor(cfg).expect("spawn bridge");
 

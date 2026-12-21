@@ -26,8 +26,9 @@ use blockchain::adapters::p2p_network::{
 use blockchain::adapters::peer_identity::{Libp2pPeerVerifier, sign_with_peer_identity};
 use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
+use blockchain::adapters::vault_file::{VaultProposal, VaultUpdateJson, VaultsJson};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
-use blockchain::domain::genesis::{Genesis, GenesisVault};
+use blockchain::domain::genesis::Genesis;
 use blockchain::domain::l1::PegOutBurnProof;
 use blockchain::domain::model::{
     CommitteeConfig, CommitteeMember, DEFAULT_CHAIN_ID, MIN_PEGOUT_SATS, Transaction, TxOut,
@@ -35,6 +36,11 @@ use blockchain::domain::model::{
 use blockchain::domain::rotation::{
     CommitteeUpdate, DEFAULT_ACTIVATION_DELAY, MembershipDelta, PossessionProof, RotationParams,
     verify_update_authorization,
+};
+use blockchain::domain::vault::{
+    DEFAULT_EMERGENCY_DELAY_L1_BLOCKS, DEFAULT_GRACE_L1_BLOCKS, MIN_VAULT_TIMELOCK_BLOCKS,
+    VaultDescriptor, VaultKeyRole, VaultRotationParams, VaultUpdate, VaultUpdateKind, sign_bip340,
+    verify_vault_update_authorization, x_only_public_key,
 };
 use blockchain::domain::wallet::build_signed_transfer;
 use blockchain::ports::zk_prover::{DEFAULT_ZK_EPOCH_BLOCKS, MAX_ZK_EPOCH_BLOCKS};
@@ -253,9 +259,22 @@ enum GenesisCommand {
         /// committee order): 1 for a single-validator dev network, or 4..=32
         #[arg(long = "member", required = true)]
         members: Vec<String>,
-        /// Bitcoin address of the Peg-In vault (optional; at most one)
-        #[arg(long)]
-        vault_address: Option<String>,
+        /// x-only key (hex) of the first Peg-In vault's cooperative path (with
+        /// `--vault-recovery-key`; omit both for a network without Peg-Ins)
+        #[arg(long, requires = "vault_recovery_key")]
+        vault_internal_key: Option<String>,
+        /// x-only key (hex) of the first vault's Forced Exit leaf
+        #[arg(long, requires = "vault_internal_key")]
+        vault_recovery_key: Option<String>,
+        /// CSV timelock (Bitcoin blocks) of the vault's Forced Exit leaf (min 144)
+        #[arg(long, default_value_t = MIN_VAULT_TIMELOCK_BLOCKS)]
+        vault_timelock_blocks: u16,
+        /// L1 blocks during which a replaced vault still accepts deposits (6..=4032)
+        #[arg(long, default_value_t = DEFAULT_GRACE_L1_BLOCKS)]
+        vault_grace_l1_blocks: u64,
+        /// L1 blocks before a vault replaced on the emergency path accepts deposits
+        #[arg(long, default_value_t = DEFAULT_EMERGENCY_DELAY_L1_BLOCKS)]
+        vault_emergency_delay_l1_blocks: u64,
         /// Genesis timestamp (Unix seconds; default: now)
         #[arg(long)]
         timestamp: Option<u64>,
@@ -360,7 +379,103 @@ enum CommitteeCommand {
 }
 
 #[derive(Subcommand)]
+enum VaultCommand {
+    /// Print the Peg-In vaults of a node (deposit address, windows, pending changes)
+    Status {
+        #[command(flatten)]
+        rpc: RpcTarget,
+    },
+    /// Print the address to deposit to now; refuses when no vault accepts deposits or the
+    /// current one closes within `--min-remaining-l1-blocks` (a deposit would arrive too late)
+    DepositAddress {
+        #[command(flatten)]
+        rpc: RpcTarget,
+        #[arg(long, default_value_t = 12)]
+        min_remaining_l1_blocks: u64,
+    },
+    /// Write a vault update proposal from the node's vault state and committee
+    Propose {
+        #[command(flatten)]
+        rpc: RpcTarget,
+        /// Emergency path: no consent of the current vault key, delayed start
+        #[arg(long)]
+        emergency: bool,
+        /// x-only key (hex) of the new vault's cooperative path
+        #[arg(long)]
+        internal_key: String,
+        /// x-only key (hex) of the new vault's Forced Exit leaf
+        #[arg(long)]
+        recovery_key: String,
+        /// CSV timelock (Bitcoin blocks) of the Forced Exit leaf (min 144)
+        #[arg(long, default_value_t = MIN_VAULT_TIMELOCK_BLOCKS)]
+        timelock_blocks: u16,
+        /// L2 blocks from the current tip during which the update may be included
+        #[arg(long, default_value_t = 1_000)]
+        valid_for: u64,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Add the possession proofs of the NEW vault keys (both secret keys, BIP-340)
+    Pop {
+        /// Proposal file (`-` = stdin)
+        #[arg(long)]
+        proposal: PathBuf,
+        /// Secret key (hex) of the new internal key
+        #[arg(long, env = "QTREEXO_VAULT_INTERNAL_SK", hide_env_values = true)]
+        internal_sk: String,
+        /// Secret key (hex) of the new recovery key
+        #[arg(long, env = "QTREEXO_VAULT_RECOVERY_SK", hide_env_values = true)]
+        recovery_sk: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Consent to the replacement with the CURRENT vault's internal key (normal path)
+    SignCurrent {
+        /// Proposal file (`-` = stdin)
+        #[arg(long)]
+        proposal: PathBuf,
+        /// Secret key (hex) of the current vault's internal key
+        #[arg(long, env = "QTREEXO_VAULT_CURRENT_SK", hide_env_values = true)]
+        current_sk: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Approve the proposal with this validator's consensus key
+    Approve {
+        /// Proposal file (`-` = stdin)
+        #[arg(long)]
+        proposal: PathBuf,
+        #[arg(long)]
+        wallet: PathBuf,
+        /// Keystore password (also reads QTREEXO_VALIDATOR_PASSWORD)
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Check a proposal offline and print a summary
+    Show {
+        /// Proposal file (`-` = stdin)
+        #[arg(long)]
+        proposal: PathBuf,
+    },
+    /// Submit a fully signed proposal to a block-building node (the Bridge)
+    Submit {
+        /// Proposal file (`-` = stdin)
+        #[arg(long)]
+        proposal: PathBuf,
+        #[command(flatten)]
+        rpc: RpcTarget,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
+    /// On-chain Peg-In vault rotation: propose, prove possession, consent, approve, submit
+    Vault {
+        #[command(subcommand)]
+        command: VaultCommand,
+    },
     /// On-chain committee rotation: propose, prove possession, approve, submit
     Committee {
         #[command(subcommand)]
@@ -937,6 +1052,344 @@ fn run_committee_command(cmd: CommitteeCommand) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+fn fetch_vaults(rpc: &RpcTarget) -> Result<VaultsJson, Box<dyn std::error::Error>> {
+    let url = format!("{}/vaults", rpc.rpc_url.trim_end_matches('/'));
+    let (code, body) = http_call("GET", &url, rpc.api_token.as_deref(), None)?;
+    if code != 200 {
+        return Err(format!("GET {url}: HTTP {code}: {body}").into());
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+fn read_text(path: &PathBuf) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(if path.as_os_str() == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+        s
+    } else {
+        std::fs::read_to_string(path)?
+    })
+}
+
+fn read_vault_proposal(path: &PathBuf) -> Result<VaultProposal, Box<dyn std::error::Error>> {
+    let json: VaultUpdateJson = serde_json::from_str(&read_text(path)?)?;
+    Ok(json.decode()?)
+}
+
+fn write_vault_proposal(
+    p: &VaultProposal,
+    out: Option<&PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let text = serde_json::to_string_pretty(&VaultUpdateJson::encode(p)?)?;
+    match out {
+        Some(path) if path.as_os_str() != "-" => std::fs::write(path, format!("{text}\n"))?,
+        _ => println!("{text}"),
+    }
+    Ok(())
+}
+
+fn secret32(hex_str: &str, label: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    parse_hash32(hex_str.trim(), label)
+}
+
+fn run_vault_command(cmd: VaultCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match cmd {
+        VaultCommand::Status { rpc } => {
+            println!("{}", serde_json::to_string_pretty(&fetch_vaults(&rpc)?)?);
+        }
+        VaultCommand::DepositAddress {
+            rpc,
+            min_remaining_l1_blocks,
+        } => {
+            let v = fetch_vaults(&rpc)?;
+            let addr = v.deposit_address.as_ref().ok_or(
+                "no vault accepts deposits now (none registered, or an emergency replacement \
+                 is still waiting for its start); do not deposit",
+            )?;
+            if let Some(end) = v.deposit_end_l1 {
+                let remaining = end.saturating_sub(v.l1_anchor_height.saturating_add(1));
+                if remaining < min_remaining_l1_blocks {
+                    return Err(format!(
+                        "vault {addr} stops accepting deposits at L1 height {end} \
+                         ({remaining} blocks left, below {min_remaining_l1_blocks}); \
+                         wait for the new vault"
+                    )
+                    .into());
+                }
+            }
+            println!("{addr}");
+        }
+        VaultCommand::Propose {
+            rpc,
+            emergency,
+            internal_key,
+            recovery_key,
+            timelock_blocks,
+            valid_for,
+            out,
+        } => {
+            let vaults = fetch_vaults(&rpc)?;
+            let schedule = fetch_committee_schedule(&rpc)?;
+            let chain_id = u32::from_str_radix(vaults.chain_id.trim_start_matches("0x"), 16)?;
+            let committee = schedule
+                .epochs
+                .iter()
+                .find(|e| e.epoch == schedule.current_epoch)
+                .ok_or("node reports no committee in force")?
+                .to_config(chain_id)?;
+            if hex::encode(committee.committee_hash) != vaults.approving_committee_hash {
+                return Err("node committee changed between queries; retry".into());
+            }
+            let btc_network = BitcoinNetwork::from_str(&vaults.btc_network)?;
+            let current_vault = vaults
+                .current_vault()
+                .map(|v| v.to_descriptor(btc_network))
+                .transpose()?;
+            let update = VaultUpdate {
+                kind: if emergency {
+                    VaultUpdateKind::Emergency
+                } else {
+                    VaultUpdateKind::Normal
+                },
+                new_vault: VaultDescriptor {
+                    internal_key: parse_hash32(&internal_key, "--internal-key")?,
+                    recovery_key: parse_hash32(&recovery_key, "--recovery-key")?,
+                    timelock_blocks,
+                },
+                valid_until_height: vaults.tip_height.saturating_add(valid_for),
+                approvals: Vec::new(),
+                current_vault_sig: None,
+                new_internal_pop: Vec::new(),
+                new_recovery_pop: Vec::new(),
+            };
+            update.new_vault.validate()?;
+            let p = VaultProposal {
+                chain_id,
+                btc_network,
+                committee,
+                vault_state_hash: parse_hash32(&vaults.vault_state_hash, "vault_state_hash")?,
+                current_vault,
+                update,
+            };
+            eprintln!(
+                "proposal: {} replacement, new vault {}, valid until height {}{}",
+                if emergency { "EMERGENCY" } else { "normal" },
+                blockchain::adapters::bitcoin_taproot::vault_address(
+                    &p.update.new_vault,
+                    btc_network
+                )?,
+                p.update.valid_until_height,
+                if vaults.busy {
+                    " (a vault change is still pending/draining: it will wait)"
+                } else {
+                    ""
+                }
+            );
+            write_vault_proposal(&p, out.as_ref())?;
+        }
+        VaultCommand::Pop {
+            proposal,
+            internal_sk,
+            recovery_sk,
+            out,
+        } => {
+            let mut p = read_vault_proposal(&proposal)?;
+            let internal_sk = secret32(&internal_sk, "--internal-sk")?;
+            let recovery_sk = secret32(&recovery_sk, "--recovery-sk")?;
+            if x_only_public_key(&internal_sk)? != p.update.new_vault.internal_key
+                || x_only_public_key(&recovery_sk)? != p.update.new_vault.recovery_key
+            {
+                return Err("these secret keys do not match the proposed vault keys".into());
+            }
+            let d = |role| VaultUpdate::possession_digest(p.chain_id, &p.update.new_vault, role);
+            p.update.new_internal_pop = sign_bip340(&internal_sk, &d(VaultKeyRole::Internal))?;
+            p.update.new_recovery_pop = sign_bip340(&recovery_sk, &d(VaultKeyRole::Recovery))?;
+            eprintln!("possession proofs added for both new vault keys");
+            write_vault_proposal(&p, out.as_ref())?;
+        }
+        VaultCommand::SignCurrent {
+            proposal,
+            current_sk,
+            out,
+        } => {
+            let mut p = read_vault_proposal(&proposal)?;
+            if p.update.kind == VaultUpdateKind::Emergency {
+                return Err("the emergency path carries no current vault signature".into());
+            }
+            let current = p
+                .current_vault
+                .ok_or("the network has no vault yet: nothing to consent")?;
+            let sk = secret32(&current_sk, "--current-sk")?;
+            if x_only_public_key(&sk)? != current.internal_key {
+                return Err("this key is not the current vault's internal key".into());
+            }
+            let digest = p
+                .update
+                .consent_digest(p.chain_id, &current, &p.vault_state_hash);
+            p.update.current_vault_sig = Some(sign_bip340(&sk, &digest)?);
+            eprintln!("consent of the current vault key added");
+            write_vault_proposal(&p, out.as_ref())?;
+        }
+        VaultCommand::Approve {
+            proposal,
+            wallet,
+            password,
+            out,
+        } => {
+            let mut p = read_vault_proposal(&proposal)?;
+            let seed = keystore_seed(&wallet, password)?;
+            let idx = p
+                .update
+                .approve(p.chain_id, &p.committee, &p.vault_state_hash, &seed)?;
+            eprintln!(
+                "approved as validator {idx} ({}/{} approvals)",
+                p.update.approvals.len(),
+                p.committee.quorum_threshold
+            );
+            write_vault_proposal(&p, out.as_ref())?;
+        }
+        VaultCommand::Show { proposal } => {
+            let p = read_vault_proposal(&proposal)?;
+            let addr = |d: &VaultDescriptor| {
+                blockchain::adapters::bitcoin_taproot::vault_address(d, p.btc_network)
+                    .map_err(|e| e.to_string())
+            };
+            println!("chain id:        {:#010x}", p.chain_id);
+            println!("path:            {:?}", p.update.kind);
+            match &p.current_vault {
+                Some(c) => println!("current vault:   {}", addr(c)?),
+                None => println!("current vault:   none (first vault)"),
+            }
+            println!(
+                "new vault:       {} (Forced Exit after {} L1 blocks)",
+                addr(&p.update.new_vault)?,
+                p.update.new_vault.timelock_blocks
+            );
+            println!("valid until:     height {}", p.update.valid_until_height);
+            println!(
+                "approvals:       {}/{}",
+                p.update.approvals.len(),
+                p.committee.quorum_threshold
+            );
+            println!(
+                "current consent: {}",
+                if p.update.current_vault_sig.is_some() {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+            println!(
+                "possession:      {}",
+                if !p.update.new_internal_pop.is_empty() && !p.update.new_recovery_pop.is_empty() {
+                    "both keys"
+                } else {
+                    "missing"
+                }
+            );
+            let result = match p.current_vault {
+                // Replacement: every signature against the stated vault state (the node
+                // re-checks that state at submission).
+                Some(_) => verify_offline(&p),
+                None => {
+                    let none = blockchain::domain::vault::VaultSchedule::default();
+                    if none.state_hash(p.chain_id) != p.vault_state_hash {
+                        Err("vault_state_hash does not match a network without a vault".into())
+                    } else {
+                        verify_vault_update_authorization(
+                            &p.update,
+                            &none,
+                            &p.committee,
+                            p.chain_id,
+                        )
+                        .map_err(|e| e.to_string())
+                    }
+                }
+            };
+            match result {
+                Ok(()) => println!("status:          ready to submit"),
+                Err(e) => println!("status:          not ready: {e}"),
+            }
+        }
+        VaultCommand::Submit { proposal, rpc } => {
+            let json: VaultUpdateJson = serde_json::from_str(&read_text(&proposal)?)?;
+            let url = format!("{}/vaults/updates", rpc.rpc_url.trim_end_matches('/'));
+            let (code, body) = http_call(
+                "POST",
+                &url,
+                rpc.api_token.as_deref(),
+                Some(&serde_json::to_string(&json)?),
+            )?;
+            if code != 200 {
+                return Err(format!("POST {url}: HTTP {code}: {body}").into());
+            }
+            println!("{body}");
+        }
+    }
+    Ok(())
+}
+
+/// Offline check of a proposal replacing an existing vault: every signature against the
+/// stated vault state (the node re-checks that state at submission).
+fn verify_offline(p: &VaultProposal) -> Result<(), String> {
+    use blockchain::domain::vault::verify_bip340;
+    let u = &p.update;
+    u.new_vault.validate().map_err(|e| e.to_string())?;
+    let current = p.current_vault.ok_or("no current vault")?;
+    match u.kind {
+        VaultUpdateKind::Normal => {
+            let sig = u
+                .current_vault_sig
+                .as_deref()
+                .ok_or("missing consent of the current vault key")?;
+            let digest = u.consent_digest(p.chain_id, &current, &p.vault_state_hash);
+            if !verify_bip340(&current.internal_key, &digest, sig) {
+                return Err("invalid consent signature".into());
+            }
+        }
+        VaultUpdateKind::Emergency => {
+            if u.current_vault_sig.is_some() {
+                return Err("the emergency path carries no current vault signature".into());
+            }
+        }
+    }
+    for (role, key, pop) in [
+        (
+            VaultKeyRole::Internal,
+            &u.new_vault.internal_key,
+            &u.new_internal_pop,
+        ),
+        (
+            VaultKeyRole::Recovery,
+            &u.new_vault.recovery_key,
+            &u.new_recovery_pop,
+        ),
+    ] {
+        let digest = VaultUpdate::possession_digest(p.chain_id, &u.new_vault, role);
+        if !verify_bip340(key, &digest, pop) {
+            return Err(format!("missing or invalid possession proof ({role:?})"));
+        }
+    }
+    if u.approvals.len() != p.committee.quorum_threshold {
+        return Err(format!(
+            "{}/{} approvals",
+            u.approvals.len(),
+            p.committee.quorum_threshold
+        ));
+    }
+    let digest = u.approval_digest(p.chain_id, &p.committee.committee_hash, &p.vault_state_hash);
+    for a in &u.approvals {
+        let pk = p
+            .committee
+            .members
+            .get(a.validator_index as usize)
+            .ok_or("approval index out of range")?;
+        pk.verify(&digest, &a.signature)
+            .map_err(|_| format!("invalid approval of validator {}", a.validator_index))?;
+    }
+    Ok(())
+}
+
 /// Parses a chain id given as `0x`-prefixed hex (underscores allowed) or decimal.
 fn parse_chain_id(s: &str) -> Result<u32, String> {
     let t = s.trim().replace('_', "");
@@ -1123,7 +1576,6 @@ fn build_esplora_settlement(
     esplora_url: Option<String>,
     btc_network: &str,
     l1_output_mode: &str,
-    vault_address: Option<String>,
     anchor_sk_hex: Option<String>,
     chain_id: u32,
 ) -> Result<Arc<BitcoinEsploraSettlement>, Box<dyn std::error::Error>> {
@@ -1132,7 +1584,6 @@ fn build_esplora_settlement(
     let url = esplora_url.unwrap_or_else(|| network.default_esplora_url().to_string());
     let mut cfg = EsploraConfig::new(url, network, chain_id);
     cfg.output_mode = output_mode;
-    cfg.vault_address = vault_address;
     if let Some(sk_hex) = anchor_sk_hex {
         cfg.anchor_keypair = Some(TaprootKeypair::from_hex(&sk_hex)?);
     }
@@ -1203,11 +1654,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .await??;
         }
+        Commands::Vault { command } => {
+            tokio::task::spawn_blocking(move || {
+                run_vault_command(command).map_err(|e| e.to_string())
+            })
+            .await??;
+        }
         Commands::Genesis { command } => match command {
             GenesisCommand::Init {
                 btc_network,
                 members,
-                vault_address,
+                vault_internal_key,
+                vault_recovery_key,
+                vault_timelock_blocks,
+                vault_grace_l1_blocks,
+                vault_emergency_delay_l1_blocks,
                 timestamp,
                 activation_delay,
                 max_member_changes_per_update,
@@ -1228,10 +1689,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     btc_network,
                     timestamp,
                     committee,
-                    vaults: vault_address
-                        .into_iter()
-                        .map(|address| GenesisVault { address })
-                        .collect(),
+                    vaults: match (vault_internal_key, vault_recovery_key) {
+                        (Some(i), Some(r)) => vec![VaultDescriptor {
+                            internal_key: parse_hash32(&i, "--vault-internal-key")?,
+                            recovery_key: parse_hash32(&r, "--vault-recovery-key")?,
+                            timelock_blocks: vault_timelock_blocks,
+                        }],
+                        _ => Vec::new(),
+                    },
+                    vault_rotation: VaultRotationParams {
+                        grace_l1_blocks: vault_grace_l1_blocks,
+                        emergency_delay_l1_blocks: vault_emergency_delay_l1_blocks,
+                    },
                     rotation: RotationParams {
                         activation_delay,
                         max_member_changes_per_update,
@@ -1484,14 +1953,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.genesis_hash = genesis_hash;
             if let Some(g) = &genesis {
                 cfg.rotation = g.rotation;
+                cfg.vault = g.vault();
+                cfg.vault_rotation = g.vault_rotation;
             }
+            cfg.btc_network = BitcoinNetwork::from_str(&btc_network)?;
             let committee_horizon = genesis
                 .as_ref()
                 .map_or(DEFAULT_ACTIVATION_DELAY, |g| g.rotation.activation_delay);
-            let l1_vault_address = genesis
-                .as_ref()
-                .and_then(|g| g.vault_address())
-                .map(str::to_string);
+            let has_genesis_vault = genesis.as_ref().is_some_and(|g| g.vault().is_some());
 
             // A validator key makes this node a BFT voter. Its index is its position in the
             // committee of each height, so it votes exactly while its key is a member (a key
@@ -1512,13 +1981,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut l1_poller_shutdown = None;
             let mut l1_anchor_task = None;
             let esplora_enabled =
-                esplora_url.is_some() || l1_vault_address.is_some() || l1_anchor_sk.is_some();
+                esplora_url.is_some() || has_genesis_vault || l1_anchor_sk.is_some();
             if esplora_enabled {
                 let settlement = build_esplora_settlement(
                     esplora_url.clone(),
                     &btc_network,
                     &l1_output_mode,
-                    l1_vault_address.clone(),
                     l1_anchor_sk.clone(),
                     chain_id,
                 )?;
@@ -2161,7 +2629,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     esplora_url,
                     &btc_network,
                     &l1_output_mode,
-                    None,
                     Some(sk_hex),
                     chain_id,
                 )?;

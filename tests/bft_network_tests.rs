@@ -18,6 +18,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// Peg-In vault of the networks in these tests (deposits must pay it).
+fn test_vault() -> blockchain::domain::vault::VaultDescriptor {
+    use blockchain::domain::vault::{VaultDescriptor, x_only_public_key};
+    VaultDescriptor {
+        internal_key: x_only_public_key(&[0x31; 32]).unwrap(),
+        recovery_key: x_only_public_key(&[0x32; 32]).unwrap(),
+        timelock_blocks: 144,
+    }
+}
+
 static BFT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempPath {
@@ -792,6 +802,7 @@ async fn stateless_proposers_include_bridge_built_pegin() {
         },
         amount_sats: 50_000,
         recipient_pk_hash: recipient,
+        vault_script: test_vault().script_pubkey().unwrap(),
     };
 
     // Node 0: non-voting Bridge; nodes 1..=4: stateless validators 0..=3.
@@ -807,6 +818,7 @@ async fn stateless_proposers_include_bridge_built_pegin() {
             NodeConfig::validator(&db.path)
         };
         cfg.committee = Some(committee.clone());
+        cfg.vault = Some(test_vault());
         let l1 = Arc::new(StaticL1Settlement::new(100));
         l1.register_pegin(pegin.clone());
         cfg.l1_settlement = l1.clone();
@@ -990,9 +1002,11 @@ async fn proposer_flags_censored_pegins_and_fallback_keeps_l1_window() {
         origin: origin.clone(),
         amount_sats: 21_000,
         recipient_pk_hash: [0xCD; 32],
+        vault_script: test_vault().script_pubkey().unwrap(),
     });
     let db = TempPath::new("censor", "redb");
     let mut cfg = NodeConfig::validator(&db.path);
+    cfg.vault = Some(test_vault());
     cfg.l1_settlement = l1;
     let node = spawn_node_actor(cfg).unwrap();
 
@@ -1113,6 +1127,7 @@ fn bft_votes_and_proposals_are_chain_scoped() {
                 chain_id: testnet,
                 committee_hash: committee.committee_hash,
                 committee_update_hash: [0; 32],
+                vault_update_hash: [0u8; 32],
                 height: 1,
                 prev_block_hash: [0; 32],
                 merkle_root: [0; 32],
@@ -1124,6 +1139,7 @@ fn bft_votes_and_proposals_are_chain_scoped() {
             transactions: Vec::new(),
             committee_votes: Vec::new(),
             committee_update: None,
+            vault_update: None,
         },
         spent_utxos: Vec::new(),
         proof_bytes: Vec::new(),

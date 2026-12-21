@@ -4,11 +4,15 @@
 //! the network identity is [`Genesis::genesis_hash`] over the canonical domain encoding, so
 //! whitespace or key order in the file never matters.
 
-use crate::adapters::bitcoin_taproot::{BitcoinNetwork, parse_bitcoin_address_script};
+use crate::adapters::bitcoin_taproot::{BitcoinNetwork, vault_address};
 use crate::domain::crypto::MlDsaPublicKey;
-use crate::domain::genesis::{Genesis, GenesisVault};
+use crate::domain::genesis::Genesis;
 use crate::domain::model::CommitteeMember;
 use crate::domain::rotation::{DEFAULT_ACTIVATION_DELAY, RotationParams};
+use crate::domain::vault::{
+    DEFAULT_EMERGENCY_DELAY_L1_BLOCKS, DEFAULT_GRACE_L1_BLOCKS, VaultDescriptor,
+    VaultRotationParams,
+};
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -49,8 +53,84 @@ pub struct GenesisMemberJson {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GenesisVaultJson {
-    /// Bitcoin address of the Peg-In vault on `btc_network`.
-    pub address: String,
+    /// x-only secp256k1 key of the cooperative path, hex.
+    pub internal_key: String,
+    /// x-only secp256k1 key of the Forced Exit leaf, hex.
+    pub recovery_key: String,
+    /// CSV timelock of the Forced Exit leaf, in Bitcoin blocks.
+    pub timelock_blocks: u16,
+    /// Derived P2TR address on `btc_network`. Informational: written by `genesis init` and,
+    /// when present, it must match the descriptor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+impl GenesisVaultJson {
+    pub fn from_descriptor(
+        d: &VaultDescriptor,
+        network: BitcoinNetwork,
+    ) -> Result<Self, GenesisFileError> {
+        Ok(Self {
+            internal_key: hex::encode(d.internal_key),
+            recovery_key: hex::encode(d.recovery_key),
+            timelock_blocks: d.timelock_blocks,
+            address: Some(vault_address(d, network).map_err(|e| invalid(e.to_string()))?),
+        })
+    }
+
+    pub fn to_descriptor(
+        &self,
+        network: BitcoinNetwork,
+    ) -> Result<VaultDescriptor, GenesisFileError> {
+        let key = |name: &str, h: &str| -> Result<[u8; 32], GenesisFileError> {
+            hex::decode(h)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or_else(|| invalid(format!("{name} must be 32 bytes of hex")))
+        };
+        let d = VaultDescriptor {
+            internal_key: key("internal_key", &self.internal_key)?,
+            recovery_key: key("recovery_key", &self.recovery_key)?,
+            timelock_blocks: self.timelock_blocks,
+        };
+        d.validate().map_err(|e| invalid(e.to_string()))?;
+        if let Some(addr) = &self.address {
+            let derived = vault_address(&d, network).map_err(|e| invalid(e.to_string()))?;
+            if addr.trim() != derived {
+                return Err(invalid(format!(
+                    "address {addr} does not match the descriptor (derived {derived})"
+                )));
+            }
+        }
+        Ok(d)
+    }
+}
+
+/// Vault replacement windows (`vault_rotation` section; optional, defaults below).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisVaultRotationJson {
+    #[serde(default = "default_grace")]
+    pub grace_l1_blocks: u64,
+    #[serde(default = "default_emergency_delay")]
+    pub emergency_delay_l1_blocks: u64,
+}
+
+fn default_grace() -> u64 {
+    DEFAULT_GRACE_L1_BLOCKS
+}
+
+fn default_emergency_delay() -> u64 {
+    DEFAULT_EMERGENCY_DELAY_L1_BLOCKS
+}
+
+impl Default for GenesisVaultRotationJson {
+    fn default() -> Self {
+        Self {
+            grace_l1_blocks: DEFAULT_GRACE_L1_BLOCKS,
+            emergency_delay_l1_blocks: DEFAULT_EMERGENCY_DELAY_L1_BLOCKS,
+        }
+    }
 }
 
 /// Committee rotation rules (`rotation` section; optional, defaults below).
@@ -90,6 +170,8 @@ pub struct GenesisJson {
     pub vaults: Vec<GenesisVaultJson>,
     #[serde(default)]
     pub rotation: GenesisRotationJson,
+    #[serde(default)]
+    pub vault_rotation: GenesisVaultRotationJson,
 }
 
 fn parse_chain_id_hex(s: &str) -> Result<u32, GenesisFileError> {
@@ -121,11 +203,10 @@ impl GenesisJson {
         }
         let mut vaults = Vec::with_capacity(self.vaults.len());
         for (i, v) in self.vaults.iter().enumerate() {
-            parse_bitcoin_address_script(&v.address, network)
-                .map_err(|e| invalid(format!("vaults[{i}].address: {e}")))?;
-            vaults.push(GenesisVault {
-                address: v.address.clone(),
-            });
+            vaults.push(
+                v.to_descriptor(network)
+                    .map_err(|e| invalid(format!("vaults[{i}]: {e}")))?,
+            );
         }
         let genesis = Genesis {
             chain_id,
@@ -136,6 +217,10 @@ impl GenesisJson {
             rotation: RotationParams {
                 activation_delay: self.rotation.activation_delay,
                 max_member_changes_per_update: self.rotation.max_member_changes_per_update,
+            },
+            vault_rotation: VaultRotationParams {
+                grace_l1_blocks: self.vault_rotation.grace_l1_blocks,
+                emergency_delay_l1_blocks: self.vault_rotation.emergency_delay_l1_blocks,
             },
         };
         genesis.validate().map_err(|e| invalid(e.to_string()))?;
@@ -156,6 +241,8 @@ impl GenesisJson {
                 })
             })
             .collect::<Result<Vec<_>, GenesisFileError>>()?;
+        let network = BitcoinNetwork::from_str(&genesis.btc_network)
+            .map_err(|e| invalid(format!("btc_network: {e}")))?;
         Ok(Self {
             chain_id: format!("{:#010x}", genesis.chain_id),
             btc_network: genesis.btc_network.clone(),
@@ -164,13 +251,15 @@ impl GenesisJson {
             vaults: genesis
                 .vaults
                 .iter()
-                .map(|v| GenesisVaultJson {
-                    address: v.address.clone(),
-                })
-                .collect(),
+                .map(|v| GenesisVaultJson::from_descriptor(v, network))
+                .collect::<Result<Vec<_>, _>>()?,
             rotation: GenesisRotationJson {
                 activation_delay: genesis.rotation.activation_delay,
                 max_member_changes_per_update: genesis.rotation.max_member_changes_per_update,
+            },
+            vault_rotation: GenesisVaultRotationJson {
+                grace_l1_blocks: genesis.vault_rotation.grace_l1_blocks,
+                emergency_delay_l1_blocks: genesis.vault_rotation.emergency_delay_l1_blocks,
             },
         })
     }

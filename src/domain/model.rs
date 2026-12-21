@@ -644,6 +644,8 @@ pub struct BlockHeader {
     pub committee_hash: Hash256,
     /// `CommitteeUpdate::hash()` of `Block::committee_update`, zero when the block has none.
     pub committee_update_hash: Hash256,
+    /// `VaultUpdate::hash()` of `Block::vault_update`, zero when the block has none.
+    pub vault_update_hash: Hash256,
     pub height: u64,
     pub prev_block_hash: Hash256,
     pub merkle_root: Hash256,
@@ -657,17 +659,18 @@ pub struct BlockHeader {
 impl BlockHeader {
     /// Canonical domain-separated BLAKE3 hash of the block header.
     pub fn hash(&self) -> Hash256 {
-        let mut buf = [0u8; 4 + 32 + 32 + 8 + 32 * 4 + 8 + 8];
+        let mut buf = [0u8; 4 + 32 * 3 + 8 + 32 * 4 + 8 + 8];
         buf[0..4].copy_from_slice(&self.chain_id.to_le_bytes());
         buf[4..36].copy_from_slice(&self.committee_hash);
         buf[36..68].copy_from_slice(&self.committee_update_hash);
-        buf[68..76].copy_from_slice(&self.height.to_le_bytes());
-        buf[76..108].copy_from_slice(&self.prev_block_hash);
-        buf[108..140].copy_from_slice(&self.merkle_root);
-        buf[140..172].copy_from_slice(&self.utreexo_root_hash);
-        buf[172..204].copy_from_slice(&self.bitcoin_anchor_txid);
-        buf[204..212].copy_from_slice(&self.l1_anchor_height.to_le_bytes());
-        buf[212..220].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf[68..100].copy_from_slice(&self.vault_update_hash);
+        buf[100..108].copy_from_slice(&self.height.to_le_bytes());
+        buf[108..140].copy_from_slice(&self.prev_block_hash);
+        buf[140..172].copy_from_slice(&self.merkle_root);
+        buf[172..204].copy_from_slice(&self.utreexo_root_hash);
+        buf[204..236].copy_from_slice(&self.bitcoin_anchor_txid);
+        buf[236..244].copy_from_slice(&self.l1_anchor_height.to_le_bytes());
+        buf[244..252].copy_from_slice(&self.timestamp.to_le_bytes());
         hash::block_header(&buf)
     }
 
@@ -685,6 +688,8 @@ pub struct Block {
     pub committee_votes: Vec<ValidatorVote>,
     /// On-chain committee change scheduled by this block (bound by `committee_update_hash`).
     pub committee_update: Option<Box<crate::domain::rotation::CommitteeUpdate>>,
+    /// On-chain Peg-In vault change (bound by `vault_update_hash`).
+    pub vault_update: Option<Box<crate::domain::vault::VaultUpdate>>,
 }
 
 impl Block {
@@ -725,6 +730,8 @@ pub struct CompactBlock {
     pub proof_bytes: Vec<u8>,
     /// Sent inline: the header commits to it and no peer can rebuild it from its mempool.
     pub committee_update: Option<Box<crate::domain::rotation::CommitteeUpdate>>,
+    /// Sent inline, like `committee_update`.
+    pub vault_update: Option<Box<crate::domain::vault::VaultUpdate>>,
 }
 
 impl CompactBlock {
@@ -751,6 +758,7 @@ impl CompactBlock {
             spent_utxos: pkg.spent_utxos.clone(),
             proof_bytes: pkg.proof_bytes.clone(),
             committee_update: pkg.block.committee_update.clone(),
+            vault_update: pkg.block.vault_update.clone(),
         })
     }
 }

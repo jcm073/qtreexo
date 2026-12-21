@@ -9,12 +9,13 @@ use blockchain::adapters::p2p_network::{P2pConfig, identify_protocol_version, sp
 use blockchain::domain::bft::{BftVote, VoteKind};
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::error::DomainError;
-use blockchain::domain::genesis::{Genesis, GenesisVault};
+use blockchain::domain::genesis::Genesis;
 use blockchain::domain::model::{
     CommitteeConfig, CommitteeEpoch, CommitteeMember, DEFAULT_CHAIN_ID, MAX_COMMITTEE_SIZE,
 };
 use blockchain::domain::rotation::RotationParams;
 use blockchain::domain::state::StumpValidator;
+use blockchain::domain::vault::{VaultDescriptor, VaultRotationParams};
 use libp2p::identity::Keypair;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,13 +61,20 @@ fn members(seeds: &[MlDsaSecretSeed]) -> Vec<CommitteeMember> {
         .collect()
 }
 
-/// A fresh regtest P2TR vault address.
-fn regtest_vault() -> String {
-    TaprootKeypair::generate()
-        .unwrap()
-        .p2tr_address(BitcoinNetwork::Regtest)
-        .unwrap()
-        .to_string()
+/// A fresh Peg-In vault descriptor.
+fn regtest_vault() -> VaultDescriptor {
+    let key = || {
+        TaprootKeypair::generate()
+            .unwrap()
+            .x_only_public_key()
+            .unwrap()
+            .serialize()
+    };
+    VaultDescriptor {
+        internal_key: key(),
+        recovery_key: key(),
+        timelock_blocks: 144,
+    }
 }
 
 fn genesis(seeds: &[MlDsaSecretSeed]) -> Genesis {
@@ -75,10 +83,9 @@ fn genesis(seeds: &[MlDsaSecretSeed]) -> Genesis {
         btc_network: "regtest".into(),
         timestamp: 1_766_000_000,
         committee: members(seeds),
-        vaults: vec![GenesisVault {
-            address: regtest_vault(),
-        }],
+        vaults: vec![regtest_vault()],
         rotation: RotationParams::default(),
+        vault_rotation: VaultRotationParams::default(),
     }
 }
 
@@ -135,8 +142,15 @@ fn genesis_json_round_trips_and_hash_ignores_formatting() {
         committee.committee_hash,
         g.committee_epoch().unwrap().hash(DEFAULT_CHAIN_ID)
     );
-    assert_eq!(g.vault_address(), Some(g.vaults[0].address.as_str()));
-    assert!(g.vaults[0].address.starts_with("bcrt1p"));
+    assert_eq!(g.vault(), Some(g.vaults[0]));
+    // The file carries the derived address, and it must match the descriptor.
+    let address = file.vaults[0].address.clone().unwrap();
+    assert!(address.starts_with("bcrt1p"), "{address}");
+    assert_eq!(
+        blockchain::adapters::bitcoin_taproot::vault_address(&g.vaults[0], BitcoinNetwork::Regtest)
+            .unwrap(),
+        address
+    );
 }
 
 #[test]
@@ -191,14 +205,36 @@ fn invalid_genesis_files_are_rejected() {
     );
     reject(
         &|v| v["vaults"][0]["address"] = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq".into(),
-        "a mainnet vault on a regtest genesis",
+        "a vault address that does not match its descriptor",
+    );
+    reject(
+        &|v| {
+            let k = v["vaults"][0]["internal_key"].clone();
+            v["vaults"][0]["recovery_key"] = k;
+        },
+        "a vault whose two keys are equal",
+    );
+    reject(
+        &|v| v["vaults"][0]["timelock_blocks"] = 10.into(),
+        "a vault Forced Exit timelock below 144 blocks",
+    );
+    reject(
+        &|v| v["vault_rotation"] = serde_json::json!({"grace_l1_blocks": 2}),
+        "a grace window below 6 L1 blocks",
+    );
+    reject(
+        &|v| {
+            v["vault_rotation"] =
+                serde_json::json!({"grace_l1_blocks": 200, "emergency_delay_l1_blocks": 100})
+        },
+        "an emergency delay shorter than the grace window",
     );
     reject(
         &|v| {
             let vault = v["vaults"][0].clone();
             v["vaults"].as_array_mut().unwrap().push(vault);
         },
-        "two vaults (R1 supports one)",
+        "two genesis vaults",
     );
     reject(&|v| v["extra"] = 1.into(), "an unknown field");
     reject(
@@ -265,6 +301,7 @@ fn committee_hash_binds_blocks_and_votes_to_one_epoch() {
             chain_id: TESTNET,
             committee_hash: epoch0.committee_hash,
             committee_update_hash: [0; 32],
+            vault_update_hash: [0u8; 32],
             height: 60,
             prev_block_hash: [1; 32],
             merkle_root: [0; 32],
@@ -276,6 +313,7 @@ fn committee_hash_binds_blocks_and_votes_to_one_epoch() {
         transactions: Vec::new(),
         committee_votes: Vec::new(),
         committee_update: None,
+        vault_update: None,
     };
     for (i, seed) in s.iter().take(3).enumerate() {
         block.add_validator_vote(i as u16, seed);

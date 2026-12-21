@@ -536,6 +536,7 @@ fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
         chain_id: DEFAULT_CHAIN_ID,
         committee_hash: [0; 32],
         committee_update_hash: [0; 32],
+        vault_update_hash: [0u8; 32],
         height: 2,
         prev_block_hash: t1.new_tip.tip_hash,
         merkle_root: [0u8; 32],
@@ -549,6 +550,7 @@ fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
         transactions: vec![],
         committee_votes: vec![],
         committee_update: None,
+        vault_update: None,
     };
     assert!(matches!(
         StumpValidator::validate_block_stateless(
@@ -576,6 +578,7 @@ fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
         transactions: vec![],
         committee_votes: vec![],
         committee_update: None,
+        vault_update: None,
     };
     assert!(matches!(
         StumpValidator::validate_block_stateless(
@@ -675,6 +678,7 @@ fn consensus_resource_bounds_enforced() {
             chain_id: DEFAULT_CHAIN_ID,
             committee_hash: [0; 32],
             committee_update_hash: [0; 32],
+            vault_update_hash: [0u8; 32],
             height: 1,
             prev_block_hash: [0u8; 32],
             merkle_root: [0u8; 32],
@@ -686,6 +690,7 @@ fn consensus_resource_bounds_enforced() {
         transactions: vec![dummy_tx; MAX_TXS_PER_BLOCK + 1],
         committee_votes: vec![],
         committee_update: None,
+        vault_update: None,
     };
     assert!(matches!(
         StumpValidator::validate_block_stateless(

@@ -43,6 +43,8 @@ pub struct AtomicBlockCommit<'a> {
     /// Committee epoch scheduled by this block's `CommitteeUpdate`, persisted in the same
     /// transaction (and removed by `rollback_tip_atomic` with the block).
     pub new_committee_epoch: Option<&'a CommitteeEpoch>,
+    /// Vault epoch created by this block's `VaultUpdate` (same transaction, same rollback).
+    pub new_vault_epoch: Option<&'a crate::domain::vault::VaultEpoch>,
 }
 
 /// Hexagonal storage port abstracting ACID persistence, O(log N) address UTXO index,
@@ -64,6 +66,12 @@ pub trait StateRepository {
     fn save_committee_epoch(&self, epoch: &CommitteeEpoch) -> Result<(), RepositoryError>;
     /// Epoch with the greatest `activation_height <= height` (cold path: proofs, API).
     fn committee_epoch_at(&self, height: u64) -> Result<Option<CommitteeEpoch>, RepositoryError>;
+    /// All persisted Peg-In vault epochs (ascending `seq`).
+    fn load_vault_epochs(&self) -> Result<Vec<crate::domain::vault::VaultEpoch>, RepositoryError>;
+    fn save_vault_epoch(
+        &self,
+        epoch: &crate::domain::vault::VaultEpoch,
+    ) -> Result<(), RepositoryError>;
     fn load_genesis_hash(&self) -> Result<Option<Hash256>, RepositoryError>;
     fn save_genesis_hash(&self, genesis_hash: &Hash256) -> Result<(), RepositoryError>;
 

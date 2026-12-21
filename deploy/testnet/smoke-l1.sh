@@ -5,9 +5,13 @@
 #   2. the Bridge publishes anchors at every L1_ANCHOR_INTERVAL blocks: a plain `QTRX`
 #      anchor and, at a ZK epoch boundary, a `QTRZ` anchor embedding the epoch proof;
 #      each anchor tx must be confirmed on L1 and pay the recorded Taproot output,
-#   3. (--pegin) a `QPI1` Peg-In deposit to the vault is minted on L2 after 6 confirmations.
+#   3. (--pegin) a `QPI1` Peg-In deposit to the vault is minted on L2 after 6 confirmations,
+#   4. (--vault-rotate) on-chain vault replacement (normal path: committee quorum + consent of
+#      the current vault key + possession of the new keys): deposits to the new vault and to
+#      the old one inside its grace window are minted, a deposit to the old vault after the
+#      window is not, and every node agrees.
 #
-#   ./smoke-l1.sh [--pegin]
+#   ./smoke-l1.sh [--pegin] [--vault-rotate]
 #
 # Env: BRIDGE / NODES (base URLs), ESPLORA (default http://127.0.0.1:3002),
 #      L1_ANCHOR_INTERVAL (4), ZK_EPOCH_BLOCKS (8), TIMEOUT_SECS (300),
@@ -17,7 +21,14 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PEGIN=false
-[[ "${1:-}" == "--pegin" ]] && PEGIN=true
+VAULT_ROTATE=false
+for arg in "$@"; do
+  case "$arg" in
+    --pegin) PEGIN=true ;;
+    --vault-rotate) PEGIN=true; VAULT_ROTATE=true ;;
+    *) echo "usage: $0 [--pegin] [--vault-rotate]" >&2; exit 2 ;;
+  esac
+done
 
 env_val() { sed -n "s/^$1=//p" "$HERE/.env"; }
 QTREEXO_API_TOKEN="${QTREEXO_API_TOKEN:-$(env_val QTREEXO_API_TOKEN)}"
@@ -57,7 +68,7 @@ wait_for() {
 read -r -a ALL <<<"$NODES"
 
 # ---------------------------------------------------------------------------------------
-echo "[1/3] L1 tip tracking"
+echo "[1/4] L1 tip tracking"
 l1_tip="$(esplora /blocks/tip/height)"
 [[ -n "$l1_tip" ]] || { echo "FAIL: Esplora at $ESPLORA is not answering" >&2; exit 1; }
 echo "  Esplora tip: $l1_tip"
@@ -89,7 +100,7 @@ done
 echo "  block $EPOCH agreed by ${#ALL[@]} nodes: ${ref:0:16}…"
 
 # ---------------------------------------------------------------------------------------
-echo "[2/3] Bridge L1 anchors (every $INTERVAL blocks; QTRZ at epoch boundary $EPOCH)"
+echo "[2/4] Bridge L1 anchors (every $INTERVAL blocks; QTRZ at epoch boundary $EPOCH)"
 anchors_ready() {
   local list
   list="$(api "$BRIDGE/l1/anchors")"
@@ -127,34 +138,151 @@ echo "  epoch 1..$EPOCH proof served by the Bridge; QTRZ zk_proof_hash ${zk_hash
 
 # ---------------------------------------------------------------------------------------
 if ! $PEGIN; then
-  echo "[3/3] Peg-In phase skipped (pass --pegin to run it)"
+  echo "[3/4] Peg-In phase skipped (pass --pegin to run it)"
   echo "OK: L1 regtest integration healthy"
   exit 0
 fi
 
-echo "[3/3] Peg-In QPI1 -> L2 mint"
-vault="$(env_val L1_VAULT_ADDRESS)"
-# Fresh recipient: validator PK hashes also receive coinbase rewards, which would mask the mint.
-pkh="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
 chain_id="${QTREEXO_CHAIN_ID:-$(env_val QTREEXO_CHAIN_ID)}"
 chain_id="${chain_id:-0x51545354}" # testnet default, must match docker-compose.yml
 chain_id_hex="$(printf '%08x' "$((chain_id))")" # big-endian u32
-data="51504931${chain_id_hex}${pkh}" # "QPI1" || chain_id || recipient_pk_hash
-dep_txid="$(btc_cli -rpcwallet=miner -named send \
-  outputs="[{\"$vault\":0.005},{\"data\":\"$data\"}]" | jq -r '.txid')"
-[[ -n "$dep_txid" && "$dep_txid" != null ]] || { echo "FAIL: deposit was not broadcast" >&2; exit 1; }
+vaults_json() { api "$BRIDGE/vaults"; }
+l1_tip() { esplora /blocks/tip/height; }
+
+# deposit <address> <sats>: QPI1 deposit to a fresh recipient; prints "<txid> <pk_hash>".
+# Fresh recipients: validator PK hashes also receive coinbase rewards, which would mask a mint.
+deposit() {
+  local addr="$1" sats="$2" pkh data btc txid
+  pkh="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+  data="51504931${chain_id_hex}${pkh}" # "QPI1" || chain_id || recipient_pk_hash
+  btc="$(awk -v s="$sats" 'BEGIN { printf "%.8f", s / 100000000 }')"
+  txid="$(btc_cli -rpcwallet=miner -named send \
+    outputs="[{\"$addr\":$btc},{\"data\":\"$data\"}]" | jq -r '.txid')"
+  [[ -n "$txid" && "$txid" != null ]] || { echo "FAIL: deposit to $addr was not broadcast" >&2; return 1; }
+  echo "$txid $pkh"
+}
+confirmed_height() {
+  local st; st="$(esplora "/tx/$1/status")"
+  [[ "$(jq -r '.confirmed // false' <<<"$st")" == "true" ]] && jq -r '.block_height' <<<"$st"
+}
+balance() { api "$BRIDGE/address/$1/balance" | jq -r '.confirmed // 0'; }
+
+echo "[3/4] Peg-In QPI1 -> L2 mint"
+vault="$(vaults_json | jq -r '.deposit_address // empty')"
+[[ -n "$vault" ]] || { echo "FAIL: the Bridge reports no deposit address (GET /vaults)" >&2; exit 1; }
+read -r dep_txid pkh < <(deposit "$vault" 500000)
 echo "  deposit $dep_txid -> $vault (500000 sats, recipient $pkh)"
 
-dep_confirmed() { [[ "$(esplora "/tx/$dep_txid/status" | jq -r '.confirmed // false')" == "true" ]]; }
+dep_confirmed() { [[ -n "$(confirmed_height "$dep_txid")" ]]; }
 wait_for "deposit confirmed" dep_confirmed
-dep_h="$(esplora "/tx/$dep_txid/status" | jq -r '.block_height')"
+dep_h="$(confirmed_height "$dep_txid")"
 echo "  confirmed at L1 $dep_h; matures at L1 $((dep_h + 6))"
 
 minted() {
-  local b; b="$(api "$BRIDGE/address/$pkh/balance" | jq -r '.confirmed // 0')"
+  local b; b="$(balance "$pkh")"
   printf '\r  recipient L2 balance: %s sats   ' "${b:-?}"
   [[ "$b" == 500000 ]]
 }
 wait_for "Peg-In minted on L2" minted
 echo
-echo "OK: L1 regtest integration healthy (anchors + Peg-In)"
+
+if ! $VAULT_ROTATE; then
+  echo "[4/4] vault rotation skipped (pass --vault-rotate to run it)"
+  echo "OK: L1 regtest integration healthy (anchors + Peg-In)"
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------------------
+echo "[4/4] on-chain vault replacement (normal path)"
+dc() { (cd "$HERE" && docker compose -f docker-compose.yml -f docker-compose.l1.yml "$@"); }
+old_vault="$vault"
+before="$(vaults_json)"
+if [[ "$(jq '.vaults | length' <<<"$before")" != 1 ]]; then
+  echo "FAIL: --vault-rotate needs a fresh chain (genesis vault only)" >&2; exit 1
+fi
+proposal="$(mktemp)"
+echo "  propose (validator-0) -> possession (new keys) -> consent (current key) -> approve (validator-0..2)"
+dc exec -T validator-0 qtreexo vault propose \
+    --internal-key "$(env_val L1_VAULT2_INTERNAL_XONLY)" \
+    --recovery-key "$(env_val L1_VAULT2_RECOVERY_XONLY)" --valid-for 500 \
+  | dc exec -T -e QTREEXO_VAULT_INTERNAL_SK="$(env_val L1_VAULT2_INTERNAL_SK)" \
+      -e QTREEXO_VAULT_RECOVERY_SK="$(env_val L1_VAULT2_RECOVERY_SK)" \
+      validator-0 qtreexo vault pop --proposal - \
+  | dc exec -T -e QTREEXO_VAULT_CURRENT_SK="$(env_val L1_VAULT_INTERNAL_SK)" \
+      validator-0 qtreexo vault sign-current --proposal - \
+  | dc exec -T validator-0 qtreexo vault approve --proposal - --wallet /keys/validator-0.key \
+  | dc exec -T validator-1 qtreexo vault approve --proposal - --wallet /keys/validator-1.key \
+  | dc exec -T validator-2 qtreexo vault approve --proposal - --wallet /keys/validator-2.key \
+  > "$proposal"
+dc exec -T validator-0 qtreexo vault show --proposal - < "$proposal" | sed 's/^/    /'
+if ! dc exec -T validator-0 qtreexo vault show --proposal - < "$proposal" | grep -q 'ready to submit'; then
+  echo "FAIL: the vault proposal is not fully authorized" >&2; rm -f "$proposal"; exit 1
+fi
+# Vault updates are not gossiped: they go to the block builder (the Bridge).
+echo "  submit (Bridge): $(dc exec -T validator-0 qtreexo vault submit --proposal - \
+  --rpc-url http://172.28.0.10:8080 < "$proposal")"
+rm -f "$proposal"
+
+replaced() { [[ "$(vaults_json | jq '.vaults | length')" == 2 ]]; }
+wait_for "vault update included" replaced
+after="$(vaults_json)"
+new_vault="$(jq -r '.deposit_address' <<<"$after")"
+start_new="$(jq -r '.vaults[1].start_l1' <<<"$after")"
+close_old="$(jq -r '.vaults[0].end_l1' <<<"$after")"
+[[ "$new_vault" != "$old_vault" && -n "$new_vault" ]] \
+  || { echo "FAIL: deposit address did not move to the new vault" >&2; exit 1; }
+echo "  new vault $new_vault accepts from L1 $start_new; old vault $old_vault until L1 $close_old (exclusive)"
+for n in "${ALL[@]}"; do
+  got="$(api "$n/vaults" | jq -r '.vault_state_hash')"
+  [[ "$got" == "$(jq -r '.vault_state_hash' <<<"$after")" ]] \
+    || { echo "FAIL: $n disagrees on the vault state" >&2; exit 1; }
+done
+echo "  all ${#ALL[@]} nodes agree on the vault schedule"
+
+# Old vault inside the grace window, and the new vault.
+tip="$(l1_tip)"
+(( tip + 3 < close_old )) || { echo "FAIL: grace window too short to test (tip $tip, close $close_old)" >&2; exit 1; }
+read -r in_txid in_pkh < <(deposit "$old_vault" 210000)
+read -r new_txid new_pkh < <(deposit "$new_vault" 220000)
+echo "  deposits: old vault in window $in_txid, new vault $new_txid"
+both_confirmed() { [[ -n "$(confirmed_height "$in_txid")" && -n "$(confirmed_height "$new_txid")" ]]; }
+wait_for "in-window deposits confirmed" both_confirmed
+in_h="$(confirmed_height "$in_txid")"
+(( in_h < close_old )) || { echo "FAIL: in-window deposit confirmed at $in_h >= $close_old" >&2; exit 1; }
+
+# Old vault after the window closed.
+window_over() { (( $(l1_tip) >= close_old )); }
+wait_for "L1 past the old vault's window ($close_old)" window_over
+read -r late_txid late_pkh < <(deposit "$old_vault" 230000)
+late_confirmed() { [[ -n "$(confirmed_height "$late_txid")" ]]; }
+wait_for "late deposit confirmed" late_confirmed
+late_h="$(confirmed_height "$late_txid")"
+echo "  late deposit $late_txid to the old vault confirmed at L1 $late_h (window closed at $close_old)"
+
+both_minted() {
+  local a b; a="$(balance "$in_pkh")"; b="$(balance "$new_pkh")"
+  printf '\r  minted: old-vault-in-window=%s new-vault=%s   ' "$a" "$b"
+  [[ "$a" == 210000 && "$b" == 220000 ]]
+}
+wait_for "in-window and new-vault deposits minted" both_minted
+echo
+past_late_maturity() {
+  local a; a="$(curl -fsS --max-time 3 "$BRIDGE/health" | jq -r '.l1_anchor_height // 0')"
+  (( a >= late_h + 6 + 2 ))
+}
+wait_for "L2 anchored past the late deposit's maturity" past_late_maturity
+late_bal="$(balance "$late_pkh")"
+[[ "$late_bal" == 0 ]] || { echo "FAIL: deposit after the window was minted ($late_bal sats)" >&2; exit 1; }
+echo "  late deposit not minted (L2 balance 0), as required"
+
+h="$(curl -fsS --max-time 3 "$BRIDGE/health" | jq -r '.height')"
+ref=""
+for n in "${ALL[@]}"; do
+  got="$(api "$n/blocks/$((h - 1))" | jq -r '.hash // empty')"
+  [[ -n "$got" ]] || { echo "FAIL: $n has no block $((h - 1))" >&2; exit 1; }
+  if [[ -z "$ref" ]]; then ref="$got"
+  elif [[ "$got" != "$ref" ]]; then echo "FAIL: fork at $((h - 1)) after the vault replacement" >&2; exit 1
+  fi
+done
+echo "  block $((h - 1)) agreed by ${#ALL[@]} nodes after the replacement"
+echo "OK: L1 regtest integration healthy (anchors + Peg-In + vault rotation)"

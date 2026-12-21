@@ -328,6 +328,14 @@ impl StumpValidator {
         if block.header.committee_update_hash != expected_update_hash {
             return Err(DomainError::CommitteeUpdateHashMismatch);
         }
+        // Same for the vault update (`vault::validate_included_vault_update`, node-side).
+        let expected_vault_hash = match &block.vault_update {
+            Some(update) => update.hash()?,
+            None => [0u8; 32],
+        };
+        if block.header.vault_update_hash != expected_vault_hash {
+            return Err(DomainError::VaultUpdateHashMismatch);
+        }
         let expected_height = prev_tip
             .height
             .checked_add(1)
@@ -780,6 +788,7 @@ impl StumpValidator {
             chain_id: expected_chain_id,
             committee_hash,
             committee_update_hash: [0u8; 32],
+            vault_update_hash: [0u8; 32],
             height: next_height,
             prev_block_hash: prev_tip.tip_hash,
             merkle_root,
@@ -793,6 +802,7 @@ impl StumpValidator {
             transactions,
             committee_votes: Vec::new(),
             committee_update: None,
+            vault_update: None,
         };
 
         // Compute Utreexo adds/spends & validate txs by running stateless validation up to root check:

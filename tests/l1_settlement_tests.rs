@@ -229,6 +229,7 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
             chain_id: DEFAULT_CHAIN_ID,
             committee_hash: [0; 32],
             committee_update_hash: [0; 32],
+            vault_update_hash: [0u8; 32],
             height: 2,
             prev_block_hash: pkg1.block.hash(),
             merkle_root: compute_merkle_root(std::slice::from_ref(&bad_cb)).expect("mr"),
@@ -240,6 +241,7 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
         transactions: vec![bad_cb],
         committee_votes: Vec::new(),
         committee_update: None,
+        vault_update: None,
     };
     for (idx, s) in &voters {
         bad_block.add_validator_vote(*idx, s);
@@ -414,6 +416,7 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
             chain_id: DEFAULT_CHAIN_ID,
             committee_hash: committee.committee_hash,
             committee_update_hash: [0; 32],
+            vault_update_hash: [0u8; 32],
             height: 2,
             prev_block_hash: [0x99; 32],
             merkle_root,
@@ -425,6 +428,7 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
         transactions: txs,
         committee_votes: Vec::new(),
         committee_update: None,
+        vault_update: None,
     };
     for (idx, seed) in committee_seeds.iter().take(3).enumerate() {
         block.add_validator_vote(idx as u16, seed);
@@ -704,6 +708,19 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
     )
     .expect("vault");
     let vault_addr = vault.address(BitcoinNetwork::Signet);
+    // The on-chain descriptor derives exactly this vault.
+    let vault_descriptor = blockchain::domain::vault::VaultDescriptor {
+        internal_key: fed_kp.x_only_public_key().expect("fed xonly").serialize(),
+        recovery_key: recovery_kp
+            .x_only_public_key()
+            .expect("rec xonly")
+            .serialize(),
+        timelock_blocks: FORCED_EXIT_TIMELOCK_L1_BLOCKS,
+    };
+    assert_eq!(
+        vault_descriptor.script_pubkey().expect("descriptor script"),
+        vault.script_pubkey().into_bytes()
+    );
 
     let anchor_kp = TaprootKeypair::generate().expect("anchor kp");
     let anchor_addr = anchor_kp
@@ -817,7 +834,6 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
         BitcoinNetwork::Signet,
         DEFAULT_CHAIN_ID,
     );
-    esplora_cfg.vault_address = Some(vault_addr.to_string());
     esplora_cfg.anchor_keypair = Some(anchor_kp.clone());
     esplora_cfg.anchor_fee_sats = 1_000;
 
@@ -849,6 +865,8 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
     let db = TempDb::new("esplora_e2e");
     let mut cfg = NodeConfig::bridge(&db.path);
     cfg.l1_settlement = settlement;
+    // The node hands the genesis vault to the L1 observer, which then scans it.
+    cfg.vault = Some(vault_descriptor);
     let node = spawn_node_actor(cfg).expect("spawn bridge node");
 
     let kem_pair = Arc::new(PqKemSecretKey::generate().expect("kem"));

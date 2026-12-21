@@ -1,16 +1,16 @@
 use crate::adapters::bitcoin_taproot::{
     ANCHOR_DUST_SATS, BitcoinNetwork, L1FundingUtxo, L1OutputMode, TaprootKeypair,
     build_and_sign_p2mr_anchor_tx, build_and_sign_taproot_anchor_tx, parse_pegin_op_return_script,
+    script_address,
 };
 use crate::domain::crypto::Hash256;
 use crate::domain::l1::{L1AnchorRecord, L2AnchorCommitment};
 use crate::domain::model::{BitcoinL1Origin, MIN_L1_CONFIRMATIONS};
-use crate::ports::settlement::{L1Settlement, ObservedL1PegIn, SettlementError};
+use crate::ports::settlement::{L1Settlement, ObservedL1PegIn, SettlementError, VerifiedPegIn};
 use bitcoin::hashes::Hash;
-use bitcoin::{Address, ScriptBuf, Txid};
+use bitcoin::{Address, Txid};
 use esplora_client::{BlockingClient, EsploraTx};
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -58,6 +58,9 @@ pub struct StaticL1Settlement {
     tip_height: AtomicU64,
     registered_pegins: RwLock<Vec<ObservedL1PegIn>>,
     latest_anchor_txid: RwLock<Hash256>,
+    /// Script reported for unregistered origins while the registry is empty (permissive dev
+    /// mode); empty = none, so the node rejects such Peg-Ins.
+    default_vault_script: RwLock<Vec<u8>>,
 }
 
 impl StaticL1Settlement {
@@ -66,6 +69,14 @@ impl StaticL1Settlement {
             tip_height: AtomicU64::new(initial_l1_height),
             registered_pegins: RwLock::new(Vec::new()),
             latest_anchor_txid: RwLock::new([0u8; 32]),
+            default_vault_script: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Permissive mode (empty registry): unregistered origins are reported as paying `script`.
+    pub fn set_default_vault_script(&self, script: Vec<u8>) {
+        if let Ok(mut guard) = self.default_vault_script.write() {
+            *guard = script;
         }
     }
 
@@ -119,8 +130,13 @@ impl L1Settlement for StaticL1Settlement {
         origin: &BitcoinL1Origin,
         expected_value: u64,
         expected_recipient_pk_hash: &Hash256,
-    ) -> Result<u64, SettlementError> {
-        let confs = self.verify_pegin_confirmations(origin)?;
+    ) -> Result<VerifiedPegIn, SettlementError> {
+        let confirmations = self.verify_pegin_confirmations(origin)?;
+        let mut vault_script = self
+            .default_vault_script
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         if let Ok(guard) = self.registered_pegins.read()
             && !guard.is_empty()
         {
@@ -138,8 +154,12 @@ impl L1Settlement for StaticL1Settlement {
                     "static L1 Peg-In amount or recipient mismatch".into(),
                 ));
             }
+            vault_script = matched.vault_script.clone();
         }
-        Ok(confs)
+        Ok(VerifiedPegIn {
+            confirmations,
+            vault_script,
+        })
     }
 
     fn latest_anchor_txid(&self) -> Hash256 {
@@ -176,7 +196,6 @@ pub struct EsploraConfig {
     pub network: BitcoinNetwork,
     pub output_mode: L1OutputMode,
     pub chain_id: u32,
-    pub vault_address: Option<String>,
     pub anchor_keypair: Option<TaprootKeypair>,
     pub anchor_fee_sats: u64,
     pub timeout_secs: u64,
@@ -190,7 +209,6 @@ impl EsploraConfig {
             network,
             output_mode: L1OutputMode::TaprootP2tr,
             chain_id,
-            vault_address: None,
             anchor_keypair: None,
             anchor_fee_sats: 1_000,
             timeout_secs: 10,
@@ -213,8 +231,8 @@ pub struct BitcoinEsploraSettlement {
     network: BitcoinNetwork,
     output_mode: L1OutputMode,
     chain_id: u32,
-    vault_address: Option<Address>,
-    vault_script: Option<ScriptBuf>,
+    /// Vault scripts to scan (set by the node from the chain's vault schedule).
+    watched_vaults: RwLock<Vec<(Vec<u8>, Address)>>,
     anchor_keypair: Option<TaprootKeypair>,
     anchor_fee_sats: u64,
     cached_tip_height: AtomicU64,
@@ -230,24 +248,6 @@ impl BitcoinEsploraSettlement {
                 "BIP-360 P2MR (SegWit v2) is not yet activated on Bitcoin Mainnet; use P2TR on Mainnet or P2MR on Regtest/BIP-360 forks".into(),
             ));
         }
-
-        let vault_address = match config.vault_address {
-            Some(ref addr_str) => {
-                let parsed = Address::from_str(addr_str.trim()).map_err(|e| {
-                    SettlementError::Taproot(format!("invalid vault address '{addr_str}': {e}"))
-                })?;
-                let checked = parsed
-                    .require_network(config.network.to_bitcoin_network())
-                    .map_err(|e| {
-                        SettlementError::Taproot(format!(
-                            "vault address '{addr_str}' network mismatch: {e}"
-                        ))
-                    })?;
-                Some(checked)
-            }
-            None => None,
-        };
-        let vault_script = vault_address.as_ref().map(|a| a.script_pubkey());
 
         let client = esplora_client::Builder::new(&config.esplora_url)
             .timeout(Duration::from_secs(config.timeout_secs.max(1)))
@@ -266,8 +266,7 @@ impl BitcoinEsploraSettlement {
             network: config.network,
             output_mode: config.output_mode,
             chain_id: config.chain_id,
-            vault_address,
-            vault_script,
+            watched_vaults: RwLock::new(Vec::new()),
             anchor_keypair: config.anchor_keypair,
             anchor_fee_sats: config.anchor_fee_sats,
             cached_tip_height: AtomicU64::new(config.initial_l1_height),
@@ -340,16 +339,33 @@ impl BitcoinEsploraSettlement {
         Ok(recipient)
     }
 
-    /// Every confirmed vault UTXO carrying a valid QPI1 commitment (live Esplora query).
+    fn watched(&self) -> Vec<(Vec<u8>, Address)> {
+        self.watched_vaults
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Every confirmed UTXO of a watched vault carrying a valid QPI1 commitment (live query).
     fn scan_vault_pegins(&self) -> Result<Vec<ObservedL1PegIn>, SettlementError> {
-        let Some(ref vault_addr) = self.vault_address else {
-            return Ok(Vec::new());
-        };
+        let mut observed = Vec::new();
+        for (script, addr) in self.watched() {
+            self.scan_one_vault(&script, &addr, &mut observed)?;
+        }
+        sort_pegins(&mut observed);
+        Ok(observed)
+    }
+
+    fn scan_one_vault(
+        &self,
+        script: &[u8],
+        vault_addr: &Address,
+        observed: &mut Vec<ObservedL1PegIn>,
+    ) -> Result<(), SettlementError> {
         let utxos = self
             .client
             .get_address_utxos(vault_addr)
             .map_err(|e| SettlementError::Connector(e.to_string()))?;
-        let mut observed = Vec::new();
         for utxo in utxos {
             if !utxo.status.confirmed {
                 continue;
@@ -368,15 +384,15 @@ impl BitcoinEsploraSettlement {
                 },
                 amount_sats: utxo.value.to_sat(),
                 recipient_pk_hash,
+                vault_script: script.to_vec(),
             });
         }
-        sort_pegins(&mut observed);
-        Ok(observed)
+        Ok(())
     }
 
     /// Refreshes the in-memory vault deposit snapshot used off the I/O path.
     pub fn refresh_pegin_snapshot(&self) -> Result<(), SettlementError> {
-        if self.vault_address.is_none() {
+        if self.watched().is_empty() {
             return Ok(());
         }
         let pegins = self.scan_vault_pegins()?;
@@ -433,7 +449,7 @@ impl BitcoinEsploraSettlement {
     fn fetch_and_inspect_pegin(
         &self,
         origin: &BitcoinL1Origin,
-    ) -> Result<(EsploraTx, u64, Hash256), SettlementError> {
+    ) -> Result<(EsploraTx, u64, Hash256, Vec<u8>), SettlementError> {
         let txid = Txid::from_byte_array(origin.l1_txid);
         let info = self
             .client
@@ -464,14 +480,7 @@ impl BitcoinEsploraSettlement {
             SettlementError::OriginNotFound(format!("{txid}:{} vout out of range", origin.l1_vout))
         })?;
 
-        if let Some(ref expected_vault_spk) = self.vault_script
-            && &vout.scriptpubkey != expected_vault_spk
-        {
-            return Err(SettlementError::InvalidOriginOutput(format!(
-                "{txid}:{} output script_pubkey does not target the configured L1 vault",
-                origin.l1_vout
-            )));
-        }
+        let vault_script = vout.scriptpubkey.to_bytes();
 
         let recipient_pk_hash = info
             .vout
@@ -485,7 +494,7 @@ impl BitcoinEsploraSettlement {
             })?;
 
         let amount_sats = vout.value.to_sat();
-        Ok((info, amount_sats, recipient_pk_hash))
+        Ok((info, amount_sats, recipient_pk_hash, vault_script))
     }
 }
 
@@ -503,7 +512,7 @@ impl L1Settlement for BitcoinEsploraSettlement {
         prev_l1_anchor: u64,
         current_l1_height: u64,
     ) -> Option<Vec<ObservedL1PegIn>> {
-        if self.vault_address.is_none() {
+        if self.watched().is_empty() {
             return Some(Vec::new());
         }
         let mut pegins = self.fresh_snapshot_pegins()?;
@@ -534,20 +543,24 @@ impl L1Settlement for BitcoinEsploraSettlement {
         origin: &BitcoinL1Origin,
         expected_value: u64,
         expected_recipient_pk_hash: &Hash256,
-    ) -> Result<u64, SettlementError> {
+    ) -> Result<VerifiedPegIn, SettlementError> {
         // Fast path: a fresh snapshot already proves this exact confirmed vault output.
         let tip = self.current_l1_height();
         if tip >= origin.l1_block_height
             && let Some(snapshot) = self.fresh_snapshot_pegins()
-            && snapshot.iter().any(|p| {
+            && let Some(hit) = snapshot.iter().find(|p| {
                 p.origin == *origin
                     && p.amount_sats == expected_value
                     && p.recipient_pk_hash == *expected_recipient_pk_hash
             })
         {
-            return Ok(tip - origin.l1_block_height);
+            return Ok(VerifiedPegIn {
+                confirmations: tip - origin.l1_block_height,
+                vault_script: hit.vault_script.clone(),
+            });
         }
-        let (_info, amount_sats, recipient_pk_hash) = self.fetch_and_inspect_pegin(origin)?;
+        let (_info, amount_sats, recipient_pk_hash, vault_script) =
+            self.fetch_and_inspect_pegin(origin)?;
         if amount_sats != expected_value {
             return Err(SettlementError::InvalidOriginOutput(format!(
                 "L1 output value {amount_sats} sats != claimed L2 Peg-In {expected_value} sats"
@@ -570,7 +583,26 @@ impl L1Settlement for BitcoinEsploraSettlement {
                 origin.l1_block_height
             )));
         }
-        Ok(tip - origin.l1_block_height)
+        Ok(VerifiedPegIn {
+            confirmations: tip - origin.l1_block_height,
+            vault_script,
+        })
+    }
+
+    fn set_watched_vaults(&self, scripts: Vec<Vec<u8>>) {
+        let resolved: Vec<(Vec<u8>, Address)> = scripts
+            .into_iter()
+            .filter_map(|s| match script_address(&s, self.network) {
+                Ok(addr) => Some((s, addr)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "vault script has no address; not watched");
+                    None
+                }
+            })
+            .collect();
+        if let Ok(mut guard) = self.watched_vaults.write() {
+            *guard = resolved;
+        }
     }
 
     fn latest_anchor_txid(&self) -> Hash256 {
@@ -686,12 +718,21 @@ impl L1Settlement for BitcoinEsploraSettlement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     fn esplora(vault: Option<&str>) -> BitcoinEsploraSettlement {
         // Unroutable endpoint: these tests must never perform (or wait on) network I/O.
-        let mut cfg = EsploraConfig::new("http://127.0.0.1:9", BitcoinNetwork::Regtest, 1);
-        cfg.vault_address = vault.map(str::to_string);
-        BitcoinEsploraSettlement::new(cfg).unwrap()
+        let cfg = EsploraConfig::new("http://127.0.0.1:9", BitcoinNetwork::Regtest, 1);
+        let s = BitcoinEsploraSettlement::new(cfg).unwrap();
+        if let Some(addr) = vault {
+            let script = Address::from_str(addr)
+                .unwrap()
+                .assume_checked()
+                .script_pubkey()
+                .into_bytes();
+            s.set_watched_vaults(vec![script]);
+        }
+        s
     }
 
     #[test]
@@ -708,6 +749,7 @@ mod tests {
             },
             amount_sats: 1_000,
             recipient_pk_hash: [1; 32],
+            vault_script: vec![0x51],
         };
         *s.pegin_snapshot.write().unwrap() = Some(PeginSnapshot {
             taken_at: Instant::now(),

@@ -226,6 +226,7 @@ pub struct QtreexoMetrics {
     p2p_compact_block_misses_total: Counter<u64>,
     l1_anchor_height: Gauge<u64>,
     l1_pegouts_committed_total: Counter<u64>,
+    l1_pegin_rejected_vault_total: Counter<u64>,
     api_requests_total: Counter<u64>,
     api_request_duration_seconds: Histogram<f64>,
     api_rejected_total: Counter<u64>,
@@ -302,6 +303,12 @@ impl QtreexoMetrics {
             l1_pegouts_committed_total: meter
                 .u64_counter("qtreexo.l1.pegouts.committed")
                 .with_description("Total L2 Peg-Out burn receipts committed")
+                .build(),
+            l1_pegin_rejected_vault_total: meter
+                .u64_counter("qtreexo.l1.pegin.expired_vault")
+                .with_description(
+                    "QPI1 deposits seen on a vault that did not accept deposits at their L1 height",
+                )
                 .build(),
             api_requests_total: meter
                 .u64_counter("qtreexo.api.requests")
@@ -520,6 +527,10 @@ impl QtreexoMetrics {
     pub fn record_pegout(&self, forced_exit: bool) {
         self.l1_pegouts_committed_total
             .add(1, &[KeyValue::new("forced_exit", forced_exit)]);
+    }
+
+    pub fn record_pegin_expired_vault(&self) {
+        self.l1_pegin_rejected_vault_total.add(1, &[]);
     }
 
     pub fn record_api_request(&self, protocol: &str, route: &str, status: &str, secs: f64) {

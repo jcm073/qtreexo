@@ -78,6 +78,7 @@ fn signed_block(
             chain_id: CHAIN,
             committee_hash: committee.committee_hash,
             committee_update_hash: update.map_or([0u8; 32], |u| u.hash().unwrap()),
+            vault_update_hash: [0u8; 32],
             height,
             prev_block_hash: [0x11; 32],
             merkle_root,
@@ -89,6 +90,7 @@ fn signed_block(
         transactions,
         committee_votes: Vec::new(),
         committee_update: update.map(|u| Box::new(u.clone())),
+        vault_update: None,
     };
     let mut indices: Vec<(u16, &Validator)> = signers
         .iter()
@@ -519,6 +521,7 @@ fn cli_verifies_pegout_proofs_against_the_genesis_file() {
         committee: f.genesis.epoch().members.clone(),
         vaults: Vec::new(),
         rotation: params(),
+        vault_rotation: Default::default(),
     };
     assert_eq!(genesis.committee_config().unwrap(), f.genesis);
     let dir = std::env::temp_dir().join(format!("qtreexo_r4_cli_{}", std::process::id()));

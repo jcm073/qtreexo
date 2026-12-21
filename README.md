@@ -179,7 +179,12 @@ cargo run -- start \
 cargo run -- --chain-id 0x51545354 genesis init --btc-network signet \
   --member <PK0_HEX>:<VAL0_PEER_ID> --member <PK1_HEX>:<VAL1_PEER_ID> \
   --member <PK2_HEX>:<VAL2_PEER_ID> --member <PK3_HEX>:<VAL3_PEER_ID> \
-  --vault-address tb1p... --out genesis.json
+  --vault-internal-key <XONLY_HEX> --vault-recovery-key <XONLY_HEX> --out genesis.json
+#   Cofre de Peg-In (descritor Taproot; o endereço é derivado e gravado no arquivo, nunca digitado):
+#   --vault-internal-key / --vault-recovery-key  chaves x-only (caminho cooperativo / folha de Forced Exit)
+#   --vault-timelock-blocks N                    CSV da folha de Forced Exit (padrão e mínimo 144)
+#   --vault-grace-l1-blocks N                    janela do cofre antigo após uma troca (padrão 144)
+#   --vault-emergency-delay-l1-blocks N          atraso do cofre novo no caminho de emergência (padrão 1008)
 #   Rotação do comitê (regras de consenso, cobertas pelo hash da gênese; nunca flags do `start`):
 #   --activation-delay N               blocos entre a inclusão de uma mudança de comitê e sua ativação (padrão 64, mín. 16)
 #   --max-member-changes-per-update N  limite opcional de trocas por mudança, além do piso fixo (ver seção 4.1)
@@ -244,6 +249,31 @@ qtreexo committee status --rpc-url http://127.0.0.1:8080   # épocas vigente, pe
 - Quem entra começa a votar e quem sai vira observador **sem reiniciar**; allowlist e builder clients seguem o comitê.
 - O nó novo deve estar sincronizado antes das aprovações: rode-o como validador fora do comitê (observador) até a ativação.
 - Provas de Peg-Out de blocos assinados por um comitê rotacionado levam a **cadeia de épocas**: cada passo traz o update, o cabeçalho do bloco que o incluiu e o quorum do comitê anterior sobre ele, então quem conhece só a gênese consegue verificá-las (`verify-peg-out-proof`). Limite de 64 passos por prova; use `--from-epoch` / `?from_epoch=` para partir de uma época recente.
+
+### 4.2 Troca do cofre de Peg-In on-chain (`qtreexo vault`)
+
+O cofre é um descritor Taproot na cadeia (chave interna + folha de Forced Exit). Trocá-lo é uma proposta JSON, como a do comitê ([COMMITTEE_ROTATION.md §10](COMMITTEE_ROTATION.md)):
+
+```bash
+# 1. Proposta a partir do estado de cofres e do comitê do nó (--emergency: sem a chave do cofre atual)
+qtreexo vault propose --rpc-url http://127.0.0.1:8080 \
+  --internal-key <XONLY_NOVO> --recovery-key <XONLY_RECUPERACAO> --valid-for 1000 --out cofre.json
+# 2. Posse das duas chaves novas (BIP-340); segredos também por QTREEXO_VAULT_INTERNAL_SK / _RECOVERY_SK
+qtreexo vault pop --proposal cofre.json --out cofre.json
+# 3. Caminho normal: concordância da chave interna do cofre ATUAL (QTREEXO_VAULT_CURRENT_SK)
+qtreexo vault sign-current --proposal cofre.json --out cofre.json
+# 4. Exatamente o quorum do comitê vigente aprova; conferência offline e envio ao Bridge (builder)
+qtreexo vault approve --proposal cofre.json --wallet val0.key --out cofre.json
+qtreexo vault show --proposal cofre.json             # "ready to submit" quando completa
+qtreexo vault submit --proposal cofre.json --rpc-url http://<bridge>:8080
+qtreexo vault status --rpc-url http://127.0.0.1:8080          # cofres, janelas em altura L1, troca pendente
+qtreexo vault deposit-address --rpc-url http://127.0.0.1:8080 # recusa se a janela do cofre fecha em < 12 blocos L1
+```
+
+- **Janelas em altura do Bitcoin**, a partir da âncora L1 `A` do bloco que inclui a troca: o cofre novo vale para depósitos a partir de `A + 1` (emergência: `A + 1 + emergency_delay_l1_blocks`); o antigo, até `A + 1 + grace_l1_blocks` (exclusive). Um Peg-In vale se o depósito pagou o cofre vigente na altura L1 em que foi confirmado.
+- Na emergência o cofre antigo também fecha após a janela, e há um intervalo sem cofre (Peg-Ins pausados); `GET /vaults` mostra `deposit_address: null`.
+- Depósito num cofre fechado não é cunhado: o nó registra um aviso e a métrica `qtreexo.l1.pegin.expired_vault`. A devolução e a varredura do cofre antigo para o novo são transações L1 feitas por quem guarda as chaves, fora do nó.
+- Updates de cofre não são propagados por gossip: envie ao Bridge, que monta os blocos.
 
 ### 5. Liquidação Bitcoin L1: Peg-Out, Prova de Queima & Âncora Taproot (`anchor-l1`)
 ```bash
@@ -313,14 +343,16 @@ O overlay [`docker-compose.l1.yml`](deploy/testnet/docker-compose.l1.yml) adicio
 ```bash
 docker build -t qtreexo:local .
 cd deploy/testnet
-./gen-keys.sh                 # + chave P2P do Bridge, signer de âncora e vault de Peg-In (regtest)
+./gen-keys.sh                 # + chave P2P do Bridge, signer de âncora e 2 cofres de Peg-In (regtest)
 docker compose -f docker-compose.yml -f docker-compose.l1.yml up -d --wait   # Esplora em 127.0.0.1:3002
 ./smoke-l1.sh --pegin         # topo L1 nos 5 nós, âncoras QTRX/QTRZ confirmadas, prova de época, Peg-In QPI1
+./smoke-l1.sh --vault-rotate  # + troca do cofre na cadeia (cadeia nova): depósitos no cofre novo e no antigo dentro e fora da janela
 docker compose -f docker-compose.yml -f docker-compose.l1.yml down
 ```
 
 - **Minerador (`l1-miner.sh`):** cria a carteira `miner`, minera até o bloco 101 e manda 20 UTXOs ao endereço Taproot do signer de âncoras. Antes, confere que o endereço derivado pelo nó bate com o `deriveaddresses` do Bitcoin Core. Depois minera 1 bloco a cada 5 s.
-- **Peg-In (`--pegin`):** o smoke envia 0,005 BTC ao vault com um `OP_RETURN` `QPI1 || chain_id || pk_hash`. Após 6 confirmações (`MIN_L1_CONFIRMATIONS`, regra de consenso), confere que os 500000 sats foram mintados na L2.
+- **Troca de cofre (`--vault-rotate`):** `qtreexo vault propose → pop → sign-current → approve` (validadores 0..2) e `submit` ao Bridge. Confere que o cofre novo e o antigo dentro da janela (`grace_l1_blocks`, 24 na gênese da testnet) cunham, que um depósito no antigo depois da janela não cunha, e que os 5 nós concordam.
+- **Peg-In (`--pegin`):** o smoke pega o endereço em `GET /vaults` e envia 0,005 BTC ao cofre com um `OP_RETURN` `QPI1 || chain_id || pk_hash`. Após 6 confirmações (`MIN_L1_CONFIRMATIONS`, regra de consenso), confere que os 500000 sats foram mintados na L2.
 - **Sem senha de RPC:** o `bitcoind` usa só autenticação por cookie. O `.cookie` é novo a cada start, montado somente leitura no Esplora e no minerador, e a porta RPC não é publicada no host.
 
 **Validadores *stateless* e blocos do Bridge.** Validadores sem estado não conseguem montar blocos com Peg-Ins ou transações de usuários. Quando é a vez deles de propor, pedem um bloco candidato ao Bridge (`--block-builder-peer <PeerId do Bridge>`, obtido com `qtreexo p2p-peer-id --key <arquivo>`). O tempo de espera é `--block-builder-timeout-ms` (padrão 800 ms), limitado a 3/4 do timeout da rodada. O candidato só é aceito se:
