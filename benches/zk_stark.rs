@@ -77,6 +77,7 @@ fn build_zk_fixture(epoch_len: usize) -> Result<ZkBenchFixture, std::io::Error> 
                 header: BlockHeader {
                     chain_id: DEFAULT_CHAIN_ID,
                     committee_hash: [0; 32],
+                    committee_update_hash: [0; 32],
                     height: h,
                     prev_block_hash: prev_hash,
                     merkle_root,
@@ -87,6 +88,7 @@ fn build_zk_fixture(epoch_len: usize) -> Result<ZkBenchFixture, std::io::Error> 
                 },
                 transactions,
                 committee_votes: Vec::new(),
+                committee_update: None,
             },
             spent_utxos,
             proof_bytes: Vec::new(),

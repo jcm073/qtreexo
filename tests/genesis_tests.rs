@@ -13,6 +13,7 @@ use blockchain::domain::genesis::{Genesis, GenesisVault};
 use blockchain::domain::model::{
     CommitteeConfig, CommitteeEpoch, CommitteeMember, DEFAULT_CHAIN_ID, MAX_COMMITTEE_SIZE,
 };
+use blockchain::domain::rotation::RotationParams;
 use blockchain::domain::state::StumpValidator;
 use libp2p::identity::Keypair;
 use std::path::PathBuf;
@@ -77,6 +78,7 @@ fn genesis(seeds: &[MlDsaSecretSeed]) -> Genesis {
         vaults: vec![GenesisVault {
             address: regtest_vault(),
         }],
+        rotation: RotationParams::default(),
     }
 }
 
@@ -262,6 +264,7 @@ fn committee_hash_binds_blocks_and_votes_to_one_epoch() {
         header: blockchain::domain::model::BlockHeader {
             chain_id: TESTNET,
             committee_hash: epoch0.committee_hash,
+            committee_update_hash: [0; 32],
             height: 60,
             prev_block_hash: [1; 32],
             merkle_root: [0; 32],
@@ -272,6 +275,7 @@ fn committee_hash_binds_blocks_and_votes_to_one_epoch() {
         },
         transactions: Vec::new(),
         committee_votes: Vec::new(),
+        committee_update: None,
     };
     for (i, seed) in s.iter().take(3).enumerate() {
         block.add_validator_vote(i as u16, seed);

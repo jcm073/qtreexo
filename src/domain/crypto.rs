@@ -42,6 +42,10 @@ const CTX_BFT_PREVOTE: &str = "blockchain v3 bft-prevote";
 const CTX_BFT_PRECOMMIT_NIL: &str = "blockchain v3 bft-precommit-nil";
 const CTX_COMMITTEE_EPOCH: &str = "blockchain v3 committee-epoch";
 const CTX_GENESIS: &str = "blockchain v3 genesis";
+const CTX_COMMITTEE_UPDATE: &str = "blockchain v3 committee-update";
+const CTX_COMMITTEE_UPDATE_BODY: &str = "blockchain v3 committee-update-body";
+const CTX_COMMITTEE_APPROVAL: &str = "blockchain v3 committee-approval";
+const CTX_COMMITTEE_POSSESSION: &str = "blockchain v3 committee-possession";
 const CTX_MERKLE_LEAF: &str = "blockchain v1 merkle-leaf";
 const CTX_MERKLE_NODE: &str = "blockchain v1 merkle-node";
 const CTX_UTREEXO_STUMP: &str = "blockchain v1 utreexo-stump";
@@ -172,6 +176,27 @@ pub mod hash {
     #[inline]
     pub fn genesis(material: &[u8]) -> Hash256 {
         blake3::derive_key(CTX_GENESIS, material)
+    }
+
+    /// Commitment to a full committee update (`BlockHeader::committee_update_hash`).
+    #[inline]
+    pub fn committee_update(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_COMMITTEE_UPDATE, material)
+    }
+
+    #[inline]
+    pub fn committee_update_body(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_COMMITTEE_UPDATE_BODY, material)
+    }
+
+    #[inline]
+    pub fn committee_approval(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_COMMITTEE_APPROVAL, material)
+    }
+
+    #[inline]
+    pub fn committee_possession(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_COMMITTEE_POSSESSION, material)
     }
 
     #[inline]

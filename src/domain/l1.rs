@@ -247,6 +247,7 @@ impl PegOutBurnProof {
             header: self.block_header.clone(),
             transactions: Vec::new(),
             committee_votes: self.committee_votes.clone(),
+            committee_update: None,
         };
         StumpValidator::verify_committee_quorum(&committee, &header_only_block)?;
 

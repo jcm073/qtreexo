@@ -7,6 +7,7 @@
 use crate::domain::crypto::{Hash256, hash};
 use crate::domain::error::DomainError;
 use crate::domain::model::{CommitteeConfig, CommitteeEpoch, CommitteeMember};
+use crate::domain::rotation::RotationParams;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of Peg-In vaults a genesis may declare. Vault rotation (`VaultUpdate`,
@@ -35,6 +36,8 @@ pub struct Genesis {
     pub timestamp: u64,
     pub committee: Vec<CommitteeMember>,
     pub vaults: Vec<GenesisVault>,
+    /// Committee rotation rules of this network (activation delay, optional change limit).
+    pub rotation: RotationParams,
 }
 
 impl Genesis {
@@ -49,6 +52,7 @@ impl Genesis {
             ));
         }
         self.committee_epoch()?;
+        self.rotation.validate()?;
         if self.btc_network.is_empty() || self.btc_network.len() > MAX_BTC_NETWORK_LEN {
             return Err(DomainError::InvalidGenesis("invalid btc_network"));
         }

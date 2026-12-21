@@ -178,6 +178,10 @@ cargo run -- --chain-id 0x51545354 genesis init --btc-network signet \
   --member <PK0_HEX>:<VAL0_PEER_ID> --member <PK1_HEX>:<VAL1_PEER_ID> \
   --member <PK2_HEX>:<VAL2_PEER_ID> --member <PK3_HEX>:<VAL3_PEER_ID> \
   --vault-address tb1p... --out genesis.json
+#   Rotação do comitê (regras de consenso, cobertas pelo hash da gênese; nunca flags do `start`):
+#   --activation-delay N               blocos entre a inclusão de uma mudança de comitê e sua ativação (padrão 64, mín. 16)
+#   --max-member-changes-per-update N  limite opcional de trocas por mudança, além do piso fixo (ver seção 4.1)
+#   Produção: comitês 3f+1 (7 → f = 2, 10 → f = 3); o `genesis init` avisa quando N não é 3f+1.
 cargo run -- genesis hash --genesis genesis.json   # identidade da rede (hash da codificação canônica)
 
 # Nó Validator participando ao vivo do Consenso BFT Distribuído (comitê N >= 4)
@@ -195,7 +199,7 @@ cargo run -- start \
   --bft-timeout-ms 3000 \
   --reward-to <VAL0_PK_HASH_HEX> \
   --block-builder-peer <BRIDGE_PEER_ID> \
-  --p2p-allow-peer <BRIDGE_PEER_ID>  # o comitê da gênese já é aceito; o Bridge é o peer extra
+  --p2p-allow-peer <BRIDGE_PEER_ID>  # o comitê on-chain (vigente e pendente) já é aceito; o Bridge é o peer extra
 
 # Nó Bridge conectado ao Bitcoin L1 Signet via Esplora (auto Peg-In + ancoragem Taproot a cada 10 blocos)
 cargo run -- start \
@@ -208,6 +212,35 @@ cargo run -- start \
   --l1-output-mode p2tr \
   --l1-anchor-interval 10
 ```
+
+### 4.1 Rotação do comitê on-chain (`qtreexo committee`)
+
+Entrada, saída e troca de chave de validadores sem nova cadeia ([COMMITTEE_ROTATION.md](COMMITTEE_ROTATION.md)). Uma mudança de comitê é uma proposta JSON que circula entre os operadores; nenhuma chave passa pela API:
+
+```bash
+# 1. Proposta a partir do comitê mais recente do nó (membros mantêm a ordem; saídas removem, entradas vão ao fim)
+qtreexo committee propose --rpc-url http://127.0.0.1:8080 \
+  --add <PK_NOVO_HEX>:<PEER_ID_NOVO> --remove <PEER_ID_QUE_SAI> --valid-for 1000 --out proposta.json
+# 2. Cada membro NOVO prova a posse das duas chaves (ML-DSA do keystore + identidade libp2p do nó)
+qtreexo committee pop --proposal proposta.json --wallet novo.key --p2p-key novo_p2p.key --out proposta.json
+# 3. Exatamente o quorum do comitê vigente aprova com a chave de consenso (um por vez, em máquinas diferentes)
+qtreexo committee approve --proposal proposta.json --wallet val0.key --out proposta.json
+# 4. Conferência offline e envio; o update é propagado por gossip e incluído pelo builder
+qtreexo committee show --proposal proposta.json      # "ready to submit" quando completa
+qtreexo committee submit --proposal proposta.json --rpc-url http://127.0.0.1:8080
+qtreexo committee status --rpc-url http://127.0.0.1:8080   # épocas vigente, pendente e anteriores
+```
+
+- `--proposal -` lê da entrada padrão e, sem `--out`, a saída vai para a saída padrão (dá para encadear com `docker exec`/`ssh`).
+- Token da API em `--api-token` ou `QTREEXO_API_TOKEN`; a senha do keystore em `--password` ou `QTREEXO_VALIDATOR_PASSWORD`.
+- **Regras (consenso):**
+  - os membros que permanecem (mesma chave) precisam formar o quorum do comitê novo, então com N = 4 só se troca 1 por vez e 4 → 7 exige passos (4 → 5 → 7);
+  - o limite opcional `rotation.max_member_changes_per_update` da gênese se soma a esse piso;
+  - a proposta expira em `valid_until_height`;
+  - só uma mudança pendente por vez;
+  - ela ativa `rotation.activation_delay` blocos depois do bloco que a inclui.
+- Quem entra começa a votar e quem sai vira observador **sem reiniciar**; allowlist e builder clients seguem o comitê.
+- O nó novo deve estar sincronizado antes das aprovações: rode-o como validador fora do comitê (observador) até a ativação.
 
 ### 5. Liquidação Bitcoin L1: Peg-Out, Prova de Queima & Âncora Taproot (`anchor-l1`)
 ```bash
@@ -229,23 +262,24 @@ cargo run -- peg-out-proof --db-path ./pql2_bridge.redb --txid <L2_TXID_HEX> --v
 cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network regtest --l1-output-mode p2mr --dry-run
 ```
 
-### 6. Testnet multi-nó com Docker (1 Bridge + 4 Validadores BFT)
+### 6. Testnet multi-nó com Docker (1 Bridge + 4 Validadores BFT + 1 reserva)
 
 Imagem multi-stage mínima (`Dockerfile`: binário `qtreexo` sobre `gcr.io/distroless/cc-debian12:nonroot` fixada por digest — só glibc + certificados, sem shell/gerenciador de pacotes, uid 65532; healthcheck nativo via `qtreexo healthcheck`) e testnet local em [deploy/testnet](deploy/testnet): 1 Bridge (estado completo, sem voto) + 4 Validadores *stateless* formando o comitê BFT (quórum 3/4, tolera 1 falha).
 
 ```bash
 docker build -t qtreexo:local .
 cd deploy/testnet
-./gen-keys.sh                 # 4 keystores ML-DSA-65 cifrados + .env (comitê, senhas, token API)
-docker compose up -d --wait   # REST: bridge 127.0.0.1:8080 · validadores 8081-8084 | gRPC 50051 | /metrics 9090
-./smoke.sh --crash            # consenso nos 5 nós + derruba validator-3 (3/4 seguem) + catch-up ao reiniciar
+./gen-keys.sh                 # 4 keystores do comitê + 1 reserva (validator-4) + .env (comitê, senhas, token API)
+docker compose up -d --wait   # REST: bridge 127.0.0.1:8080 · validadores 8081-8084 · reserva 8085 | gRPC 50051 | /metrics 9090
+./smoke.sh --crash --rotate   # consenso nos 5 nós + derruba validator-3 (3/4 seguem) + catch-up ao reiniciar
+                              # + rotação on-chain: validator-3 sai, validator-4 entra e vota (seção 4.1)
                               # + todo gossip validado antes do repasse, sem rejeições (/metrics)
 curl -s 127.0.0.1:8080/health # altura e chain id (aberto)
 curl -s -H "Authorization: Bearer $(sed -n 's/^QTREEXO_API_TOKEN=//p' .env)" 127.0.0.1:8081/metrics  # Prometheus
 docker compose down           # dados persistem em ./data; `rm -rf data keys .env` para resetar o comitê
 ```
 
-Os nós se conectam via `--bootstrap-peer` e **rediscam a cada 15 s** os pares ainda inalcançáveis, então a ordem de inicialização e reinícios não importam (o mDNS fica desligado por padrão). A testnet usa o chain id próprio `0x51545354` ("QTST", `QTREEXO_CHAIN_ID` no `.env`), isolado da rede padrão. O `gen-keys.sh` também gera as identidades P2P de todos os nós e a gênese (`keys/genesis.json`, e `keys/genesis-l1.json` com o cofre para o overlay L1): cada validador só aceita conexões do comitê e do Bridge (`--p2p-allow-peer`), e o Bridge só monta blocos candidatos para o comitê. A senha do keystore vem de `QTREEXO_VALIDATOR_PASSWORD` (não aparece em `ps`), e `SIGTERM` (`docker stop`/`systemctl stop`) executa o shutdown gracioso. O mesmo cenário roda no CI a cada push (job `testnet`).
+Os nós se conectam via `--bootstrap-peer` e **rediscam a cada 15 s** os pares ainda inalcançáveis, então a ordem de inicialização e reinícios não importam (o mDNS fica desligado por padrão). A testnet usa o chain id próprio `0x51545354` ("QTST", `QTREEXO_CHAIN_ID` no `.env`), isolado da rede padrão. O `gen-keys.sh` também gera as identidades P2P de todos os nós e a gênese (`keys/genesis.json`, e `keys/genesis-l1.json` com o cofre para o overlay L1): cada validador só aceita conexões do comitê on-chain e do Bridge (`--p2p-allow-peer`), e o Bridge só monta blocos candidatos para o comitê. O `validator-4` fica fora do comitê da gênese (`activation_delay = 16`): roda como observador, sincronizando pelo Bridge, até o `--rotate` colocá-lo no lugar do `validator-3`. A senha do keystore vem de `QTREEXO_VALIDATOR_PASSWORD` (não aparece em `ps`), e `SIGTERM` (`docker stop`/`systemctl stop`) executa o shutdown gracioso. O mesmo cenário roda no CI a cada push (job `testnet`).
 
 #### 6.1 Testnet com Bitcoin L1 regtest (`bitcoind` + Esplora) e `--zk-prover`
 
@@ -330,6 +364,8 @@ O workflow [`release.yml`](.github/workflows/release.yml) compila cada arquitetu
 | `GET /blocks/{height}` | Retorna o bloco e seu hash canônico |
 | `GET /address/{pk_hash}/balance` | Saldo total e lista de UTXOs (em nós `bridge`) |
 | `GET /mempool` | Contagem, taxas acumuladas e `txids` ordenados por fee rate |
+| `GET /committee` | Cronograma do comitê: épocas (membros, quorum, `committee_hash`, altura de ativação), época vigente e pendente, update no pool |
+| `POST /committee/updates` | Submete uma proposta de mudança de comitê completa (`qtreexo committee submit`); `409` se o comitê pai não é o mais recente do nó |
 | `POST /tx` | Submete transação (`{"tx_hex": "..."}`) para validação na mempool e propagação P2P |
 | `GET /kem/pubkey` | Retorna a chave pública **ML-KEM-768** do nó (`ML-KEM-768+BLAKE3-KDF+ChaCha20Poly1305`) |
 | `POST /tx/sealed` | Recebe envelope cifrado `PqSealedEnvelope` (`{"envelope_hex": "..."}`), decapsula em memória e submete a transação |
@@ -405,7 +441,7 @@ No CI, o job `fuzz` roda cada alvo por 60 s (nightly fixada) e publica os *crash
 ### Testes ponta a ponta em Docker
 
 No CI, a cada push:
-- **`testnet`:** `smoke.sh --crash`, com consenso BFT, queda de um validador e catch-up.
+- **`testnet`:** `smoke.sh --crash --rotate`, com consenso BFT, queda de um validador, catch-up e rotação on-chain do comitê (troca do validador 3 pelo 4 com a rede no ar).
 - **`testnet-l1`:** `smoke-l1.sh --pegin`, com Bitcoin L1 regtest, âncoras `QTRX`/`QTRZ`, prova de época ZK e Peg-In `QPI1`.
 
 Veja as [seções 6 e 6.1](#6-testnet-multi-nó-com-docker-1-bridge--4-validadores-bft).

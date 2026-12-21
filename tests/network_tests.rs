@@ -401,7 +401,8 @@ impl ScoreLine {
                 listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
                 identity_path: Some(ids[1].path.clone()),
                 metrics: metrics_victim,
-                bft_committee: victim_committee,
+                bft_committee: victim_committee
+                    .map(blockchain::domain::rotation::CommitteeSchedule::new),
                 ..P2pConfig::default()
             },
             nodes[1].clone(),
@@ -593,7 +594,7 @@ async fn forged_bft_votes_are_dropped_and_graylist_the_sender() {
         let forged = BftVote::sign(
             DEFAULT_CHAIN_ID,
             &committee_hash,
-            100 + height,
+            20 + height, // within the committee horizon (tip + activation delay)
             0,
             VoteKind::Prevote,
             2,

@@ -40,6 +40,9 @@ pub struct AtomicBlockCommit<'a> {
     pub forest_checkpoint_bytes: Option<&'a [u8]>,
     /// Peg-Out burn receipts emitted in this block, persisted atomically outside Utreexo.
     pub pegout_receipts: &'a [PegOutReceipt],
+    /// Committee epoch scheduled by this block's `CommitteeUpdate`, persisted in the same
+    /// transaction (and removed by `rollback_tip_atomic` with the block).
+    pub new_committee_epoch: Option<&'a CommitteeEpoch>,
 }
 
 /// Hexagonal storage port abstracting ACID persistence, O(log N) address UTXO index,

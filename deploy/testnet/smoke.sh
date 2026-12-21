@@ -5,20 +5,32 @@
 #   3. (--crash) with validator-3 stopped (f = 1), the remaining 3/4 quorum keeps
 #      finalizing and every live node agrees again; validator-3 is then restarted
 #      and must catch up,
-#   4. every node validated its gossip before relay with zero rejections (/metrics).
+#   4. (--rotate) on-chain committee rotation: validator-3 is swapped for the spare
+#      validator-4 (propose -> possession proof -> 3 approvals -> submit, all with the
+#      `qtreexo committee` CLI inside the containers); after activation validator-2 and
+#      validator-3 are stopped, so blocks can only be finalized if validator-4 votes,
+#   5. every node validated its gossip before relay with zero rejections (/metrics).
 #
-#   ./smoke.sh [--crash]
+#   ./smoke.sh [--crash] [--rotate]
 #
 # Env: NODES (space-separated base URLs), TARGET_HEIGHT (default 5),
 #      QTREEXO_CHAIN_ID (read from .env if unset, default 0x51545354),
 #      TIMEOUT_SECS (default 120), QTREEXO_API_TOKEN (read from .env if unset),
 #      CRASH_STOP_CMD / CRASH_START_CMD (how to stop/start the last node; default:
-#      docker compose stop/start validator-3).
+#      docker compose stop/start validator-3), SPARE_NODE (validator-4 REST URL).
+#      --rotate needs jq and a fresh chain (genesis committee still in force).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRASH=false
-[[ "${1:-}" == "--crash" ]] && CRASH=true
+ROTATE=false
+for arg in "$@"; do
+  case "$arg" in
+    --crash) CRASH=true ;;
+    --rotate) ROTATE=true ;;
+    *) echo "usage: $0 [--crash] [--rotate]" >&2; exit 2 ;;
+  esac
+done
 
 if [[ -z "${QTREEXO_API_TOKEN:-}" && -f "$HERE/.env" ]]; then
   QTREEXO_API_TOKEN="$(sed -n 's/^QTREEXO_API_TOKEN=//p' "$HERE/.env")"
@@ -30,6 +42,7 @@ fi
 EXPECTED_CHAIN_ID="$((${QTREEXO_CHAIN_ID:-0x51545354}))" # decimal, as served by /health
 TARGET_HEIGHT="${TARGET_HEIGHT:-5}"
 TIMEOUT_SECS="${TIMEOUT_SECS:-120}"
+SPARE_NODE="${SPARE_NODE:-http://127.0.0.1:8085}"
 CRASH_STOP_CMD="${CRASH_STOP_CMD:-docker compose -f '$HERE/docker-compose.yml' stop validator-3}"
 CRASH_START_CMD="${CRASH_START_CMD:-docker compose -f '$HERE/docker-compose.yml' start validator-3}"
 
@@ -135,16 +148,89 @@ max_height() {
   echo "$m"
 }
 
-read -r -a ALL <<<"$NODES"
+# Runs in this directory so COMPOSE_FILE (e.g. the L1 overlay) is honoured.
+dc() { (cd "$HERE" && docker compose "$@"); }
+env_value() { sed -n "s/^$1=//p" "$HERE/.env"; }
+committee_json() { curl -fsS --max-time 5 "${auth[@]}" "$1/committee" 2>/dev/null || true; }
 
-echo "[1/2] waiting for ${#ALL[@]} nodes to finalize height >= $TARGET_HEIGHT"
+# rotate_committee: validator-3 -> validator-4 through an on-chain committee update.
+rotate_committee() {
+  local pk4 peer4 peer3 proposal
+  pk4="$(env_value VALIDATOR_PK_4)"; peer4="$(env_value VALIDATOR_PEER_ID_4)"
+  peer3="$(env_value VALIDATOR_PEER_ID_3)"
+  if [[ -z "$pk4" || -z "$peer4" || -z "$peer3" ]]; then
+    echo "FAIL: .env has no spare validator-4 (re-run ./gen-keys.sh --force)" >&2; return 1
+  fi
+  local before; before="$(committee_json "${ALL[0]}" | jq -r '.current_epoch')"
+  if [[ "$before" != "0" ]]; then
+    echo "FAIL: --rotate needs a fresh chain (committee epoch is '${before}')" >&2; return 1
+  fi
+
+  echo "      propose (validator-0) -> possession proof (validator-4) -> approve (validator-0..2)"
+  proposal="$(mktemp)"
+  dc exec -T validator-0 qtreexo committee propose \
+      --add "$pk4:$peer4" --remove "$peer3" --valid-for 500 \
+    | dc exec -T validator-4 qtreexo committee pop --proposal - \
+      --wallet /keys/validator-4.key --p2p-key /keys/validator-4-p2p.key \
+    | dc exec -T validator-0 qtreexo committee approve --proposal - --wallet /keys/validator-0.key \
+    | dc exec -T validator-1 qtreexo committee approve --proposal - --wallet /keys/validator-1.key \
+    | dc exec -T validator-2 qtreexo committee approve --proposal - --wallet /keys/validator-2.key \
+    > "$proposal"
+  dc exec -T validator-0 qtreexo committee show --proposal - < "$proposal" | sed 's/^/        /'
+  if ! dc exec -T validator-0 qtreexo committee show --proposal - < "$proposal" \
+      | grep -q 'ready to submit'; then
+    echo "FAIL: the proposal is not fully authorized" >&2; rm -f "$proposal"; return 1
+  fi
+  # Submitted to a stateless validator: the update reaches the Bridge (builder) via gossip.
+  echo "      submit (validator-1): $(dc exec -T validator-1 qtreexo committee submit --proposal - < "$proposal")"
+  rm -f "$proposal"
+
+  local deadline=$((SECONDS + TIMEOUT_SECS)) activation=""
+  while :; do
+    activation="$(committee_json "${ALL[0]}" \
+      | jq -r '.epochs[] | select(.epoch == 1) | .activation_height' 2>/dev/null || true)"
+    [[ -n "$activation" ]] && break
+    if (( SECONDS >= deadline )); then
+      echo "FAIL: the committee update was not included within ${TIMEOUT_SECS}s" >&2; return 1
+    fi
+    sleep 2
+  done
+  echo "      epoch 1 scheduled, activates at height $activation"
+  wait_all_at_least "$((activation + 2))" "${WITH_SPARE[@]}"
+  assert_same_hash "$((activation + 2))" "${WITH_SPARE[@]}"
+  for n in "${WITH_SPARE[@]}"; do
+    local cur; cur="$(committee_json "$n" | jq -r '.current_epoch')"
+    if [[ "$cur" != "1" ]]; then
+      echo "FAIL: $n reports committee epoch '${cur}', expected 1" >&2; return 1
+    fi
+  done
+  echo "      every node signs with committee epoch 1"
+
+  echo "      stopping validator-2 and validator-3: quorum 3 of {0,1,2,4} needs validator-4"
+  dc stop validator-2 validator-3 >/dev/null
+  local live=("${ALL[0]}" "${ALL[1]}" "${ALL[2]}" "$SPARE_NODE")
+  local target=$(( $(max_height "${live[@]}") + 3 ))
+  wait_all_at_least "$target" "${live[@]}"
+  assert_same_hash "$target" "${live[@]}"
+
+  echo "      restarting them (validator-3 is now an observer and must still catch up)"
+  dc start validator-2 validator-3 >/dev/null
+  wait_all_at_least "$target" "${WITH_SPARE[@]}"
+  assert_same_hash "$target" "${WITH_SPARE[@]}"
+}
+
+read -r -a ALL <<<"$NODES"
+WITH_SPARE=("${ALL[@]}" "$SPARE_NODE")
+STEPS=2; $ROTATE && STEPS=3
+
+echo "[1/$STEPS] waiting for ${#ALL[@]} nodes to finalize height >= $TARGET_HEIGHT"
 wait_all_at_least "$TARGET_HEIGHT" "${ALL[@]}"
 assert_same_hash "$TARGET_HEIGHT" "${ALL[@]}"
 assert_chain_id "${ALL[@]}"
 
 if $CRASH; then
   LIVE=("${ALL[@]:0:${#ALL[@]}-1}")
-  echo "[2/2] crash fault: stopping validator-3 (quorum 3/4 must keep going)"
+  echo "[2/$STEPS] crash fault: stopping validator-3 (quorum 3/4 must keep going)"
   bash -c "$CRASH_STOP_CMD" >/dev/null
   target=$(( $(max_height "${LIVE[@]}") + 3 ))
   wait_all_at_least "$target" "${LIVE[@]}"
@@ -155,8 +241,14 @@ if $CRASH; then
   wait_all_at_least "$target" "${ALL[@]}"
   assert_same_hash "$target" "${ALL[@]}"
 else
-  echo "[2/2] crash-fault phase skipped (pass --crash to run it)"
+  echo "[2/$STEPS] crash-fault phase skipped (pass --crash to run it)"
 fi
-assert_gossip_validation "${ALL[@]}"
+if $ROTATE; then
+  echo "[3/$STEPS] committee rotation: validator-3 -> validator-4"
+  rotate_committee
+  assert_gossip_validation "${WITH_SPARE[@]}"
+else
+  assert_gossip_validation "${ALL[@]}"
+fi
 
 echo "OK: testnet healthy"

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Generates the 4 BFT validator keystores (ML-DSA-65, Argon2id + ChaCha20-Poly1305),
+# Generates the 4 BFT validator keystores (ML-DSA-65, Argon2id + ChaCha20-Poly1305) plus a
+# spare validator-4 that is NOT in the genesis committee (it joins via `smoke.sh --rotate`),
 # the Bitcoin L1 regtest keys (anchor signer + Peg-In vault, for docker-compose.l1.yml),
 # the network genesis files and the `.env` consumed by docker compose:
 #   keys/genesis.json     committee (ML-DSA keys + PeerIds), no vault  -> base testnet
+#                         (rotation.activation_delay = 16: committee changes activate fast)
 #   keys/genesis-l1.json  same committee + the regtest Peg-In vault     -> L1 overlay
 # The two are different networks (different genesis hashes), as they must be: a vault is
 # part of consensus.
@@ -20,7 +22,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 KEYS="$HERE/keys"
 ENV_FILE="$HERE/.env"
-VALIDATORS=4
+VALIDATORS=4          # genesis committee: validator-0..3
+SPARES=1              # validator-4: keys only, joins the committee by an on-chain update
+ACTIVATION_DELAY="${QTREEXO_ACTIVATION_DELAY:-16}"
 
 if [[ -e "$ENV_FILE" && "${1:-}" != "--force" ]]; then
   echo "error: $ENV_FILE already exists (use --force to regenerate the committee)" >&2
@@ -67,7 +71,7 @@ members=()
   echo "QTREEXO_CHAIN_ID=$CHAIN_ID"
 } > "$ENV_FILE.tmp"
 
-for i in $(seq 0 $((VALIDATORS - 1))); do
+for i in $(seq 0 $((VALIDATORS + SPARES - 1))); do
   pwd_i="$(rand_hex 24)"
   rm -f "$KEYS/validator-$i.key"
   out="$(run keygen --out "$KEY_DIR/validator-$i.key" --password "$pwd_i")"
@@ -85,13 +89,15 @@ for i in $(seq 0 $((VALIDATORS - 1))); do
     echo "error: could not parse p2p-peer-id output for validator $i" >&2
     exit 1
   fi
-  members+=(--member "$pk:$peer_i")
+  (( i < VALIDATORS )) && members+=(--member "$pk:$peer_i")
   {
+    echo "VALIDATOR_PK_$i=$pk"
     echo "VALIDATOR_PKH_$i=$pkh"
     echo "VALIDATOR_PASSWORD_$i=$pwd_i"
     echo "VALIDATOR_PEER_ID_$i=$peer_i"
   } >> "$ENV_FILE.tmp"
-  echo "validator-$i: pk_hash=$pkh peer_id=$peer_i"
+  role="member"; (( i < VALIDATORS )) || role="spare"
+  echo "validator-$i ($role): pk_hash=$pkh peer_id=$peer_i"
 done
 
 # The Bridge's libp2p identity is generated up front so validators can pin it as their
@@ -130,13 +136,13 @@ echo "l1 vault:  $(json_field p2tr_address "$vault")"
 # overlay, the Peg-In vault. Nodes refuse a database created under another genesis.
 rm -f "$KEYS/genesis.json" "$KEYS/genesis-l1.json"
 run --chain-id "$CHAIN_ID" genesis init --btc-network regtest --timestamp "$GENESIS_TS" \
-  "${members[@]}" --out "$KEY_DIR/genesis.json"
+  --activation-delay "$ACTIVATION_DELAY" "${members[@]}" --out "$KEY_DIR/genesis.json"
 run --chain-id "$CHAIN_ID" genesis init --btc-network regtest --timestamp "$GENESIS_TS" \
-  "${members[@]}" --vault-address "$(json_field p2tr_address "$vault")" \
+  --activation-delay "$ACTIVATION_DELAY" "${members[@]}" --vault-address "$(json_field p2tr_address "$vault")" \
   --out "$KEY_DIR/genesis-l1.json"
 # Not secret, but the keys directory is private (umask 077); containers run as this user.
 chmod 0644 "$KEYS/genesis.json" "$KEYS/genesis-l1.json"
 
 mv "$ENV_FILE.tmp" "$ENV_FILE"
-mkdir -p "$HERE/data"/{bridge,validator-0,validator-1,validator-2,validator-3,bitcoind,esplora}
-echo "wrote $ENV_FILE, $KEYS/genesis{,-l1}.json and $KEYS/validator-{0..$((VALIDATORS - 1))}.key"
+mkdir -p "$HERE/data"/{bridge,validator-0,validator-1,validator-2,validator-3,validator-4,bitcoind,esplora}
+echo "wrote $ENV_FILE, $KEYS/genesis{,-l1}.json and $KEYS/validator-{0..$((VALIDATORS + SPARES - 1))}.key"

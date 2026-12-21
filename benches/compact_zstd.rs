@@ -76,6 +76,7 @@ fn build_compact_fixture(tx_count: usize) -> Result<CompactFixture, std::io::Err
             header: BlockHeader {
                 chain_id: DEFAULT_CHAIN_ID,
                 committee_hash: [0; 32],
+                committee_update_hash: [0; 32],
                 height: 2,
                 prev_block_hash: [0x11; 32],
                 merkle_root,
@@ -86,6 +87,7 @@ fn build_compact_fixture(tx_count: usize) -> Result<CompactFixture, std::io::Err
             },
             transactions,
             committee_votes: Vec::new(),
+            committee_update: None,
         },
         spent_utxos,
         proof_bytes: vec![0xAA; 512],

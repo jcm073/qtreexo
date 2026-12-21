@@ -9,6 +9,9 @@ use crate::domain::error::DomainError;
 use crate::domain::model::{
     BlockPackage, CommitteeConfig, CompactBlock, DEFAULT_CHAIN_ID, MAX_TXS_PER_BLOCK, Transaction,
 };
+use crate::domain::rotation::{
+    CommitteeSchedule, CommitteeUpdate, CommitteeView, DEFAULT_ACTIVATION_DELAY,
+};
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, allow_block_list, autonat,
     connection_limits, dcutr,
@@ -210,7 +213,10 @@ impl GossipTopic {
                     GossipTopic::Blocks,
                     WireMessage::CompactBlock(_) | WireMessage::FullBlock(_)
                 )
-                | (GossipTopic::Bft, WireMessage::Bft(_))
+                | (
+                    GossipTopic::Bft,
+                    WireMessage::Bft(_) | WireMessage::CommitteeUpdate(_)
+                )
         )
     }
 }
@@ -277,7 +283,72 @@ fn domain_error_is_peer_fault(err: &DomainError) -> bool {
             | DomainError::InvalidValidatorSignature { .. }
             | DomainError::MerkleRootMismatch { .. }
             | DomainError::SerializationError { .. }
+            | DomainError::InvalidPossessionProof(_)
+            | DomainError::CommitteeUpdateHashMismatch
     )
+}
+
+/// PeerIds of the committee in force at `tip + 1` and of any pending committee.
+pub fn committee_peer_ids(schedule: &CommitteeSchedule, tip_height: u64) -> HashSet<PeerId> {
+    schedule
+        .current_and_pending(tip_height.saturating_add(1))
+        .flat_map(|c| c.epoch().members.iter())
+        .filter_map(|m| PeerId::from_bytes(&m.p2p_peer_id).ok())
+        .collect()
+}
+
+/// Re-derives the committee-dependent peer sets after a tip or schedule change: the allowlist
+/// (validators), the block-builder clients and the trusted (explicit) peers. Members that left
+/// lose access and are disconnected; new and pending members are admitted without a restart.
+#[allow(clippy::too_many_arguments)]
+fn refresh_committee_peers(
+    swarm: &mut Swarm<BlockchainBehaviour>,
+    view: &CommitteeView,
+    committee_peers: &mut HashSet<PeerId>,
+    manual_allowed: &HashSet<PeerId>,
+    manual_builders: &HashSet<PeerId>,
+    committee_allowlist: bool,
+    builder_clients: &mut HashSet<PeerId>,
+    trusted_peers: &mut HashSet<PeerId>,
+) {
+    let next = committee_peer_ids(&view.schedule, view.tip_height);
+    if next == *committee_peers {
+        return;
+    }
+    let local = *swarm.local_peer_id();
+    if committee_allowlist && let Some(list) = swarm.behaviour_mut().allowlist.as_mut() {
+        for peer in next.difference(committee_peers) {
+            list.allow_peer(*peer);
+        }
+        for peer in committee_peers.difference(&next) {
+            if !manual_allowed.contains(peer) && *peer != local {
+                // Also closes any open connection to the departed member.
+                list.disallow_peer(*peer);
+            }
+        }
+    }
+    for peer in committee_peers.difference(&next) {
+        if !manual_allowed.contains(peer) && !manual_builders.contains(peer) {
+            trusted_peers.remove(peer);
+        }
+    }
+    trusted_peers.extend(next.iter().copied());
+    *builder_clients = manual_builders.union(&next).copied().collect();
+    tracing::info!(
+        added = next.difference(committee_peers).count(),
+        removed = committee_peers.difference(&next).count(),
+        "committee peer set updated"
+    );
+    *committee_peers = next;
+}
+
+/// Height of a gossiped BFT message (the committee that must have signed it depends on it).
+fn bft_message_height(msg: &BftMessage) -> u64 {
+    match msg {
+        BftMessage::Proposal(p) => p.height,
+        BftMessage::Vote(v) => v.height,
+        BftMessage::Equivocation(e) => e.height,
+    }
 }
 
 /// Committee check of a gossiped BFT message: proposer rotation and signature for proposals,
@@ -336,6 +407,8 @@ pub enum WireMessage {
     FullBlock(BlockPackage),
     /// Distributed BFT consensus messages (`Propose`, `Prevote`, `Precommit`, `Equivocation`).
     Bft(Box<BftMessage>),
+    /// Fully approved committee update for the block builders' pools (on the BFT topic).
+    CommitteeUpdate(Box<CommitteeUpdate>),
     /// Post-quantum encrypted application-layer envelope (ML-KEM-768 + ChaCha20-Poly1305)
     /// containing a `postcard`-serialized inner `WireMessage`.
     Sealed(PqSealedEnvelope),
@@ -381,6 +454,7 @@ fn wire_message_kind(msg: &WireMessage) -> &'static str {
         WireMessage::CompactBlock(_) => "compact_block",
         WireMessage::FullBlock(_) => "full_block",
         WireMessage::Bft(_) => "bft",
+        WireMessage::CommitteeUpdate(_) => "committee_update",
         WireMessage::Sealed(_) => "sealed",
         WireMessage::Traced { .. } => "traced",
     }
@@ -718,10 +792,17 @@ pub struct P2pConfig {
     pub discovery_interval: Duration,
     /// Delay before the first AutoNAT probe; retries run every 6x this value.
     pub autonat_probe_delay: Duration,
-    /// BFT committee (from `--genesis`). When set, gossiped proposals, votes and equivocation
+    /// BFT committee schedule (from `--genesis` and the chain's committee updates). When set, gossiped proposals, votes and equivocation
     /// evidence are signature-checked before relay, and forgeries penalise the sender (P4).
     /// Without it BFT messages are relayed as soon as they decode.
-    pub bft_committee: Option<CommitteeConfig>,
+    pub bft_committee: Option<CommitteeSchedule>,
+    /// Heights beyond `tip + committee_horizon` cannot be judged yet (an update included later
+    /// could change their committee): their BFT messages are ignored, never penalised.
+    /// Equals the network's `activation_delay`.
+    pub committee_horizon: u64,
+    /// Validators: the allowlist follows the committee (current + pending members' PeerIds
+    /// plus `allowed_peers`). Builder clients always include the committee.
+    pub committee_allowlist: bool,
     /// Serve Circuit Relay v2 (`--p2p-relay-server`) on a publicly reachable node.
     pub relay_server: bool,
     /// Relays (`/…/p2p/<relay PeerId>`) this node reserves a `/p2p-circuit` address on
@@ -768,6 +849,8 @@ impl Default for P2pConfig {
             discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
             autonat_probe_delay: DEFAULT_AUTONAT_PROBE_DELAY,
             bft_committee: None,
+            committee_horizon: DEFAULT_ACTIVATION_DELAY,
+            committee_allowlist: false,
             relay_server: false,
             relay_addrs: Vec::new(),
             genesis_hash: None,
@@ -1202,14 +1285,23 @@ fn build_swarm_with_metrics(
                     .with_max_established_per_peer(limit(config.max_connections_per_peer)),
             );
 
-            let allowlist = Toggle::from((!config.allowed_peers.is_empty()).then(|| {
-                let mut list =
-                    allow_block_list::Behaviour::<allow_block_list::AllowedPeers>::default();
-                for peer in &config.allowed_peers {
-                    list.allow_peer(*peer);
-                }
-                list
-            }));
+            let allowlist = Toggle::from(
+                (!config.allowed_peers.is_empty() || config.committee_allowlist).then(|| {
+                    let mut list =
+                        allow_block_list::Behaviour::<allow_block_list::AllowedPeers>::default();
+                    for peer in &config.allowed_peers {
+                        list.allow_peer(*peer);
+                    }
+                    if config.committee_allowlist
+                        && let Some(schedule) = &config.bft_committee
+                    {
+                        for peer in committee_peer_ids(schedule, 0) {
+                            list.allow_peer(peer);
+                        }
+                    }
+                    list
+                }),
+            );
 
             let kad = Toggle::from((config.kad_mode != KadMode::Off).then(|| {
                 let local = key.public().to_peer_id();
@@ -1342,7 +1434,22 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         .collect();
     trusted_peers.extend(config.allowed_peers.iter().copied());
     trusted_peers.extend(config.block_builder_clients.iter().copied());
-    let builder_clients: HashSet<PeerId> = config.block_builder_clients.iter().copied().collect();
+    // Manually configured peers stay; the committee's PeerIds follow the chain.
+    let manual_allowed: HashSet<PeerId> = config.allowed_peers.iter().copied().collect();
+    let manual_builders: HashSet<PeerId> = config.block_builder_clients.iter().copied().collect();
+    let committee_allowlist = config.committee_allowlist;
+    let mut committee_view = config.bft_committee.clone().map(|schedule| CommitteeView {
+        schedule,
+        tip_height: 0,
+        horizon: config.committee_horizon,
+    });
+    let mut committee_peers: HashSet<PeerId> = committee_view
+        .as_ref()
+        .map(|v| committee_peer_ids(&v.schedule, 0))
+        .unwrap_or_default();
+    trusted_peers.extend(committee_peers.iter().copied());
+    let builder_clients: HashSet<PeerId> =
+        manual_builders.union(&committee_peers).copied().collect();
     let local_sync_protocol = sync_protocol(chain_id);
     let local_identify_version = identify_protocol_version(chain_id, config.genesis_hash.as_ref());
     let mut sync_limiter = SyncRateLimiter::new(config.sync_rate_limit_per_sec);
@@ -1423,7 +1530,6 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
 
     let kem_secret = config.kem_secret;
     let trace_propagation = config.trace_propagation;
-    let bft_committee = config.bft_committee.clone();
     let bft_tx_loop = bft_tx.clone();
     let mut node_events = node_handle.subscribe_events();
 
@@ -1442,12 +1548,28 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         let mut pending_candidates: HashMap<OutboundRequestId, mpsc::Sender<BlockPackage>> =
             HashMap::new();
         let (candidate_resp_tx, mut candidate_resp_rx) = mpsc::channel(16);
-        let candidate_server = CandidateServer {
+        let mut candidate_server = CandidateServer {
             responses_tx: candidate_resp_tx,
             in_flight: Arc::new(AtomicBool::new(false)),
             clients: builder_clients,
         };
         metrics.set_p2p_transport_connections(0, 0);
+        // The committee depends on the local tip (pending epochs, horizon): start from it.
+        if let Some(view) = committee_view.as_mut()
+            && let Ok(status) = node_handle.status().await
+        {
+            view.tip_height = status.height;
+            refresh_committee_peers(
+                &mut swarm,
+                view,
+                &mut committee_peers,
+                &manual_allowed,
+                &manual_builders,
+                committee_allowlist,
+                &mut candidate_server.clients,
+                &mut trusted_peers,
+            );
+        }
         if kad_enabled {
             metrics.set_p2p_kad_routing_table_peers(0);
         }
@@ -1694,7 +1816,53 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                 }
                             }
                         }
-                        NodeEvent::BlockCommitted { .. } => {}
+                        NodeEvent::BlockCommitted { height, .. } => {
+                            if let Some(view) = committee_view.as_mut() {
+                                view.tip_height = height;
+                                refresh_committee_peers(
+                                    &mut swarm,
+                                    view,
+                                    &mut committee_peers,
+                                    &manual_allowed,
+                                    &manual_builders,
+                                    committee_allowlist,
+                                    &mut candidate_server.clients,
+                                    &mut trusted_peers,
+                                );
+                            }
+                        }
+                        NodeEvent::CommitteeChanged(schedule) => {
+                            if let Some(view) = committee_view.as_mut() {
+                                view.schedule = schedule;
+                                tracing::info!(
+                                    epochs = view.schedule.epochs().len(),
+                                    latest_epoch = view.schedule.latest().epoch().epoch,
+                                    "P2P following the new committee schedule"
+                                );
+                                refresh_committee_peers(
+                                    &mut swarm,
+                                    view,
+                                    &mut committee_peers,
+                                    &manual_allowed,
+                                    &manual_builders,
+                                    committee_allowlist,
+                                    &mut candidate_server.clients,
+                                    &mut trusted_peers,
+                                );
+                            }
+                        }
+                        NodeEvent::CommitteeUpdateSubmitted(update) => {
+                            let wire_msg = WireMessage::CommitteeUpdate(update);
+                            if let Ok((compressed, _)) = encode_zstd_with_stats(&wire_msg)
+                                && swarm
+                                    .behaviour_mut()
+                                    .gossipsub
+                                    .publish(bft_topic.clone(), compressed)
+                                    .is_ok()
+                            {
+                                metrics.record_p2p_message("out", "gossipsub", "committee_update");
+                            }
+                        }
                     }
                 }
                 swarm_event = swarm.select_next_some() => {
@@ -2008,7 +2176,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                             remote_ctx,
                                             &mut pending_sync,
                                             &metrics,
-                                            bft_committee.as_ref().map(|c| (c, chain_id)),
+                                            committee_view.as_ref().map(|v| (v, chain_id)),
                                             topic,
                                             wire_msg,
                                         )
@@ -2585,7 +2753,7 @@ fn handle_wire_message<'a>(
     remote_ctx: Option<WireTraceContext>,
     pending_sync: &'a mut HashMap<OutboundRequestId, (Instant, &'static str, tracing::Span)>,
     metrics: &'a QtreexoMetrics,
-    bft_committee: Option<(&'a CommitteeConfig, u32)>,
+    bft_committee: Option<(&'a CommitteeView, u32)>,
     topic: GossipTopic,
     msg: WireMessage,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = gossipsub::MessageAcceptance> + Send + 'a>>
@@ -2599,9 +2767,15 @@ fn handle_wire_message<'a>(
             WireMessage::Bft(bft_msg) => {
                 // With a committee configured, forged or misattributed messages are dropped and
                 // penalise the sender before they reach the BFT engine (which re-verifies).
-                let acceptance = bft_committee.map_or(MessageAcceptance::Accept, |(c, chain)| {
-                    bft_validation_outcome(&bft_msg, c, chain)
-                });
+                // Judged against the committee of the message's height; beyond the known horizon
+                // the committee is not certain yet, so the message is ignored (no penalty).
+                let acceptance =
+                    bft_committee.map_or(MessageAcceptance::Accept, |(view, chain)| {
+                        match view.committee_for(bft_message_height(&bft_msg)) {
+                            Some(c) => bft_validation_outcome(&bft_msg, c, chain),
+                            None => MessageAcceptance::Ignore,
+                        }
+                    });
                 if matches!(acceptance, MessageAcceptance::Accept) {
                     let _ = bft_tx.send((*bft_msg, remote_ctx));
                 } else {
@@ -2668,6 +2842,14 @@ fn handle_wire_message<'a>(
                 // A block missing transactions is still relayed (Accept): peers that already
                 // have them can apply it. A block from the future is ignored, not penalised.
                 acceptance
+            }
+            WireMessage::CommitteeUpdate(update) => {
+                match node_handle.submit_committee_update(*update).await {
+                    Ok(true) => MessageAcceptance::Accept,
+                    // Already pooled: nothing new to relay.
+                    Ok(false) => MessageAcceptance::Ignore,
+                    Err(e) => validation_outcome::<()>(&Err(e)),
+                }
             }
             WireMessage::FullBlock(pkg) => {
                 let result = node_handle.apply_remote_block(pkg).await;

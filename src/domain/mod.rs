@@ -5,4 +5,5 @@ pub mod genesis;
 pub mod l1;
 pub mod mast;
 pub mod model;
+pub mod rotation;
 pub mod state;

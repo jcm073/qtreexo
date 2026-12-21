@@ -138,6 +138,16 @@ pub enum DomainError {
     CoinbaseExceedsAllowed { actual: u64, max: u64 },
 
     // --- BFT Committee Quorum ---
+    #[error("invalid committee update: {0}")]
+    InvalidCommitteeUpdate(&'static str),
+    #[error("committee update keeps {remaining} members, below the new quorum {new_quorum}")]
+    CommitteeContinuityViolation { remaining: usize, new_quorum: usize },
+    #[error("committee update makes {changes} member changes, above the network limit {max}")]
+    TooManyCommitteeChanges { changes: usize, max: usize },
+    #[error("invalid possession proof for new member {0}")]
+    InvalidPossessionProof(u16),
+    #[error("block committee_update_hash does not match its committee update")]
+    CommitteeUpdateHashMismatch,
     #[error("invalid genesis: {0}")]
     InvalidGenesis(&'static str),
     #[error("invalid BFT committee configuration: {0}")]

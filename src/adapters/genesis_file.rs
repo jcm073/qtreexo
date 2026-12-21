@@ -8,6 +8,7 @@ use crate::adapters::bitcoin_taproot::{BitcoinNetwork, parse_bitcoin_address_scr
 use crate::domain::crypto::MlDsaPublicKey;
 use crate::domain::genesis::{Genesis, GenesisVault};
 use crate::domain::model::CommitteeMember;
+use crate::domain::rotation::{DEFAULT_ACTIVATION_DELAY, RotationParams};
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -52,6 +53,31 @@ pub struct GenesisVaultJson {
     pub address: String,
 }
 
+/// Committee rotation rules (`rotation` section; optional, defaults below).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisRotationJson {
+    /// Blocks between inclusion and activation of a committee update (default 64, min 16).
+    #[serde(default = "default_activation_delay")]
+    pub activation_delay: u64,
+    /// Optional limit on member changes per update, on top of the safety floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_member_changes_per_update: Option<u32>,
+}
+
+fn default_activation_delay() -> u64 {
+    DEFAULT_ACTIVATION_DELAY
+}
+
+impl Default for GenesisRotationJson {
+    fn default() -> Self {
+        Self {
+            activation_delay: DEFAULT_ACTIVATION_DELAY,
+            max_member_changes_per_update: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GenesisJson {
@@ -62,6 +88,8 @@ pub struct GenesisJson {
     pub committee: Vec<GenesisMemberJson>,
     #[serde(default)]
     pub vaults: Vec<GenesisVaultJson>,
+    #[serde(default)]
+    pub rotation: GenesisRotationJson,
 }
 
 fn parse_chain_id_hex(s: &str) -> Result<u32, GenesisFileError> {
@@ -105,6 +133,10 @@ impl GenesisJson {
             timestamp: self.timestamp,
             committee,
             vaults,
+            rotation: RotationParams {
+                activation_delay: self.rotation.activation_delay,
+                max_member_changes_per_update: self.rotation.max_member_changes_per_update,
+            },
         };
         genesis.validate().map_err(|e| invalid(e.to_string()))?;
         Ok(genesis)
@@ -136,6 +168,10 @@ impl GenesisJson {
                     address: v.address.clone(),
                 })
                 .collect(),
+            rotation: GenesisRotationJson {
+                activation_delay: genesis.rotation.activation_delay,
+                max_member_changes_per_update: genesis.rotation.max_member_changes_per_update,
+            },
         })
     }
 }

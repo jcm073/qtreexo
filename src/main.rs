@@ -4,6 +4,7 @@ use blockchain::adapters::bitcoin_taproot::{
     BitcoinNetwork, L1OutputMode, TaprootKeypair, derive_anchor_p2mr_output,
     derive_anchor_taproot_output, parse_bitcoin_address_script,
 };
+use blockchain::adapters::committee_file::{CommitteeScheduleJson, CommitteeUpdateJson};
 use blockchain::adapters::genesis_file::{genesis_to_json, load_genesis_file, parse_genesis_json};
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::keystore::EncryptedKeystore;
@@ -20,11 +21,16 @@ use blockchain::adapters::p2p_network::{
     DEFAULT_SYNC_RATE_LIMIT_PER_SEC, DEFAULT_TARGET_OUTBOUND_PEERS, KadMode, P2pConfig,
     load_or_generate_identity, multiaddr_transport_label, spawn_p2p,
 };
+use blockchain::adapters::peer_identity::{Libp2pPeerVerifier, sign_with_peer_identity};
 use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::genesis::{Genesis, GenesisVault};
 use blockchain::domain::model::{CommitteeConfig, CommitteeMember, DEFAULT_CHAIN_ID};
+use blockchain::domain::rotation::{
+    CommitteeUpdate, DEFAULT_ACTIVATION_DELAY, MembershipDelta, PossessionProof, RotationParams,
+    verify_update_authorization,
+};
 use blockchain::ports::zk_prover::{DEFAULT_ZK_EPOCH_BLOCKS, MAX_ZK_EPOCH_BLOCKS};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
@@ -247,6 +253,13 @@ enum GenesisCommand {
         /// Genesis timestamp (Unix seconds; default: now)
         #[arg(long)]
         timestamp: Option<u64>,
+        /// Blocks between the inclusion of a committee update and its activation (min 16)
+        #[arg(long, default_value_t = DEFAULT_ACTIVATION_DELAY)]
+        activation_delay: u64,
+        /// Optional network limit on member changes per committee update, applied on top of
+        /// the safety floor (continuing members >= new quorum); omit for the floor only
+        #[arg(long)]
+        max_member_changes_per_update: Option<u32>,
         /// Output file (default: stdout)
         #[arg(long)]
         out: Option<PathBuf>,
@@ -258,8 +271,95 @@ enum GenesisCommand {
     },
 }
 
+/// Where a node's REST API is reached (plain `http://`; run these on the node host).
+#[derive(Args, Clone)]
+struct RpcTarget {
+    /// Node REST base URL
+    #[arg(long, default_value = "http://127.0.0.1:8080")]
+    rpc_url: String,
+    /// Bearer token of the node API (also reads QTREEXO_API_TOKEN)
+    #[arg(long, env = "QTREEXO_API_TOKEN", hide_env_values = true)]
+    api_token: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum CommitteeCommand {
+    /// Print the committee schedule of a node (epochs in force, pending and past)
+    Status {
+        #[command(flatten)]
+        rpc: RpcTarget,
+    },
+    /// Write a committee update proposal from the node's latest committee. Members keep their
+    /// order; removals drop them, additions are appended
+    Propose {
+        #[command(flatten)]
+        rpc: RpcTarget,
+        /// Member to add, `<ML-DSA-65 public key hex>:<PeerId>` (repeatable)
+        #[arg(long)]
+        add: Vec<String>,
+        /// PeerId of a member to remove (repeatable)
+        #[arg(long)]
+        remove: Vec<String>,
+        /// Blocks from the current tip during which the update may be included
+        #[arg(long, default_value_t = 1_000)]
+        valid_for: u64,
+        /// Output file (default: stdout)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Add this NEW member's possession proof (signed with its ML-DSA key and its libp2p key)
+    Pop {
+        /// Proposal file (`-` = stdin)
+        #[arg(long)]
+        proposal: PathBuf,
+        /// Encrypted keystore of the new member
+        #[arg(long)]
+        wallet: PathBuf,
+        /// Keystore password (also reads QTREEXO_VALIDATOR_PASSWORD)
+        #[arg(long)]
+        password: Option<String>,
+        /// libp2p identity file of the new member (`--p2p-key` of its node)
+        #[arg(long)]
+        p2p_key: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Approve the proposal with this validator's consensus key (member of the parent committee)
+    Approve {
+        /// Proposal file (`-` = stdin)
+        #[arg(long)]
+        proposal: PathBuf,
+        #[arg(long)]
+        wallet: PathBuf,
+        /// Keystore password (also reads QTREEXO_VALIDATOR_PASSWORD)
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Check a proposal offline and print a summary (changes, proofs, approvals)
+    Show {
+        /// Proposal file (`-` = stdin)
+        #[arg(long)]
+        proposal: PathBuf,
+    },
+    /// Submit a fully approved proposal to a node (gossiped and included by block builders)
+    Submit {
+        /// Proposal file (`-` = stdin)
+        #[arg(long)]
+        proposal: PathBuf,
+        #[command(flatten)]
+        rpc: RpcTarget,
+    },
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// On-chain committee rotation: propose, prove possession, approve, submit
+    Committee {
+        #[command(subcommand)]
+        command: CommitteeCommand,
+    },
     /// Create or inspect the network genesis (`genesis.json`)
     Genesis {
         #[command(subcommand)]
@@ -488,6 +588,308 @@ fn probe_http_status(url: &str, timeout: Duration) -> Result<u16, Box<dyn std::e
     Ok(code)
 }
 
+/// Minimal blocking HTTP/1.1 request to a node's plain-`http://` REST API; returns
+/// `(status, body)`. Responses are read until the server closes (`Connection: close`).
+fn http_call(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> Result<(u16, String), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("--rpc-url must start with http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let target = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let addr = target
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| format!("could not resolve {authority}"))?;
+    let timeout = Duration::from_secs(15);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: qtreexo-cli\r\nConnection: close\r\n"
+    );
+    if let Some(t) = token {
+        req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    let body = body.unwrap_or("");
+    if method != "GET" {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    stream.write_all(req.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.take(8 * 1024 * 1024).read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        return Err("chunked HTTP responses are not supported".into());
+    }
+    let code = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or("malformed HTTP status line")?;
+    Ok((code, resp_body.to_string()))
+}
+
+fn fetch_committee_schedule(
+    rpc: &RpcTarget,
+) -> Result<CommitteeScheduleJson, Box<dyn std::error::Error>> {
+    let url = format!("{}/committee", rpc.rpc_url.trim_end_matches('/'));
+    let (code, body) = http_call("GET", &url, rpc.api_token.as_deref(), None)?;
+    if code != 200 {
+        return Err(format!("GET {url}: HTTP {code}: {body}").into());
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+fn read_proposal(path: &PathBuf) -> Result<CommitteeUpdateJson, Box<dyn std::error::Error>> {
+    let text = if path.as_os_str() == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+        s
+    } else {
+        std::fs::read_to_string(path)?
+    };
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn write_proposal(
+    json: &CommitteeUpdateJson,
+    out: Option<&PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let text = serde_json::to_string_pretty(json)?;
+    match out {
+        Some(p) if p.as_os_str() != "-" => std::fs::write(p, format!("{text}\n"))?,
+        _ => println!("{text}"),
+    }
+    Ok(())
+}
+
+fn keystore_seed(
+    wallet: &PathBuf,
+    password: Option<String>,
+) -> Result<MlDsaSecretSeed, Box<dyn std::error::Error>> {
+    let password = password
+        .or_else(|| {
+            std::env::var("QTREEXO_VALIDATOR_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or("--password (or QTREEXO_VALIDATOR_PASSWORD) is required")?;
+    Ok(EncryptedKeystore::load_from_file(wallet)?
+        .open(&password)?
+        .0)
+}
+
+fn run_committee_command(cmd: CommitteeCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match cmd {
+        CommitteeCommand::Status { rpc } => {
+            let schedule = fetch_committee_schedule(&rpc)?;
+            println!("{}", serde_json::to_string_pretty(&schedule)?);
+        }
+        CommitteeCommand::Propose {
+            rpc,
+            add,
+            remove,
+            valid_for,
+            out,
+        } => {
+            let schedule = fetch_committee_schedule(&rpc)?;
+            if let Some(p) = schedule.pending_epoch {
+                return Err(
+                    format!("epoch {p} is still pending activation; propose after it").into(),
+                );
+            }
+            let chain_id = u32::from_str_radix(schedule.chain_id.trim_start_matches("0x"), 16)?;
+            let parent = schedule.latest()?.to_config(chain_id)?;
+            let mut members = parent.epoch().members.clone();
+            for peer in &remove {
+                let peer_bytes = peer
+                    .parse::<libp2p::PeerId>()
+                    .map_err(|e| format!("--remove '{peer}': {e}"))?
+                    .to_bytes();
+                let before = members.len();
+                members.retain(|m| m.p2p_peer_id != peer_bytes);
+                if members.len() == before {
+                    return Err(
+                        format!("--remove {peer}: not a member of the latest committee").into(),
+                    );
+                }
+            }
+            for a in &add {
+                members.push(parse_genesis_member(a)?);
+            }
+            let update = CommitteeUpdate {
+                new_epoch: parent.epoch().epoch + 1,
+                activation_height: 0,
+                valid_until_height: schedule.tip_height.saturating_add(valid_for),
+                members,
+                possession_proofs: Vec::new(),
+                approvals: Vec::new(),
+            };
+            let delta = MembershipDelta::between(parent.epoch(), &update.members);
+            eprintln!(
+                "proposal: epoch {} -> {}, {} members (+{} -{}), {} continuing, valid until height {}",
+                parent.epoch().epoch,
+                update.new_epoch,
+                update.members.len(),
+                delta.added,
+                delta.removed,
+                delta.remaining,
+                update.valid_until_height
+            );
+            write_proposal(
+                &CommitteeUpdateJson::new(chain_id, &parent, &update),
+                out.as_ref(),
+            )?;
+        }
+        CommitteeCommand::Pop {
+            proposal,
+            wallet,
+            password,
+            p2p_key,
+            out,
+        } => {
+            let json = read_proposal(&proposal)?;
+            let (chain_id, parent, mut update) = json.decode()?;
+            let seed = keystore_seed(&wallet, password)?;
+            let keypair = load_or_generate_identity(&p2p_key)?;
+            let pk = seed.public_key();
+            let peer_bytes = keypair.public().to_peer_id().to_bytes();
+            let idx = update
+                .members
+                .iter()
+                .position(|m| m.ml_dsa_pk == pk && m.p2p_peer_id == peer_bytes)
+                .ok_or("this key pair (ML-DSA key + PeerId) is not a member of the proposal")?
+                as u16;
+            if !update.new_member_indices(parent.epoch()).contains(&idx) {
+                return Err("only NEW members sign possession proofs".into());
+            }
+            let digest = CommitteeUpdate::possession_digest(
+                chain_id,
+                update.new_epoch,
+                &update.members[idx as usize],
+            );
+            let (p2p_public_key, p2p_signature) = sign_with_peer_identity(&keypair, &digest)?;
+            update.possession_proofs.retain(|p| p.member_index != idx);
+            update.possession_proofs.push(PossessionProof {
+                member_index: idx,
+                ml_dsa_signature: seed.sign(&digest),
+                p2p_public_key,
+                p2p_signature,
+            });
+            update.possession_proofs.sort_by_key(|p| p.member_index);
+            eprintln!("possession proof added for member {idx}");
+            write_proposal(
+                &CommitteeUpdateJson::new(chain_id, &parent, &update),
+                out.as_ref(),
+            )?;
+        }
+        CommitteeCommand::Approve {
+            proposal,
+            wallet,
+            password,
+            out,
+        } => {
+            let json = read_proposal(&proposal)?;
+            let (chain_id, parent, mut update) = json.decode()?;
+            let seed = keystore_seed(&wallet, password)?;
+            let idx = update.approve(chain_id, &parent, &seed)?;
+            eprintln!(
+                "approved as validator {idx} ({}/{} approvals)",
+                update.approvals.len(),
+                parent.quorum_threshold
+            );
+            write_proposal(
+                &CommitteeUpdateJson::new(chain_id, &parent, &update),
+                out.as_ref(),
+            )?;
+        }
+        CommitteeCommand::Show { proposal } => {
+            let json = read_proposal(&proposal)?;
+            let (chain_id, parent, update) = json.decode()?;
+            let delta = MembershipDelta::between(parent.epoch(), &update.members);
+            println!("chain id:        {chain_id:#010x}");
+            println!(
+                "parent:          epoch {} ({} members, quorum {}), hash {}",
+                parent.epoch().epoch,
+                parent.members.len(),
+                parent.quorum_threshold,
+                hex::encode(parent.committee_hash)
+            );
+            println!(
+                "new committee:   epoch {}, {} members, valid until height {}",
+                update.new_epoch,
+                update.members.len(),
+                update.valid_until_height
+            );
+            println!(
+                "changes:         +{} -{} (peer id moves {}), {} continuing",
+                delta.added, delta.removed, delta.peer_id_changes, delta.remaining
+            );
+            println!(
+                "possession:      {}/{} new members",
+                update.possession_proofs.len(),
+                update.new_member_indices(parent.epoch()).len()
+            );
+            println!(
+                "approvals:       {}/{}",
+                update.approvals.len(),
+                parent.quorum_threshold
+            );
+            // The network change limit lives in the genesis; offline only the floor is checked.
+            match verify_update_authorization(
+                &update,
+                &parent,
+                &RotationParams::default(),
+                chain_id,
+                &Libp2pPeerVerifier,
+            ) {
+                Ok(()) => println!("status:          ready to submit"),
+                Err(e) => println!("status:          not ready: {e}"),
+            }
+        }
+        CommitteeCommand::Submit { proposal, rpc } => {
+            let json = read_proposal(&proposal)?;
+            let url = format!("{}/committee/updates", rpc.rpc_url.trim_end_matches('/'));
+            let (code, body) = http_call(
+                "POST",
+                &url,
+                rpc.api_token.as_deref(),
+                Some(&serde_json::to_string(&json)?),
+            )?;
+            if code != 200 {
+                return Err(format!("POST {url}: HTTP {code}: {body}").into());
+            }
+            println!("{body}");
+        }
+    }
+    Ok(())
+}
+
 /// Parses a chain id given as `0x`-prefixed hex (underscores allowed) or decimal.
 fn parse_chain_id(s: &str) -> Result<u32, String> {
     let t = s.trim().replace('_', "");
@@ -548,28 +950,6 @@ fn parse_genesis_member(s: &str) -> Result<CommitteeMember, Box<dyn std::error::
         ml_dsa_pk,
         p2p_peer_id: peer_id.to_bytes(),
     })
-}
-
-/// Committee PeerIds of a genesis (validated at load, so decoding cannot fail).
-fn genesis_peer_ids(genesis: &Genesis) -> Vec<libp2p::PeerId> {
-    genesis
-        .committee
-        .iter()
-        .filter_map(|m| libp2p::PeerId::from_bytes(&m.p2p_peer_id).ok())
-        .collect()
-}
-
-/// Appends `extra` to `base`, skipping duplicates.
-fn merge_peer_ids(
-    mut base: Vec<libp2p::PeerId>,
-    extra: Vec<libp2p::PeerId>,
-) -> Vec<libp2p::PeerId> {
-    for p in extra {
-        if !base.contains(&p) {
-            base.push(p);
-        }
-    }
-    base
 }
 
 type ParsedVoters = (Vec<(u16, MlDsaSecretSeed)>, Vec<MlDsaPublicKey>);
@@ -663,12 +1043,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let chain_id = chain_id_arg.unwrap_or(DEFAULT_CHAIN_ID);
 
     match cli.command {
+        Commands::Committee { command } => {
+            tokio::task::spawn_blocking(move || {
+                run_committee_command(command).map_err(|e| e.to_string())
+            })
+            .await??;
+        }
         Commands::Genesis { command } => match command {
             GenesisCommand::Init {
                 btc_network,
                 members,
                 vault_address,
                 timestamp,
+                activation_delay,
+                max_member_changes_per_update,
                 out,
             } => {
                 let committee = members
@@ -690,7 +1078,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .into_iter()
                         .map(|address| GenesisVault { address })
                         .collect(),
+                    rotation: RotationParams {
+                        activation_delay,
+                        max_member_changes_per_update,
+                    },
                 };
+                let n = genesis.committee.len();
+                if n > 1 && (n < 4 || !(n - 1).is_multiple_of(3)) {
+                    let f = n.saturating_sub(1) / 3;
+                    eprintln!(
+                        "warning: a committee of {n} tolerates f = {f} faults, like one of {} \
+                         members; efficient sizes are 3f+1 (4, 7, 10, 13, ...)",
+                        3 * f + 1
+                    );
+                }
                 let json = genesis_to_json(&genesis)?;
                 // Round-trip through the loader so `init` never writes a file `start` rejects.
                 let reparsed = parse_genesis_json(&json)?;
@@ -927,14 +1328,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             cfg.committee = committee_cfg.clone();
             cfg.genesis_hash = genesis_hash;
-            let committee_peers = genesis.as_ref().map(genesis_peer_ids).unwrap_or_default();
+            if let Some(g) = &genesis {
+                cfg.rotation = g.rotation;
+            }
+            let committee_horizon = genesis
+                .as_ref()
+                .map_or(DEFAULT_ACTIVATION_DELAY, |g| g.rotation.activation_delay);
             let l1_vault_address = genesis
                 .as_ref()
                 .and_then(|g| g.vault_address())
                 .map(str::to_string);
 
-            // A validator key makes this node a BFT voter; its index is its position in the
-            // genesis committee (no `--validator-index` to get wrong).
+            // A validator key makes this node a BFT voter. Its index is its position in the
+            // committee of each height, so it votes exactly while its key is a member (a key
+            // added by a committee update starts voting at the activation height).
             let validator_password = validator_password.or_else(|| {
                 std::env::var("QTREEXO_VALIDATOR_PASSWORD")
                     .ok()
@@ -942,19 +1349,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             let validator_seed =
                 load_ml_dsa_seed(validator_wallet, validator_password, validator_sk)?;
-            let validator = match validator_seed {
-                Some(seed) => {
-                    let committee = committee_cfg.as_ref().ok_or(
-                        "a validator key requires --genesis (the committee it belongs to)",
-                    )?;
-                    let idx = committee
-                        .epoch()
-                        .index_of(&seed.public_key())
-                        .ok_or("the validator key is not a member of the genesis committee")?;
-                    Some((idx, seed))
-                }
-                None => None,
-            };
+            if validator_seed.is_some() && committee_cfg.is_none() {
+                return Err(
+                    "a validator key requires --genesis (the committee it belongs to)".into(),
+                );
+            }
 
             let mut l1_poller_shutdown = None;
             let mut l1_anchor_task = None;
@@ -989,6 +1388,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
             let status = handle.status().await?;
+            // The chain's committee history (genesis epoch + rotations stored in the database).
+            let committee_schedule = match committee_cfg {
+                Some(_) => Some(handle.committee_schedule().await?),
+                None => None,
+            };
             tracing::info!(
                 mode = ?status.mode,
                 height = status.height,
@@ -1103,18 +1507,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tracing::info!("Circuit Relay v2 server enabled");
                     }
                 }
-                // Committee PeerIds come from the genesis; the flags only add extra peers.
-                let manual_allow = parse_peer_ids(&p2p_allow_peer, "--p2p-allow-peer")?;
-                let allowed_peers = if validator.is_some() {
-                    merge_peer_ids(committee_peers.clone(), manual_allow)
-                } else {
-                    manual_allow
-                };
-                let block_builder_clients = merge_peer_ids(
-                    committee_peers.clone(),
-                    parse_peer_ids(&block_builder_client, "--block-builder-client")?,
-                );
-                if matches!(node_mode, NodeMode::Bridge) && block_builder_clients.is_empty() {
+                // Committee PeerIds follow the chain (P2P derives them from the schedule); the
+                // flags only add extra peers such as the Bridge.
+                let allowed_peers = parse_peer_ids(&p2p_allow_peer, "--p2p-allow-peer")?;
+                let block_builder_clients =
+                    parse_peer_ids(&block_builder_client, "--block-builder-client")?;
+                if matches!(node_mode, NodeMode::Bridge)
+                    && block_builder_clients.is_empty()
+                    && committee_schedule.is_none()
+                {
                     tracing::warn!(
                         "no --block-builder-client: this Bridge will not build candidate blocks \
                          for stateless proposers"
@@ -1143,7 +1544,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         target_outbound_peers: DEFAULT_TARGET_OUTBOUND_PEERS,
                         discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
                         autonat_probe_delay: DEFAULT_AUTONAT_PROBE_DELAY,
-                        bft_committee: committee_cfg.clone(),
+                        bft_committee: committee_schedule.clone(),
+                        committee_horizon,
+                        committee_allowlist: validator_seed.is_some(),
                         relay_server: p2p_relay_server,
                         relay_addrs,
                         genesis_hash,
@@ -1168,12 +1571,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let mut bft_handle = None;
-            if let Some((val_idx, seed)) = validator {
+            if let Some(seed) = validator_seed {
                 let p2p = p2p_handle
                     .as_ref()
                     .ok_or("--p2p-listen or --p2p-quic-listen is required for a validator")?;
-                let committee = committee_cfg.ok_or("a validator requires --genesis")?;
-                let mut bft_cfg = BftDriverConfig::new(chain_id, committee, Some((val_idx, seed)));
+                let schedule = committee_schedule.ok_or("a validator requires --genesis")?;
+                let current = schedule.at(status.height.saturating_add(1)).clone();
+                let val_idx = current.epoch().index_of(&seed.public_key());
+                if val_idx.is_none() {
+                    tracing::warn!(
+                        "validator key is not a member of the committee in force: running as an \
+                         observer until a committee update activates it"
+                    );
+                }
+                let mut bft_cfg =
+                    BftDriverConfig::new(chain_id, current, Some((val_idx.unwrap_or(0), seed)));
                 bft_cfg.propose_interval_ms = block_interval_ms;
                 bft_cfg.base_timeout_ms = bft_timeout_ms;
                 bft_cfg.block_builder_timeout_ms = block_builder_timeout_ms;
@@ -1190,7 +1602,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 bft_handle = Some(spawn_bft_driver(bft_cfg, handle.clone(), p2p.clone()).await?);
                 tracing::info!(
-                    validator_index = val_idx,
+                    validator_index = ?val_idx,
                     block_interval_ms,
                     bft_timeout_ms,
                     "Live BFT driver active"

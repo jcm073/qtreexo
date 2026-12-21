@@ -128,11 +128,11 @@ jobs:
       - name: Start testnet
         working-directory: deploy/testnet
         run: docker compose up -d --no-build --wait --wait-timeout 120
-      - name: Smoke test (consensus + crash fault + catch-up)
+      - name: Smoke test (consensus + crash fault + catch-up + committee rotation)
         working-directory: deploy/testnet
         env:
           TIMEOUT_SECS: "180"
-        run: ./smoke.sh --crash
+        run: ./smoke.sh --crash --rotate
       - name: Node logs
         if: failure()
         working-directory: deploy/testnet

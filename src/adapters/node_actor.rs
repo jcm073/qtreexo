@@ -6,6 +6,7 @@ use crate::adapters::mempool::{
 use crate::adapters::observability::{
     AnchorFormat, QtreexoMetrics, WireTraceContext, ZkKind, ZkReason, ZkResult,
 };
+use crate::adapters::peer_identity::Libp2pPeerVerifier;
 use crate::adapters::plonky3_prover::{Plonky3BlockProver, extract_verified_block_witness};
 use crate::adapters::poseidon2_accumulator::{
     Poseidon2UtxoTree, compute_stateless_epoch_io_commitment,
@@ -21,6 +22,10 @@ use crate::domain::model::{
     BitcoinL1Origin, Block, BlockHeader, BlockPackage, ChainTip, CommitteeConfig, CompactBlock,
     DEFAULT_CHAIN_ID, MAX_L1_SCRIPT_PUBKEY_LEN, MAX_OUTPUTS_PER_TX, MIN_L1_SCRIPT_PUBKEY_LEN,
     MIN_PEGOUT_SATS, OutPoint, Transaction, TxOut, UndoData, UtxoEntry, block_subsidy,
+};
+use crate::domain::rotation::{
+    CommitteeSchedule, CommitteeUpdate, PeerSignatureVerifier, RotationParams,
+    validate_included_update, verify_update_authorization,
 };
 use crate::domain::state::StumpValidator;
 use crate::ports::proof_provider::{ProofService, ProofServiceError};
@@ -96,6 +101,10 @@ pub struct NodeConfig {
     /// opened with and refuses any other; the height-0 tip hash is set to it, so block 1
     /// (and through it the whole chain) commits to the genesis.
     pub genesis_hash: Option<Hash256>,
+    /// Committee rotation rules of the network (from the genesis).
+    pub rotation: RotationParams,
+    /// Verifies the libp2p half of committee possession proofs.
+    pub peer_verifier: Arc<dyn PeerSignatureVerifier>,
     pub mempool_config: MempoolConfig,
     pub l1_settlement: Arc<dyn L1Settlement>,
     pub zk_prover: Option<Arc<dyn ZkStateProver>>,
@@ -111,6 +120,8 @@ impl NodeConfig {
             chain_id: DEFAULT_CHAIN_ID,
             committee: None,
             genesis_hash: None,
+            rotation: RotationParams::default(),
+            peer_verifier: Arc::new(Libp2pPeerVerifier),
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
             zk_prover: None,
@@ -126,6 +137,8 @@ impl NodeConfig {
             chain_id: DEFAULT_CHAIN_ID,
             committee: None,
             genesis_hash: None,
+            rotation: RotationParams::default(),
+            peer_verifier: Arc::new(Libp2pPeerVerifier),
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
             zk_prover: None,
@@ -166,7 +179,7 @@ pub struct BalanceInfo {
 #[derive(Clone, Debug)]
 pub enum NodeEvent {
     NewTransaction(Transaction, Option<WireTraceContext>),
-    NewBlockPackage(BlockPackage, Option<WireTraceContext>),
+    NewBlockPackage(Box<BlockPackage>, Option<WireTraceContext>),
     /// Emitted for every committed block (local BFT, CompactBlock, or Sync) so BFT drivers advance reliably.
     ///
     /// `trace_ctx` carries the committing span so asynchronous ZK workers can link back to it.
@@ -175,6 +188,11 @@ pub enum NodeEvent {
         tip_hash: Hash256,
         trace_ctx: Option<WireTraceContext>,
     },
+    /// The committee schedule changed (an update was included or rolled back); also sent at
+    /// startup. P2P re-derives its BFT verification, allowlist and builder clients from it.
+    CommitteeChanged(CommitteeSchedule),
+    /// A new, fully approved committee update entered the pool (to be gossiped).
+    CommitteeUpdateSubmitted(Box<CommitteeUpdate>),
 }
 
 /// Outcome of applying a compact block received over P2P.
@@ -283,6 +301,16 @@ enum NodeCommand {
         package: BlockPackage,
         reply: oneshot::Sender<Result<Hash256, NodeError>>,
     },
+    SubmitCommitteeUpdate {
+        update: Box<CommitteeUpdate>,
+        reply: oneshot::Sender<Result<bool, NodeError>>,
+    },
+    GetCommitteeSchedule {
+        reply: oneshot::Sender<CommitteeSchedule>,
+    },
+    GetPendingCommitteeUpdate {
+        reply: oneshot::Sender<Option<CommitteeUpdate>>,
+    },
     MissingMaturedPegins {
         package: BlockPackage,
         reply: oneshot::Sender<Option<Vec<BitcoinL1Origin>>>,
@@ -350,6 +378,9 @@ impl NodeCommand {
             Self::ProduceBlock { .. } => "produce_block",
             Self::BuildCandidatePackage { .. } => "build_candidate_package",
             Self::ValidateCandidatePackage { .. } => "validate_candidate_package",
+            Self::SubmitCommitteeUpdate { .. } => "submit_committee_update",
+            Self::GetCommitteeSchedule { .. } => "get_committee_schedule",
+            Self::GetPendingCommitteeUpdate { .. } => "get_pending_committee_update",
             Self::MissingMaturedPegins { .. } => "missing_matured_pegins",
             Self::CommitBftBlock { .. } => "commit_bft_block",
             Self::RollbackTip { .. } => "rollback_tip",
@@ -710,6 +741,42 @@ impl NodeHandle {
         self.send_cmd(NodeCommand::CommitBftBlock { package, reply })
             .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    /// Validates a fully approved committee update against the latest committee and adds it to
+    /// the pool; `Ok(true)` when it is new (and was announced for gossip).
+    pub async fn submit_committee_update(
+        &self,
+        update: CommitteeUpdate,
+    ) -> Result<bool, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::SubmitCommitteeUpdate {
+            update: Box::new(update),
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    /// The chain's committee epochs (current, pending and past).
+    pub async fn committee_schedule(&self) -> Result<CommitteeSchedule, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::GetCommitteeSchedule { reply })
+            .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)
+    }
+
+    /// Committee that signs the block at `height`.
+    pub async fn committee_at(&self, height: u64) -> Result<CommitteeConfig, NodeError> {
+        Ok(self.committee_schedule().await?.at(height).clone())
+    }
+
+    /// The approved update waiting to be included, if any.
+    pub async fn pending_committee_update(&self) -> Result<Option<CommitteeUpdate>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::GetPendingCommitteeUpdate { reply })
+            .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)
     }
 
     pub async fn rollback_tip(&self) -> Result<UndoData, NodeError> {
@@ -1081,7 +1148,11 @@ struct NodeActor {
     store: RedbStore,
     stump: Stump,
     tip: ChainTip,
-    committee: CommitteeConfig,
+    schedule: CommitteeSchedule,
+    rotation: RotationParams,
+    peer_verifier: Arc<dyn PeerSignatureVerifier>,
+    /// Approved committee update waiting for inclusion (at most one).
+    pending_update: Option<CommitteeUpdate>,
     mempool: Mempool,
     bridge: Option<BridgeService>,
     zk_tree: Option<Poseidon2UtxoTree>,
@@ -1139,8 +1210,8 @@ impl NodeActor {
                         tip_timestamp: self.tip.tip_timestamp,
                         utxo_count,
                         mempool_size: self.mempool.len(),
-                        committee_size: self.committee.members.len(),
-                        committee_quorum: self.committee.quorum_threshold,
+                        committee_size: self.current_committee().members.len(),
+                        committee_quorum: self.current_committee().quorum_threshold,
                         l1_anchor_height: self.tip.l1_anchor_height,
                         latest_bitcoin_anchor_txid,
                     })
@@ -1280,6 +1351,16 @@ impl NodeActor {
             NodeCommand::ValidateCandidatePackage { package, reply } => {
                 let res = self.validate_candidate_package(&package);
                 let _ = reply.send(res);
+            }
+            NodeCommand::SubmitCommitteeUpdate { update, reply } => {
+                let res = self.submit_committee_update(*update);
+                let _ = reply.send(res);
+            }
+            NodeCommand::GetCommitteeSchedule { reply } => {
+                let _ = reply.send(self.schedule.clone());
+            }
+            NodeCommand::GetPendingCommitteeUpdate { reply } => {
+                let _ = reply.send(self.pending_update.clone());
             }
             NodeCommand::MissingMaturedPegins { package, reply } => {
                 let res = self.missing_matured_pegins(&package.block);
@@ -1561,8 +1642,9 @@ impl NodeActor {
 
     /// Committee that signed a stored block: the one in force, or a persisted older epoch.
     fn committee_for_block(&self, header: &BlockHeader) -> Result<CommitteeConfig, NodeError> {
-        if header.committee_hash == self.committee.committee_hash {
-            return Ok(self.committee.clone());
+        let in_schedule = self.schedule.at(header.height);
+        if header.committee_hash == in_schedule.committee_hash {
+            return Ok(in_schedule.clone());
         }
         if let Some(epoch) = self.store.committee_epoch_at(header.height)? {
             let c = CommitteeConfig::from_epoch(self.chain_id, epoch)?;
@@ -1572,7 +1654,7 @@ impl NodeActor {
         }
         Err(DomainError::CommitteeHashMismatch {
             expected: hex::encode(header.committee_hash),
-            actual: hex::encode(self.committee.committee_hash),
+            actual: hex::encode(in_schedule.committee_hash),
         }
         .into())
     }
@@ -1877,12 +1959,13 @@ impl NodeActor {
 
         self.verify_block_pegin_outputs(&package.block)?;
         let current_l1_height = self.observed_l1_height_for(package.block.header.l1_anchor_height);
+        let scheduled = self.check_committee_update(&package.block)?;
 
         // 100% pure stateless validation with parallel rayon ML-DSA-65 verification!
         let transition = StumpValidator::validate_block_stateless(
             &self.stump,
             &self.tip,
-            &self.committee,
+            self.schedule.at(height),
             self.chain_id,
             current_l1_height,
             &package.block,
@@ -1902,8 +1985,23 @@ impl NodeActor {
             persist_utxo_index,
             forest_checkpoint_bytes: None,
             pegout_receipts: &transition.pegout_receipts,
+            new_committee_epoch: scheduled.as_ref().map(|c| c.epoch()),
         };
         self.store.commit_block_atomic(&commit)?;
+        if let Some(next) = scheduled {
+            tracing::info!(
+                epoch = next.epoch().epoch,
+                activation_height = next.epoch().activation_height,
+                members = next.members.len(),
+                quorum = next.quorum_threshold,
+                committee_hash = %hex::encode(next.committee_hash),
+                "committee update included; new committee scheduled"
+            );
+            self.schedule.push(next)?;
+            let _ = self
+                .events
+                .send(NodeEvent::CommitteeChanged(self.schedule.clone()));
+        }
 
         if let Some(ref mut bridge) = self.bridge {
             bridge.apply_delta(
@@ -1945,6 +2043,7 @@ impl NodeActor {
 
         self.stump = transition.new_stump;
         self.tip = transition.new_tip;
+        self.prune_pending_update();
         self.block_hash_index
             .insert(self.tip.tip_hash, self.tip.height);
 
@@ -1974,7 +2073,7 @@ impl NodeActor {
             let trace_ctx = WireTraceContext::from_current_span();
             let _ = self
                 .events
-                .send(NodeEvent::NewBlockPackage(package, trace_ctx));
+                .send(NodeEvent::NewBlockPackage(Box::new(package), trace_ctx));
         }
 
         let elapsed = start.elapsed().as_secs_f64();
@@ -2063,6 +2162,116 @@ impl NodeActor {
         anchor_txid: Hash256,
         max_txs: usize,
     ) -> Result<BlockPackage, NodeError> {
+        let mut package =
+            self.build_candidate_package_inner(reward_to, extra_txs, anchor_txid, max_txs)?;
+        self.attach_committee_update(&mut package.block)?;
+        Ok(package)
+    }
+
+    /// Includes the pooled committee update when it is valid at this height (no change
+    /// pending, not expired); the activation height is fixed here, at inclusion.
+    fn attach_committee_update(&self, block: &mut Block) -> Result<(), NodeError> {
+        let Some(pooled) = &self.pending_update else {
+            return Ok(());
+        };
+        let height = block.header.height;
+        let mut update = pooled.clone();
+        update.activation_height = height.saturating_add(self.rotation.activation_delay);
+        if let Err(e) = validate_included_update(
+            &update,
+            &self.schedule,
+            &self.rotation,
+            self.chain_id,
+            height,
+            self.peer_verifier.as_ref(),
+        ) {
+            tracing::debug!(height, error = %e, "pooled committee update not includable here");
+            return Ok(());
+        }
+        block.header.committee_update_hash = update.hash()?;
+        block.committee_update = Some(Box::new(update));
+        Ok(())
+    }
+
+    /// Rules of the block's committee update (if any) against the committee history; returns
+    /// the epoch it schedules.
+    fn check_committee_update(&self, block: &Block) -> Result<Option<CommitteeConfig>, NodeError> {
+        let Some(update) = &block.committee_update else {
+            return Ok(None);
+        };
+        Ok(Some(validate_included_update(
+            update,
+            &self.schedule,
+            &self.rotation,
+            self.chain_id,
+            block.header.height,
+            self.peer_verifier.as_ref(),
+        )?))
+    }
+
+    /// Committee in force for the next block.
+    fn current_committee(&self) -> &CommitteeConfig {
+        self.schedule.at(self.tip.height.saturating_add(1))
+    }
+
+    /// Pool admission: complete approvals from the latest committee, nothing pending.
+    fn submit_committee_update(&mut self, mut update: CommitteeUpdate) -> Result<bool, NodeError> {
+        let next = self.tip.height.saturating_add(1);
+        update.activation_height = 0;
+        if let Some(existing) = &self.pending_update
+            && existing.hash()? == update.hash()?
+        {
+            return Ok(false);
+        }
+        if self.schedule.has_pending(next) {
+            return Err(DomainError::InvalidCommitteeUpdate(
+                "another committee change is already pending",
+            )
+            .into());
+        }
+        if next > update.valid_until_height {
+            return Err(DomainError::InvalidCommitteeUpdate("committee update expired").into());
+        }
+        verify_update_authorization(
+            &update,
+            self.schedule.latest(),
+            &self.rotation,
+            self.chain_id,
+            self.peer_verifier.as_ref(),
+        )?;
+        tracing::info!(
+            new_epoch = update.new_epoch,
+            members = update.members.len(),
+            valid_until_height = update.valid_until_height,
+            "committee update accepted into the pool"
+        );
+        self.pending_update = Some(update.clone());
+        let _ = self
+            .events
+            .send(NodeEvent::CommitteeUpdateSubmitted(Box::new(update)));
+        Ok(true)
+    }
+
+    /// Drops the pooled update once included (its epoch exists) or expired.
+    fn prune_pending_update(&mut self) {
+        let latest_epoch = self.schedule.latest().epoch().epoch;
+        let next = self.tip.height.saturating_add(1);
+        if self
+            .pending_update
+            .as_ref()
+            .is_some_and(|u| u.new_epoch <= latest_epoch || next > u.valid_until_height)
+        {
+            self.pending_update = None;
+        }
+    }
+
+    fn build_candidate_package_inner(
+        &self,
+        reward_to: Option<Hash256>,
+        extra_txs: Vec<Transaction>,
+        anchor_txid: Hash256,
+        max_txs: usize,
+    ) -> Result<BlockPackage, NodeError> {
         let next_height = self.tip.height + 1;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2127,7 +2336,7 @@ impl NodeActor {
                 &self.stump,
                 &self.tip,
                 self.chain_id,
-                self.committee.committee_hash,
+                self.schedule.at(next_height).committee_hash,
                 current_l1_height,
                 txs,
                 &plan.spent_utxos,
@@ -2167,7 +2376,7 @@ impl NodeActor {
                 &self.stump,
                 &self.tip,
                 self.chain_id,
-                self.committee.committee_hash,
+                self.schedule.at(next_height).committee_hash,
                 l1_anchor_height,
                 txs,
                 &[],
@@ -2230,6 +2439,15 @@ impl NodeActor {
         };
         self.verify_block_pegin_outputs(&package.block)?;
         let current_l1_height = self.observed_l1_height_for(package.block.header.l1_anchor_height);
+        let expected = self.schedule.at(package.block.header.height);
+        if package.block.header.committee_hash != expected.committee_hash {
+            return Err(DomainError::CommitteeHashMismatch {
+                expected: hex::encode(expected.committee_hash),
+                actual: hex::encode(package.block.header.committee_hash),
+            }
+            .into());
+        }
+        self.check_committee_update(&package.block)?;
         let _ = StumpValidator::validate_block_stateless(
             &self.stump,
             &self.tip,
@@ -2260,8 +2478,9 @@ impl NodeActor {
         let mut voters: Vec<&(u16, MlDsaSecretSeed)> = voters.iter().collect();
         voters.sort_by_key(|(idx, _)| *idx);
         voters.dedup_by_key(|(idx, _)| *idx);
-        if self.committee.is_enforced() {
-            voters.truncate(self.committee.quorum_threshold);
+        let committee = self.schedule.at(package.block.header.height);
+        if committee.is_enforced() {
+            voters.truncate(committee.quorum_threshold);
         }
         for (validator_index, seed) in voters {
             package.block.add_validator_vote(*validator_index, seed);
@@ -2276,8 +2495,23 @@ impl NodeActor {
             self.store.rollback_tip_atomic(restore_utxo_index)?;
 
         self.block_hash_index.remove(&self.tip.tip_hash);
+        let rolled_back_height = self.tip.height;
         self.tip = restored_tip;
         self.stump = restored_stump;
+        // The store removed any epoch scheduled by the rolled-back block in the same transaction.
+        if let Some(reloaded) =
+            CommitteeSchedule::from_epochs(self.chain_id, self.store.load_committee_epochs()?)?
+            && reloaded != self.schedule
+        {
+            tracing::warn!(
+                height = rolled_back_height,
+                "rolled back a block that scheduled a committee change"
+            );
+            self.schedule = reloaded;
+            let _ = self
+                .events
+                .send(NodeEvent::CommitteeChanged(self.schedule.clone()));
+        }
 
         if self.mode == NodeMode::Bridge {
             self.bridge = Some(recover_bridge_at_height(
@@ -2561,15 +2795,26 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                 {
                     tip.tip_hash = g;
                 }
-                let committee = match config.committee {
-                    Some(c) => {
-                        store.save_committee_epoch(c.epoch())?;
-                        c
+                let stored = CommitteeSchedule::from_epochs(
+                    config.chain_id,
+                    store.load_committee_epochs()?,
+                )?;
+                let schedule = match (config.committee, stored) {
+                    // Same genesis committee: keep the history (rotations) from the database.
+                    (Some(c), Some(s)) if s.epochs()[0].epoch() == c.epoch() => s,
+                    (Some(_), Some(s)) if s.epochs().len() > 1 => {
+                        return Err(NodeError::GenesisMismatch(format!(
+                            "database committee history starts with another committee \
+                             (genesis committee hash {})",
+                            hex::encode(s.epochs()[0].committee_hash)
+                        )));
                     }
-                    None => match store.committee_epoch_at(tip.height.saturating_add(1))? {
-                        Some(epoch) => CommitteeConfig::from_epoch(config.chain_id, epoch)?,
-                        None => CommitteeConfig::open_test(),
-                    },
+                    (Some(c), _) => {
+                        store.save_committee_epoch(c.epoch())?;
+                        CommitteeSchedule::new(c)
+                    }
+                    (None, Some(s)) => s,
+                    (None, None) => CommitteeSchedule::new(CommitteeConfig::open_test()),
                 };
 
                 let bridge = match config.mode {
@@ -2594,7 +2839,10 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     store,
                     stump,
                     tip,
-                    committee,
+                    schedule,
+                    rotation: config.rotation,
+                    peer_verifier: config.peer_verifier,
+                    pending_update: None,
                     mempool: Mempool::new(config.mempool_config),
                     bridge,
                     zk_tree,

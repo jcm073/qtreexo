@@ -226,6 +226,7 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
         header: BlockHeader {
             chain_id: DEFAULT_CHAIN_ID,
             committee_hash: [0; 32],
+            committee_update_hash: [0; 32],
             height: 2,
             prev_block_hash: pkg1.block.hash(),
             merkle_root: compute_merkle_root(std::slice::from_ref(&bad_cb)).expect("mr"),
@@ -236,6 +237,7 @@ async fn pegout_burn_stateless_validation_never_enters_utreexo_and_rolls_back() 
         },
         transactions: vec![bad_cb],
         committee_votes: Vec::new(),
+        committee_update: None,
     };
     for (idx, s) in &voters {
         bad_block.add_validator_vote(*idx, s);
@@ -409,6 +411,7 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
         header: BlockHeader {
             chain_id: DEFAULT_CHAIN_ID,
             committee_hash: committee.committee_hash,
+            committee_update_hash: [0; 32],
             height: 2,
             prev_block_hash: [0x99; 32],
             merkle_root,
@@ -419,6 +422,7 @@ fn pegout_burn_proof_bft_quorum_and_odd_merkle_verification() {
         },
         transactions: txs,
         committee_votes: Vec::new(),
+        committee_update: None,
     };
     for (idx, seed) in committee_seeds.iter().take(3).enumerate() {
         block.add_validator_vote(idx as u16, seed);

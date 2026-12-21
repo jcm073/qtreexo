@@ -291,6 +291,118 @@ fn blocks_carry_exactly_a_quorum_and_are_chain_scoped() {
     ));
 }
 
+/// The header commits to the block's committee update: votes sign the header, so without this
+/// binding an update could be swapped, added or dropped on a fully signed block.
+#[test]
+fn committee_update_is_bound_by_the_header() {
+    use blockchain::domain::rotation::CommitteeUpdate;
+    let seeds = test_seeds();
+    let pks = test_pks();
+    let committee = CommitteeConfig::bft(pks[0..4].to_vec()).unwrap();
+    let stump = Stump::new();
+    let tip = ChainTip::default();
+    let cb = Transaction::coinbase(
+        DEFAULT_CHAIN_ID,
+        1,
+        vec![TxOut::standard(5_000, pks[4].to_pubkey_hash())],
+    );
+    let base = StumpValidator::build_candidate_block(
+        &stump,
+        &tip,
+        DEFAULT_CHAIN_ID,
+        committee.committee_hash,
+        100,
+        vec![cb],
+        &[],
+        &Proof::default(),
+        [0u8; 32],
+        1_000,
+    )
+    .unwrap();
+    let update = CommitteeUpdate {
+        new_epoch: 1,
+        activation_height: 65,
+        valid_until_height: 500,
+        members: Vec::new(),
+        possession_proofs: Vec::new(),
+        approvals: Vec::new(),
+    };
+    let signed = |mut block: Block| {
+        for (i, seed) in seeds.iter().take(3).enumerate() {
+            block.add_validator_vote(i as u16, seed);
+        }
+        block
+    };
+    let validate = |block: &Block| {
+        StumpValidator::validate_block_stateless(
+            &stump,
+            &tip,
+            &committee,
+            DEFAULT_CHAIN_ID,
+            100,
+            block,
+            &[],
+            &Proof::default(),
+        )
+    };
+
+    let mut with_update = base.clone();
+    with_update.header.committee_update_hash = update.hash().unwrap();
+    with_update.committee_update = Some(Box::new(update.clone()));
+    let with_update = signed(with_update);
+    validate(&with_update).expect("update matching the header hash");
+
+    // Compact relay carries the update inline: the reconstructed block is the same block.
+    {
+        use blockchain::adapters::mempool::{CompactBlockReconstruction, Mempool};
+        use blockchain::domain::model::{BlockPackage, CompactBlock};
+        let pkg = BlockPackage {
+            block: with_update.clone(),
+            spent_utxos: Vec::new(),
+            proof_bytes: Vec::new(),
+        };
+        let compact = CompactBlock::from_package(&pkg).unwrap();
+        match Mempool::default().reconstruct_compact_block(&compact) {
+            CompactBlockReconstruction::Complete(rebuilt) => {
+                assert_eq!(rebuilt.block.committee_update, with_update.committee_update);
+                validate(&rebuilt.block).expect("reconstructed block keeps its update");
+            }
+            CompactBlockReconstruction::MissingTxs { .. } => panic!("coinbase is prefilled"),
+        }
+    }
+
+    // Same signed header, different update.
+    let mut swapped = with_update.clone();
+    swapped.committee_update.as_mut().unwrap().activation_height += 1;
+    assert!(matches!(
+        validate(&swapped),
+        Err(DomainError::CommitteeUpdateHashMismatch)
+    ));
+    // Update and header field swapped together: the votes no longer match the header.
+    let mut relabeled = swapped.clone();
+    relabeled.header.committee_update_hash =
+        relabeled.committee_update.as_ref().unwrap().hash().unwrap();
+    assert!(matches!(
+        validate(&relabeled),
+        Err(DomainError::InvalidValidatorSignature(_))
+    ));
+    // Same signed header, update dropped.
+    let mut dropped = with_update.clone();
+    dropped.committee_update = None;
+    assert!(matches!(
+        validate(&dropped),
+        Err(DomainError::CommitteeUpdateHashMismatch)
+    ));
+    // Update smuggled into a block whose header commits to none.
+    let mut smuggled = signed(base);
+    validate(&smuggled).expect("plain block");
+    smuggled.committee_update = Some(Box::new(update));
+    assert!(matches!(
+        validate(&smuggled),
+        Err(DomainError::CommitteeUpdateHashMismatch)
+    ));
+}
+
 #[test]
 fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
     let seeds = test_seeds();
@@ -423,6 +535,7 @@ fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
     let regressed_header = BlockHeader {
         chain_id: DEFAULT_CHAIN_ID,
         committee_hash: [0; 32],
+        committee_update_hash: [0; 32],
         height: 2,
         prev_block_hash: t1.new_tip.tip_hash,
         merkle_root: [0u8; 32],
@@ -435,6 +548,7 @@ fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
         header: regressed_header,
         transactions: vec![],
         committee_votes: vec![],
+        committee_update: None,
     };
     assert!(matches!(
         StumpValidator::validate_block_stateless(
@@ -461,6 +575,7 @@ fn bitcoin_l1_pegin_maturity_6_confirmations_and_replay_protection() {
         },
         transactions: vec![],
         committee_votes: vec![],
+        committee_update: None,
     };
     assert!(matches!(
         StumpValidator::validate_block_stateless(
@@ -559,6 +674,7 @@ fn consensus_resource_bounds_enforced() {
         header: BlockHeader {
             chain_id: DEFAULT_CHAIN_ID,
             committee_hash: [0; 32],
+            committee_update_hash: [0; 32],
             height: 1,
             prev_block_hash: [0u8; 32],
             merkle_root: [0u8; 32],
@@ -569,6 +685,7 @@ fn consensus_resource_bounds_enforced() {
         },
         transactions: vec![dummy_tx; MAX_TXS_PER_BLOCK + 1],
         committee_votes: vec![],
+        committee_update: None,
     };
     assert!(matches!(
         StumpValidator::validate_block_stateless(

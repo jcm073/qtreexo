@@ -254,6 +254,8 @@ pub enum BftAction {
 pub struct BftEngine {
     chain_id: u32,
     committee: CommitteeConfig,
+    /// This node's consensus key and its index in `committee` (`None` index = observer).
+    local_seed: Option<MlDsaSecretSeed>,
     local_validator: Option<(u16, MlDsaSecretSeed)>,
     height: u64,
     round: u32,
@@ -275,15 +277,20 @@ pub struct BftEngine {
 }
 
 impl BftEngine {
+    /// `local_validator` is this node's key; its index is re-derived from each committee
+    /// (by public key), so a node votes exactly while its key is a member.
     pub fn new(
         chain_id: u32,
         committee: CommitteeConfig,
         local_validator: Option<(u16, MlDsaSecretSeed)>,
         next_height: u64,
     ) -> Self {
+        let local_seed = local_validator.map(|(_, seed)| seed);
+        let local_validator = Self::local_index(&committee, local_seed.as_ref());
         Self {
             chain_id,
             committee,
+            local_seed,
             local_validator,
             height: next_height,
             round: 0,
@@ -307,6 +314,33 @@ impl BftEngine {
 
     pub fn committee(&self) -> &CommitteeConfig {
         &self.committee
+    }
+
+    fn local_index(
+        committee: &CommitteeConfig,
+        seed: Option<&MlDsaSecretSeed>,
+    ) -> Option<(u16, MlDsaSecretSeed)> {
+        let seed = seed?;
+        let idx = committee
+            .members
+            .iter()
+            .position(|pk| *pk == seed.public_key())?;
+        Some((idx as u16, seed.clone()))
+    }
+
+    /// This node's validator index in the committee of the current height, if a member.
+    pub fn local_validator_index(&self) -> Option<u16> {
+        self.local_validator.as_ref().map(|(i, _)| *i)
+    }
+
+    /// Switches to the committee of the current height (between heights only: call right
+    /// after [`Self::advance_to_height`]). Re-derives the local validator index.
+    pub fn set_committee(&mut self, committee: CommitteeConfig) {
+        if committee.committee_hash == self.committee.committee_hash {
+            return;
+        }
+        self.local_validator = Self::local_index(&committee, self.local_seed.as_ref());
+        self.committee = committee;
     }
 
     /// L2 chain id scoping every digest this engine signs and verifies.

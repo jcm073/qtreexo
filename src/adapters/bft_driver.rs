@@ -395,6 +395,8 @@ pub async fn spawn_bft_driver(
         config.local_validator.clone(),
         status.height + 1,
     );
+    // After rotations the chain's committee may differ from the configured (genesis) one.
+    sync_engine_committee(&mut engine, &node_handle).await;
 
     let mut bft_rx = p2p_handle.subscribe_bft();
     let mut node_events = node_handle.subscribe_events();
@@ -470,6 +472,7 @@ pub async fn spawn_bft_driver(
                         Ok(NodeEvent::BlockCommitted { height, .. }) => {
                             if height >= engine.height() {
                                 engine.advance_to_height(height);
+                                sync_engine_committee(&mut engine, &node_handle).await;
                                 future_msgs.retain(|&h, _| h >= engine.height());
                                 if let Some(buffered) = future_msgs.remove(&engine.height()) {
                                     for (msg, trace_ctx) in buffered {
@@ -584,6 +587,30 @@ pub async fn spawn_bft_driver(
 /// *positive evidence* - from its own fresh L1 snapshot - that it advances the L1 window past
 /// a matured Peg-In without minting it. Without a fresh view the proposal is judged on
 /// consensus validity alone, so an L1 backend outage cannot halt the chain.
+/// Loads the committee of the engine's (new) height from the node and switches to it; the
+/// validator index is re-derived, so a joining member starts and a departing one stops voting
+/// at the activation height. A node without an enforced committee (tests) keeps its own.
+async fn sync_engine_committee(engine: &mut BftEngine, node_handle: &NodeHandle) {
+    let Ok(committee) = node_handle.committee_at(engine.height()).await else {
+        return;
+    };
+    if !committee.is_enforced() || committee.committee_hash == engine.committee().committee_hash {
+        return;
+    }
+    let before = engine.local_validator_index();
+    engine.set_committee(committee);
+    let after = engine.local_validator_index();
+    tracing::info!(
+        height = engine.height(),
+        epoch = engine.committee().epoch().epoch,
+        members = engine.committee().members.len(),
+        quorum = engine.committee().quorum_threshold,
+        local_index_before = ?before,
+        local_index = ?after,
+        "BFT committee epoch activated"
+    );
+}
+
 async fn censors_pegins(node_handle: &NodeHandle, package: BlockPackage) -> bool {
     let height = package.block.header.height;
     match node_handle.missing_matured_pegins(package).await {
@@ -682,6 +709,7 @@ async fn drain_actions(
                 if node_handle.commit_bft_block(pkg).await.is_ok() {
                     metrics.record_bft_commit();
                     engine.advance_to_height(committed_h);
+                    sync_engine_committee(engine, node_handle).await;
                     tracing::info!(height = committed_h, "BFT block committed by quorum");
                 }
             }
@@ -754,6 +782,7 @@ mod tests {
             header: BlockHeader {
                 chain_id: DEFAULT_CHAIN_ID,
                 committee_hash: [0; 32],
+                committee_update_hash: [0; 32],
                 height: 1,
                 prev_block_hash: [0; 32],
                 merkle_root: [0; 32],
@@ -764,6 +793,7 @@ mod tests {
             },
             transactions: vec![coinbase, a, b],
             committee_votes: Vec::new(),
+            committee_update: None,
         };
         let pkg = BlockPackage {
             block,

@@ -319,6 +319,15 @@ impl StumpValidator {
                 actual: block.header.chain_id,
             });
         }
+        // The header commits to the committee update (if any); its rules need the committee
+        // history and are checked by the node (`rotation::validate_included_update`).
+        let expected_update_hash = match &block.committee_update {
+            Some(update) => update.hash()?,
+            None => [0u8; 32],
+        };
+        if block.header.committee_update_hash != expected_update_hash {
+            return Err(DomainError::CommitteeUpdateHashMismatch);
+        }
         let expected_height = prev_tip
             .height
             .checked_add(1)
@@ -770,6 +779,7 @@ impl StumpValidator {
         let placeholder_header = BlockHeader {
             chain_id: expected_chain_id,
             committee_hash,
+            committee_update_hash: [0u8; 32],
             height: next_height,
             prev_block_hash: prev_tip.tip_hash,
             merkle_root,
@@ -782,6 +792,7 @@ impl StumpValidator {
             header: placeholder_header,
             transactions,
             committee_votes: Vec::new(),
+            committee_update: None,
         };
 
         // Compute Utreexo adds/spends & validate txs by running stateless validation up to root check:

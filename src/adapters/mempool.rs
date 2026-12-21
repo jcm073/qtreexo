@@ -329,6 +329,7 @@ impl Mempool {
                 header: compact.header.clone(),
                 transactions,
                 committee_votes: compact.committee_votes.clone(),
+                committee_update: compact.committee_update.clone(),
             },
             spent_utxos: compact.spent_utxos.clone(),
             proof_bytes: compact.proof_bytes.clone(),

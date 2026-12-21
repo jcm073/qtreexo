@@ -202,6 +202,10 @@ impl StateRepository for RedbStore {
         let tip_bytes = postcard::to_allocvec(commit.tip).map_err(map_ser)?;
         let pkg_bytes = postcard::to_allocvec(commit.package).map_err(map_ser)?;
         let undo_bytes = postcard::to_allocvec(commit.undo_data).map_err(map_ser)?;
+        let epoch_item = match commit.new_committee_epoch {
+            Some(e) => Some((e.epoch, postcard::to_allocvec(e).map_err(map_ser)?)),
+            None => None,
+        };
 
         let mut pegout_items: Vec<([u8; PEGOUT_KEY_LEN], Vec<u8>)> =
             Vec::with_capacity(commit.pegout_receipts.len());
@@ -231,6 +235,12 @@ impl StateRepository for RedbStore {
 
         let write_txn = self.db.begin_write().map_err(map_redb)?;
         {
+            if let Some((epoch, bytes)) = &epoch_item {
+                let mut committees = write_txn.open_table(COMMITTEES_TABLE).map_err(map_redb)?;
+                committees
+                    .insert(*epoch, bytes.as_slice())
+                    .map_err(map_redb)?;
+            }
             let mut blocks_table = write_txn.open_table(BLOCKS_TABLE).map_err(map_redb)?;
             blocks_table
                 .insert(commit.height, pkg_bytes.as_slice())
@@ -336,6 +346,10 @@ impl StateRepository for RedbStore {
         let prev_stump = Stump::deserialize(Cursor::new(&undo.prev_stump_bytes))
             .map_err(|e| RepositoryError::Stump(format!("{e:?}")))?;
         let prev_tip_bytes = postcard::to_allocvec(&undo.prev_tip).map_err(map_ser)?;
+        // An epoch scheduled by the rolled-back block goes with it.
+        let scheduled_epoch = self
+            .get_block_package(current_tip.height)?
+            .and_then(|pkg| pkg.block.committee_update.map(|u| u.new_epoch));
 
         let mut del_items: Vec<(OutPoint, Vec<u8>)> = Vec::new();
         let mut restore_items: Vec<(Vec<u8>, Vec<u8>, [u8; ADDR_INDEX_KEY_LEN])> = Vec::new();
@@ -356,6 +370,11 @@ impl StateRepository for RedbStore {
         {
             let mut blocks_table = write_txn.open_table(BLOCKS_TABLE).map_err(map_redb)?;
             blocks_table.remove(current_tip.height).map_err(map_redb)?;
+
+            if let Some(epoch) = scheduled_epoch {
+                let mut committees = write_txn.open_table(COMMITTEES_TABLE).map_err(map_redb)?;
+                committees.remove(epoch).map_err(map_redb)?;
+            }
 
             let mut undo_table = write_txn.open_table(UNDO_TABLE).map_err(map_redb)?;
             undo_table.remove(current_tip.height).map_err(map_redb)?;

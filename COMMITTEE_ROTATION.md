@@ -229,20 +229,22 @@ Decisão D4.
 |---|---|---|
 | R0 ✅ | Correções que valem já, independentes da rotação (§14.1, §14.3): `chain_id` no cabeçalho e em todos os digests BFT; bloco com exatamente `quorum_threshold` votos | voto nil de outra rede rejeitado; bloco com votos a mais rejeitado; tamanho do bloco reduzido |
 | R1 ✅ | `CommitteeEpoch`/`CommitteeMember`, tabela `committees` com cache, `committee_at(h)`, `committee_hash` no cabeçalho e nos digests, `MAX_COMMITTEE_SIZE`, gênese com PeerIds e cofres, `PegOutBurnProof` com a época; ainda sem updates (cadeia nova) | blocos assinados por outro comitê são rejeitados; prova de Peg-Out com época errada falha; teste de ida e volta da gênese |
-| R2 | `CommitteeUpdate` com aprovações assinadas (`qtreexo committee propose/approve`), regras §5.3, ativação com atraso, índice de validador dinâmico | troca de chave 1 de 4 em rede de 4 nós em processo; update sem quorum de aprovações, expirado ou de outra época rejeitado; update que deixaria o comitê sem quorum rejeitado; prova de posse inválida (ML-DSA ou libp2p) rejeitada; validador que sai para de votar e o que entra começa |
-| R3 | `NodeEvent::CommitteeChanged` e rede acompanhando o comitê (verificação BFT por altura, horizonte, allowlist, builder clients, explicit peers) | membro removido perde a allowlist e é desconectado; membro novo é aceito sem reiniciar; **votos da altura de ativação vindos de um peer um bloco à frente não penalizam ninguém** |
-| R4 | API `/committee`, cadeia de épocas na prova de Peg-Out, rollback no `UndoData` | reorg desfaz a época; prova com cadeia de épocas verificável a partir da gênese |
+| R2 ✅ | `CommitteeUpdate` com aprovações assinadas (`qtreexo committee propose/approve`), regras §5.3, ativação com atraso, índice de validador dinâmico | troca de chave 1 de 4 em rede de 4 nós em processo; update sem quorum de aprovações, expirado ou de outra época rejeitado; update que deixaria o comitê sem quorum rejeitado; prova de posse inválida (ML-DSA ou libp2p) rejeitada; validador que sai para de votar e o que entra começa |
+| R3 ✅ | `NodeEvent::CommitteeChanged` e rede acompanhando o comitê (verificação BFT por altura, horizonte, allowlist, builder clients, explicit peers) | membro removido perde a allowlist e é desconectado; membro novo é aceito sem reiniciar; **votos da altura de ativação vindos de um peer um bloco à frente não penalizam ninguém** |
+| R4 (parcial) | API `/committee` ✅ e rollback da época ✅ (entregues com R2/R3); falta a cadeia de épocas na prova de Peg-Out | reorg desfaz a época; prova com cadeia de épocas verificável a partir da gênese |
 | R5 | Cofres L1 na cadeia (`VaultUpdate`) com janelas de validade e ferramentas de migração (§10 A) | depósito no cofre antigo dentro e fora da janela; nós sem `--l1-vault-address` concordam com os demais; smoke L1 com troca de cofre |
 | R6 | Sync e provas conferidos contra âncoras L1 ou checkpoints (§14.2) | cadeia alternativa assinada por chaves aposentadas rejeitada por um nó novo |
-| Testnet | `smoke.sh --rotate`: troca a chave de um validador com a rede no ar | consenso contínuo durante a troca e na ativação |
+| Testnet ✅ | `smoke.sh --rotate`: troca a chave de um validador com a rede no ar | consenso contínuo durante a troca e na ativação |
 
-## 13. Decisões em aberto
+## 13. Decisões
+
+D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta.
 
 | # | Decisão | Proposta |
 |---|---|---|
 | D1 | Autorização | aprovações assinadas com a chave de consenso, quorum do comitê atual, registradas no bloco (§5.2) |
-| D2 | Trocas por update | membros que permanecem ≥ quorum do comitê novo (no máximo f trocas com N fixo) |
-| D3 | `ACTIVATION_DELAY` | 64 blocos, cerca de 1 min com 1 bloco/s; o nó novo já está sincronizado antes das aprovações |
+| D2 | Trocas por update | **piso fixo no código:** membros que permanecem (mesma chave) ≥ quorum do comitê novo; **mais um limite opcional da rede**, `rotation.max_member_changes_per_update` no `genesis.json` (vale o mais restritivo). Uma troca de chave conta 1, uma entrada ou saída conta 1, uma mudança de PeerId conta 1. É regra de consenso: nunca flag de CLI |
+| D3 | `ACTIVATION_DELAY` | `rotation.activation_delay` no `genesis.json`: padrão 64 blocos (cerca de 1 min com 1 bloco/s), mínimo 16, máximo 100.000; o nó novo já está sincronizado antes das aprovações |
 | D4 | Custódia L1 | opção A agora; B como item futuro do ROADMAP |
 | D5 | Compatibilidade | cadeia nova (mudança de formato do cabeçalho), aceitável antes de produção |
 | D6 | Gênese | arquivo de gênese (`genesis.json`: chain id, comitê com PeerIds, cofres L1, parâmetros) em vez de `--committee-pk` e `--l1-vault-address` |
@@ -312,3 +314,38 @@ Mutação conferida: sem a checagem de `committee_hash` na validação, sem o `c
 **Fora da R1 (decidido):** o cofre da gênese não tem `from_height`; janelas de validade de cofre chegam com o `VaultUpdate` (R5), para não ter na gênese um campo de consenso que nada aplica. Com uma única época, a tabela `committees` tem só a época 0 e o cache em memória é o próprio comitê vigente do `NodeActor`.
 
 **Cadeia nova:** cabeçalho e digests mudaram de novo; bancos existentes precisam ser recriados, agora com um `genesis.json`.
+
+### 14.6 R2 e R3 implementadas
+
+| Mudança | Onde | Teste |
+|---|---|---|
+| `CommitteeUpdate { new_epoch, activation_height, valid_until_height, members, possession_proofs, approvals }` como campo do bloco (`Block.committee_update`), amarrado por `BlockHeader.committee_update_hash` (zero sem update; conferido em `validate_block_stateless`, `CommitteeUpdateHashMismatch`) | `domain/rotation.rs`, `model.rs`, `state.rs` | `live_bft_committee_key_swap_activates_and_new_member_votes` |
+| Digests escopados pelo chain id: corpo (`committee-update-body`: chain, época nova, validade, membros), aprovação (`committee-approval`: chain, `parent_committee_hash`, corpo), posse (`committee-possession`: chain, época nova, chave, PeerId). A `activation_height` fica fora das aprovações: o builder a fixa na inclusão em `altura + activation_delay` | `crypto.rs`, `rotation.rs` | `approvals_bind_body_chain_and_parent` |
+| D1: aprovações com a chave de consenso de **exatamente** o quorum do comitê vigente, índices distintos e crescentes | `rotation.rs::verify_update_authorization` | `approvals_must_be_exactly_the_parent_quorum`, `approvals_must_be_ascending_distinct_and_signed_by_the_parent` |
+| D2: piso de continuidade (`CommitteeContinuityViolation`) e limite opcional da gênese (`TooManyCommitteeChanges`); update que não muda nada é recusado; só comitês BFT (N ≥ 4) rotacionam, para 4..=32 membros | `rotation.rs` | `safety_floor_rejects_replacing_too_many_members_at_once` (troca de 2 de 4; 4 → 7 de uma vez), `network_change_limit_applies_on_top_of_the_floor`, `membership_delta_counts_swaps_additions_removals_and_peer_moves` |
+| Prova de posse de cada membro novo (inclusive quem só muda de PeerId) com a chave ML-DSA **e** a chave libp2p; a verificação libp2p fica atrás do trait de domínio `PeerSignatureVerifier` (adapter `Libp2pPeerVerifier`); chave/assinatura libp2p limitadas a 128 bytes | `rotation.rs`, `adapters/peer_identity.rs` | `possession_proofs_cover_both_keys_of_every_new_member`, `peer_id_move_needs_a_possession_proof_for_the_new_peer_id` |
+| Inclusão (`validate_included_update`): nenhuma mudança pendente, dentro do `valid_until_height`, ativação = altura + atraso, autorização contra o comitê da altura | `rotation.rs` | `inclusion_checks_expiry_activation_and_pending_changes` |
+| D3 e D2 configuráveis por rede: seção `rotation` do `genesis.json` (`activation_delay`, `max_member_changes_per_update`), coberta pelo `genesis_hash`; `genesis init --activation-delay` / `--max-member-changes-per-update`; aviso quando N não é 3f+1 | `genesis.rs`, `genesis_file.rs`, `main.rs` | `rotation_params_are_bounded`, testes de gênese |
+| `CommitteeSchedule` (épocas por altura de ativação) no `NodeActor`; a época nova é gravada na tabela `committees` **na mesma transação** do bloco que a agenda, e o rollback desse bloco a remove; ao reiniciar, o cronograma vem do banco | `node_actor.rs`, `redb_store.rs`, `ports/storage.rs` | teste ao vivo: nó que reprocessa a cadeia mantém a época após reiniciar e a perde no rollback |
+| Pool de um update (`POST /committee/updates`, gossip `WireMessage::CommitteeUpdate` no tópico BFT, deduplicado pelo hash) e inclusão pelo builder; `GET /committee` com o cronograma | `node_actor.rs`, `p2p_network.rs`, `rest_api.rs`, `committee_file.rs` | teste ao vivo (submetido a um validador *stateless*, chega ao Bridge pelo gossip) |
+| Motor BFT com índice local derivado da chave em cada comitê (`set_committee`); o driver troca de comitê ao avançar de altura. Quem sai vira observador; quem entra começa a votar sem reiniciar | `bft.rs`, `bft_driver.rs` | teste ao vivo: com os validadores 2 e 3 parados, o quorum {0, 1, 4} só fecha blocos com o voto do novo membro |
+| R3: verificação de mensagens BFT no gossip pelo comitê da altura (`CommitteeView`), `Ignore` além de `tip + activation_delay`; allowlist, *trusted peers* e builder clients do Bridge seguem os PeerIds do comitê vigente e pendente (mais as flags manuais), e quem sai é desconectado | `p2p_network.rs` | `committee_view_ignores_heights_beyond_the_horizon`, `forged_bft_votes_are_dropped_and_graylist_the_sender`, testnet |
+| O `CompactBlock` leva o update inline (nenhum peer consegue reconstruí-lo do mempool). Achado pela testnet: sem isso, o bloco da mudança chegava por gossip compacto sem o update, era rejeitado (`CommitteeUpdateHashMismatch`), penalizava o remetente honesto e só entrava pelo sync | `model.rs`, `mempool.rs` | `committee_update_is_bound_by_the_header` (ida e volta compacta) |
+| CLI `qtreexo committee status / propose / pop / approve / show / submit`: proposta em JSON que fixa o comitê pai (hash conferido ao decodificar), assinada em etapas por máquinas diferentes, sem que nenhuma chave passe pela API | `main.rs`, `committee_file.rs` | `proposal_json_round_trips_and_pins_the_parent`, `smoke.sh --rotate` |
+
+Mutação conferida (21 mutantes, 20 mortos):
+
+- sem o piso, sem o limite, sem a recusa de update vazio;
+- sem a verificação libp2p ou ML-DSA da prova de posse, sem o limite de tamanho da prova;
+- contagem de aprovações `<` em vez de `!=`, aprovador duplicado aceito, digest de aprovação sem o comitê pai;
+- sem a checagem de época, de pendência, de validade ou de ativação, sem a recusa de comitês com N < 4;
+- horizonte sempre aberto;
+- sem a checagem e sem o campo `committee_update_hash` no hash do cabeçalho;
+- `CompactBlock` sem o update;
+- rollback sem remover a época, motor sem trocar de comitê.
+
+Em todos esses casos algum teste falha. O sobrevivente (tirar o chain id do digest de aprovação) é equivalente, porque o `body_hash` aprovado já inclui o chain id.
+
+**Testnet:** `gen-keys.sh` gera um validador reserva (`validator-4`, fora do comitê, roda como observador) e a gênese com `activation_delay = 16`; `smoke.sh --rotate` troca o validador 3 pelo 4 com a rede no ar e prova que o 4 vota parando os validadores 2 e 3.
+
+**Cadeia nova:** o cabeçalho ganhou `committee_update_hash`; bancos existentes precisam ser recriados.

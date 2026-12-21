@@ -1,4 +1,5 @@
 use crate::adapters::api_guard::{ApiGuard, GuardRejection};
+use crate::adapters::committee_file::{CommitteeScheduleJson, CommitteeUpdateJson};
 use crate::adapters::mempool::MempoolSummary;
 use crate::adapters::node_actor::{BalanceInfo, NodeError, NodeHandle, NodeStatus};
 use crate::adapters::observability::{
@@ -336,11 +337,70 @@ pub fn build_router(state: RpcState) -> Router {
         .route("/l1/pegouts/{txid}/{vout}/proof", get(get_l1_pegout_proof))
         .route("/l1/anchors", get(get_l1_anchors))
         .route("/l1/anchor", post(post_l1_anchor))
+        .route("/committee", get(get_committee))
+        .route("/committee/updates", post(post_committee_update))
         .layer(middleware::from_fn_with_state(
             guard_state,
             rest_observability_and_guard,
         ))
         .with_state(state)
+}
+
+/// Committee schedule: epochs (with hashes and members), the one in force, any pending one.
+async fn get_committee(
+    State(state): State<RpcState>,
+) -> Result<Json<CommitteeScheduleJson>, ApiError> {
+    let status = state.handle.status().await?;
+    let schedule = state.handle.committee_schedule().await?;
+    let pooled = state.handle.pending_committee_update().await?;
+    Ok(Json(CommitteeScheduleJson::new(
+        status.chain_id,
+        status.height,
+        &schedule,
+        pooled.map(|u| u.new_epoch),
+    )))
+}
+
+#[derive(Serialize)]
+struct SubmitCommitteeUpdateResponse {
+    /// `false` when the same update was already pooled.
+    accepted: bool,
+    new_epoch: u32,
+}
+
+/// Submits a fully approved committee update (proposal file) to this node's pool; it is
+/// gossiped to the other nodes and included by the next block builder.
+async fn post_committee_update(
+    State(state): State<RpcState>,
+    Json(req): Json<CommitteeUpdateJson>,
+) -> Result<Json<SubmitCommitteeUpdateResponse>, ApiError> {
+    let (chain_id, parent, update) = req
+        .decode()
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let status = state.handle.status().await?;
+    if chain_id != status.chain_id {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "update chain_id does not match this node",
+        ));
+    }
+    let latest = state.handle.committee_schedule().await?.latest().clone();
+    if parent.committee_hash != latest.committee_hash {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "update was approved for committee {}, but the latest committee is {}",
+                hex::encode(parent.committee_hash),
+                hex::encode(latest.committee_hash)
+            ),
+        ));
+    }
+    let new_epoch = update.new_epoch;
+    let accepted = state.handle.submit_committee_update(update).await?;
+    Ok(Json(SubmitCommitteeUpdateResponse {
+        accepted,
+        new_epoch,
+    }))
 }
 
 async fn get_health(State(state): State<RpcState>) -> Result<Json<NodeStatus>, ApiError> {

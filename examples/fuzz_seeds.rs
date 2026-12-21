@@ -71,6 +71,7 @@ fn sample_package(tx_count: usize) -> Result<(BlockPackage, Vec<Transaction>), B
             header: BlockHeader {
                 chain_id: DEFAULT_CHAIN_ID,
                 committee_hash: [0; 32],
+                committee_update_hash: [0; 32],
                 height: 2,
                 prev_block_hash: [0x11; 32],
                 merkle_root,
@@ -81,6 +82,7 @@ fn sample_package(tx_count: usize) -> Result<(BlockPackage, Vec<Transaction>), B
             },
             transactions: txs.clone(),
             committee_votes: Vec::new(),
+            committee_update: None,
         },
         spent_utxos: spent,
         proof_bytes: vec![0xAA; 64],

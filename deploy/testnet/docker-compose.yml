@@ -1,5 +1,7 @@
 # Qtreexo local testnet: 1 Bridge (full state, non-voting) + 4 stateless BFT Validators
-# (committee of 4, quorum 3 => tolerates 1 crashed/byzantine validator). The Bridge is the
+# (committee of 4, quorum 3 => tolerates 1 crashed/byzantine validator) + a spare
+# validator-4 outside the genesis committee: it follows the chain as an observer until an
+# on-chain committee update swaps it in (`./smoke.sh --rotate`). The Bridge is the
 # validators' only trusted block builder (pinned by PeerId): proposers fetch candidate
 # blocks with user transactions and matured L1 Peg-Ins from it.
 #
@@ -7,7 +9,7 @@
 #
 # Host ports (loopback only):
 #   bridge      REST 8080 · gRPC 50051 · Prometheus 9090
-#   validator-N REST 808(1+N)  (/health, /metrics, /blocks/{h})
+#   validator-N REST 808(1+N)  (/health, /metrics, /blocks/{h}, /committee)
 #
 # Static IPs keep the PeerId-pinned bootstrap multiaddrs stable across restarts;
 # every node lists every other node as a bootstrap peer and keeps re-dialing
@@ -81,7 +83,8 @@ services:
       - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/keys/validator-0-p2p.key
-      # Validators always allow the genesis committee; the Bridge is the only extra peer.
+      # Validators allow the on-chain committee (current + pending); the Bridge is the only
+      # extra peer.
       - --p2p-allow-peer=${BRIDGE_PEER_ID}
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
       - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
@@ -117,7 +120,8 @@ services:
       - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/keys/validator-1-p2p.key
-      # Validators always allow the genesis committee; the Bridge is the only extra peer.
+      # Validators allow the on-chain committee (current + pending); the Bridge is the only
+      # extra peer.
       - --p2p-allow-peer=${BRIDGE_PEER_ID}
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
       - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
@@ -153,7 +157,8 @@ services:
       - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/keys/validator-2-p2p.key
-      # Validators always allow the genesis committee; the Bridge is the only extra peer.
+      # Validators allow the on-chain committee (current + pending); the Bridge is the only
+      # extra peer.
       - --p2p-allow-peer=${BRIDGE_PEER_ID}
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
       - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
@@ -189,7 +194,8 @@ services:
       - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
       - --db-path=/data/qtreexo.redb
       - --p2p-key=/keys/validator-3-p2p.key
-      # Validators always allow the genesis committee; the Bridge is the only extra peer.
+      # Validators allow the on-chain committee (current + pending); the Bridge is the only
+      # extra peer.
       - --p2p-allow-peer=${BRIDGE_PEER_ID}
       - --p2p-listen=/ip4/0.0.0.0/tcp/9001
       - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
@@ -210,6 +216,43 @@ services:
     networks:
       testnet:
         ipv4_address: 172.28.0.14
+
+  validator-4:
+    <<: *node
+    hostname: validator-4
+    environment:
+      <<: *node-env
+      QTREEXO_VALIDATOR_PASSWORD: ${VALIDATOR_PASSWORD_4:?run ./gen-keys.sh first}
+    command:
+      - start
+      - --mode=validator
+      - --validator-wallet=/keys/validator-4.key
+      - --reward-to=${VALIDATOR_PKH_4:?run ./gen-keys.sh first}
+      - --block-builder-peer=${BRIDGE_PEER_ID:?run ./gen-keys.sh first}
+      - --db-path=/data/qtreexo.redb
+      - --p2p-key=/keys/validator-4-p2p.key
+      # Until it joins, committee members refuse it: it syncs from the Bridge.
+      - --p2p-allow-peer=${BRIDGE_PEER_ID}
+      - --p2p-listen=/ip4/0.0.0.0/tcp/9001
+      - --p2p-quic-listen=/ip4/0.0.0.0/udp/9001/quic-v1
+      - --bootstrap-peer=/ip4/172.28.0.10/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.11/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.12/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.13/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.14/tcp/9001
+      - --rpc-listen=0.0.0.0:8080
+      - --log-format=json
+    volumes:
+      - ./data/validator-4:/data
+      - ./keys/genesis.json:/genesis/genesis.json:ro
+      - ./keys/genesis-l1.json:/genesis/genesis-l1.json:ro
+      - ./keys/validator-4.key:/keys/validator-4.key:ro
+      - ./keys/validator-4-p2p.key:/keys/validator-4-p2p.key:ro
+    ports:
+      - "127.0.0.1:8085:8080"
+    networks:
+      testnet:
+        ipv4_address: 172.28.0.15
 
 networks:
   testnet:

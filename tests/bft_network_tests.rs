@@ -1112,6 +1112,7 @@ fn bft_votes_and_proposals_are_chain_scoped() {
             header: blockchain::domain::model::BlockHeader {
                 chain_id: testnet,
                 committee_hash: committee.committee_hash,
+                committee_update_hash: [0; 32],
                 height: 1,
                 prev_block_hash: [0; 32],
                 merkle_root: [0; 32],
@@ -1122,6 +1123,7 @@ fn bft_votes_and_proposals_are_chain_scoped() {
             },
             transactions: Vec::new(),
             committee_votes: Vec::new(),
+            committee_update: None,
         },
         spent_utxos: Vec::new(),
         proof_bytes: Vec::new(),
@@ -1201,4 +1203,307 @@ fn late_committing_engine_keeps_exactly_a_quorum_of_votes() {
         .map(|v| v.validator_index)
         .collect();
     assert_eq!(indices, vec![0, 1, 2], "quorum of 3, lowest indices first");
+}
+
+/// Minimum height across `nodes`.
+async fn min_height(nodes: &[blockchain::adapters::node_actor::NodeHandle]) -> u64 {
+    let mut min_h = u64::MAX;
+    for n in nodes {
+        min_h = min_h.min(n.status().await.unwrap().height);
+    }
+    min_h
+}
+
+/// R2/R3 end to end: a 1-of-4 key swap is approved, gossiped, included by the builder and
+/// activated `activation_delay` blocks later; the joining validator then votes (proved by
+/// stopping two old members), and the scheduled epoch survives restarts and is removed by
+/// rolling back the block that scheduled it.
+// Five nodes verify ML-DSA in debug builds: spread them over worker threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_bft_committee_key_swap_activates_and_new_member_votes() {
+    use blockchain::adapters::peer_identity::sign_with_peer_identity;
+    use blockchain::domain::model::{CommitteeEpoch, CommitteeMember};
+    use blockchain::domain::rotation::{
+        CommitteeUpdate, MIN_ACTIVATION_DELAY, PossessionProof, RotationParams,
+    };
+
+    const SPARE: usize = 4;
+    let seeds: Vec<MlDsaSecretSeed> = (40u8..45)
+        .map(|i| MlDsaSecretSeed::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let ids: Vec<TempPath> = (0..5)
+        .map(|i| TempPath::new(&format!("rot_id_{i}"), "key"))
+        .collect();
+    let keypairs: Vec<_> = ids
+        .iter()
+        .map(|f| load_or_generate_identity(&f.path).unwrap())
+        .collect();
+    let member = |i: usize| CommitteeMember {
+        ml_dsa_pk: seeds[i].public_key(),
+        p2p_peer_id: keypairs[i].public().to_peer_id().to_bytes(),
+    };
+    let genesis_committee = CommitteeConfig::from_epoch(
+        DEFAULT_CHAIN_ID,
+        CommitteeEpoch::new(0, 0, (0..4).map(member).collect()).unwrap(),
+    )
+    .unwrap();
+    let rotation = RotationParams {
+        activation_delay: MIN_ACTIVATION_DELAY,
+        max_member_changes_per_update: Some(1),
+    };
+
+    let dbs: Vec<TempPath> = (0..6)
+        .map(|i| TempPath::new(&format!("rot_{i}"), "redb"))
+        .collect();
+    let node_config = |i: usize| {
+        let mut cfg = if i == 0 {
+            NodeConfig::bridge(&dbs[i].path)
+        } else {
+            NodeConfig::validator(&dbs[i].path)
+        };
+        cfg.committee = Some(genesis_committee.clone());
+        cfg.rotation = rotation;
+        cfg
+    };
+    // Node 0 is the Bridge (builder) and validator 0; node 4 is the spare validator.
+    let mut nodes: Vec<_> = (0..5)
+        .map(|i| spawn_node_actor(node_config(i)).unwrap())
+        .collect();
+    let schedule = nodes[0].committee_schedule().await.unwrap();
+
+    let mut p2ps = Vec::new();
+    let mut addrs = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let mut p2p = spawn_p2p(
+            P2pConfig {
+                listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+                bootstrap_peers: addrs.clone(),
+                identity_path: Some(ids[i].path.clone()),
+                bft_committee: Some(schedule.clone()),
+                committee_horizon: rotation.activation_delay,
+                ..P2pConfig::default()
+            },
+            node.clone(),
+        )
+        .unwrap();
+        let addr = tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_listen_addr())
+            .await
+            .unwrap()
+            .unwrap();
+        addrs.push(addr);
+        p2ps.push(p2p);
+    }
+    for p2p in &mut p2ps {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_peers(4))
+                .await
+                .unwrap(),
+            "all 5 nodes must mesh"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut drivers = Vec::new();
+    for i in 0..5 {
+        // The driver derives each node's committee index from its key; the spare is an
+        // observer until its epoch activates.
+        let mut cfg = BftDriverConfig::new(
+            DEFAULT_CHAIN_ID,
+            genesis_committee.clone(),
+            Some((0, seeds[i].clone())),
+        );
+        cfg.propose_interval_ms = 100;
+        cfg.base_timeout_ms = 600;
+        cfg.max_timeout_ms = 2_400;
+        drivers.push(Some(
+            spawn_bft_driver(cfg, nodes[i].clone(), p2ps[i].clone())
+                .await
+                .unwrap(),
+        ));
+    }
+
+    let mut ok = false;
+    for _ in 0..100 {
+        if min_height(&nodes).await >= 2 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "the genesis committee finalizes blocks");
+
+    // Validator 3 leaves, the spare joins: possession proof + approvals by validators 0..=2.
+    let tip = nodes[1].status().await.unwrap().height;
+    let mut update = CommitteeUpdate {
+        new_epoch: 1,
+        activation_height: 0,
+        valid_until_height: tip + 500,
+        members: vec![member(0), member(1), member(2), member(SPARE)],
+        possession_proofs: Vec::new(),
+        approvals: Vec::new(),
+    };
+    let digest = CommitteeUpdate::possession_digest(DEFAULT_CHAIN_ID, 1, &member(SPARE));
+    let (p2p_public_key, p2p_signature) =
+        sign_with_peer_identity(&keypairs[SPARE], &digest).unwrap();
+    update.possession_proofs.push(PossessionProof {
+        member_index: 3,
+        ml_dsa_signature: seeds[SPARE].sign(&digest),
+        p2p_public_key,
+        p2p_signature,
+    });
+    for seed in &seeds[..3] {
+        update
+            .approve(DEFAULT_CHAIN_ID, &genesis_committee, seed)
+            .unwrap();
+    }
+    // Submitted to a stateless validator: the update reaches the builder through gossip.
+    assert!(
+        nodes[1]
+            .submit_committee_update(update.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !nodes[1]
+            .submit_committee_update(update.clone())
+            .await
+            .unwrap(),
+        "duplicate submissions are ignored"
+    );
+
+    // Every node schedules epoch 1 from the same block.
+    let mut activation = None;
+    for _ in 0..150 {
+        let mut all = true;
+        for n in &nodes {
+            let s = n.committee_schedule().await.unwrap();
+            if s.epochs().len() == 2 {
+                activation = Some(s.latest().epoch().activation_height);
+            } else {
+                all = false;
+            }
+        }
+        if all {
+            break;
+        }
+        activation = None;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let activation = activation.expect("every node schedules the new committee");
+    let new_committee = nodes[0]
+        .committee_schedule()
+        .await
+        .unwrap()
+        .latest()
+        .clone();
+    let scheduled_at = activation - rotation.activation_delay;
+    let pkg = nodes[0]
+        .get_block_package(scheduled_at)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pkg.block.committee_update.as_ref().map(|u| u.new_epoch),
+        Some(1),
+        "the update is carried by the block at activation - delay"
+    );
+    assert_ne!(pkg.block.header.committee_update_hash, [0u8; 32]);
+    assert!(
+        nodes[0].pending_committee_update().await.unwrap().is_none(),
+        "included update leaves the pool"
+    );
+
+    // Wait until the new committee has signed a couple of blocks.
+    let mut ok = false;
+    for _ in 0..300 {
+        if min_height(&nodes).await >= activation + 2 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "the chain keeps finalizing across the committee switch");
+    for h in [activation - 1, activation, activation + 1] {
+        let pkg = nodes[0].get_block_package(h).await.unwrap().unwrap();
+        let expected = if h < activation {
+            &genesis_committee
+        } else {
+            &new_committee
+        };
+        assert_eq!(pkg.block.header.committee_hash, expected.committee_hash);
+        assert_eq!(pkg.block.committee_votes.len(), expected.quorum_threshold);
+    }
+
+    // Stop the departed validator 3 and the old member 2: the remaining quorum (0, 1, spare)
+    // can only finalize if the spare votes.
+    for i in [3usize, 2] {
+        drivers[i].take().unwrap().shutdown();
+    }
+    let h_stop = nodes[0].status().await.unwrap().height;
+    let survivors = [0usize, 1, SPARE];
+    let mut ok = false;
+    for _ in 0..200 {
+        let mut min_h = u64::MAX;
+        for &i in &survivors {
+            min_h = min_h.min(nodes[i].status().await.unwrap().height);
+        }
+        if min_h >= h_stop + 3 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "the joining validator votes in the new committee");
+    let spare_pk = seeds[SPARE].public_key();
+    let pkg = nodes[0]
+        .get_block_package(h_stop + 3)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        pkg.block
+            .committee_votes
+            .iter()
+            .any(|v| new_committee.members[v.validator_index as usize] == spare_pk),
+        "the spare's vote is in the block"
+    );
+
+    for d in drivers.into_iter().flatten() {
+        d.shutdown();
+    }
+    for p in p2ps {
+        p.shutdown();
+    }
+
+    // A fresh node replays the chain up to the scheduling block, persists the epoch across a
+    // restart and drops it again when that block is rolled back.
+    let replay = spawn_node_actor(node_config(5)).unwrap();
+    for h in 1..=scheduled_at {
+        let pkg = nodes[0].get_block_package(h).await.unwrap().unwrap();
+        replay.apply_remote_block(pkg).await.unwrap();
+    }
+    assert_eq!(replay.committee_schedule().await.unwrap().epochs().len(), 2);
+    replay.shutdown().await;
+    let replay = spawn_node_actor(node_config(5)).unwrap();
+    let restored = replay.committee_schedule().await.unwrap();
+    assert_eq!(
+        restored.epochs().len(),
+        2,
+        "epoch 1 persisted with its block"
+    );
+    assert_eq!(restored.latest(), &new_committee);
+    replay.rollback_tip().await.unwrap();
+    assert_eq!(
+        replay.committee_schedule().await.unwrap().epochs().len(),
+        1,
+        "rollback removes the scheduled epoch"
+    );
+    replay.shutdown().await;
+    let replay = spawn_node_actor(node_config(5)).unwrap();
+    assert_eq!(replay.committee_schedule().await.unwrap().epochs().len(), 1);
+    replay.shutdown().await;
+
+    for n in nodes.drain(..) {
+        n.shutdown().await;
+    }
 }

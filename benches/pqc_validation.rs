@@ -147,6 +147,7 @@ fn build_stateless_block_fixture(
         header: BlockHeader {
             chain_id: DEFAULT_CHAIN_ID,
             committee_hash: committee.committee_hash,
+            committee_update_hash: [0; 32],
             height: 2,
             prev_block_hash: prev_tip.tip_hash,
             merkle_root,
@@ -157,6 +158,7 @@ fn build_stateless_block_fixture(
         },
         transactions,
         committee_votes: Vec::new(),
+        committee_update: None,
     };
 
     for (idx, seed) in seeds.iter().take(quorum).enumerate() {
