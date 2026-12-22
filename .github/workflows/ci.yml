@@ -10,8 +10,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # One group per trigger: the daily scheduled scan never cancels a push/PR run in
+  # progress (and vice versa); a newer push or PR update still supersedes an older one.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
   CARGO_TERM_COLOR: always
