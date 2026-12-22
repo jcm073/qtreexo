@@ -65,6 +65,7 @@ const CTX_L1_ANCHOR_COMMITMENT: &str = "blockchain v1 l1-taproot-anchor";
 const CTX_MAST_LEAF: &str = "blockchain v1 mast-leaf";
 const CTX_MAST_BRANCH: &str = "blockchain v1 mast-branch";
 const CTX_MAST_OUTPUT: &str = "blockchain v1 mast-p2mr-output";
+const CTX_ANCHORING_AMENDMENT: &str = "blockchain v1 anchoring-amendment";
 
 /// Native `blake3::derive_key` domain-separated hashing helpers.
 pub mod hash {
@@ -243,6 +244,12 @@ pub mod hash {
     #[inline]
     pub fn vault_possession(material: &[u8]) -> Hash256 {
         blake3::derive_key(CTX_VAULT_POSSESSION, material)
+    }
+
+    /// Identity of a release amendment of the anchoring rules (R7b, `GET /anchoring`).
+    #[inline]
+    pub fn anchoring_amendment(material: &[u8]) -> Hash256 {
+        blake3::derive_key(CTX_ANCHORING_AMENDMENT, material)
     }
 
     #[inline]

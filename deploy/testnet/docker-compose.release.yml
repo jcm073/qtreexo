@@ -1,0 +1,23 @@
+# Release overlay (R7b): every node reads the release file `./release/checkpoints.json`
+# (checkpoints plus anchoring amendments). Applying it to running nodes recreates them one
+# by one: the rolling upgrade of a hard fork that preserves the chain state.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.l1.yml \
+#     -f docker-compose.release.yml up -d --no-build <service>
+#
+# Written by `smoke-l1.sh --anchor-amendment` (`qtreexo checkpoints export | amend`).
+
+x-release: &release
+  environment:
+    QTREEXO_CHECKPOINTS_FILE: /release/checkpoints.json
+  volumes:
+    - ./release:/release:ro
+
+services:
+  bridge: *release
+  validator-0: *release
+  validator-1: *release
+  validator-2: *release
+  validator-3: *release
+  validator-4: *release
+  late-node: *release

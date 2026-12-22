@@ -14,7 +14,9 @@
 //! by recovery transactions), and a live node quarantines anchors that appear above its tip
 //! (an honest anchor never precedes its block).
 
-pub use crate::domain::anchor_recovery::{KeyEpochs, OutputKey, RecoveryParams};
+pub use crate::domain::anchor_recovery::{
+    AnchoringAmendment, AppliedAmendment, KeyEpochs, OutputKey, RecoveryParams,
+};
 use crate::domain::crypto::Hash256;
 use crate::domain::error::DomainError;
 use bitcoin::ScriptBuf;
@@ -94,6 +96,39 @@ impl AnchoringParams {
     /// Anchors are enforced on this network.
     pub fn enforced(&self) -> bool {
         !self.keys.is_empty()
+    }
+}
+
+/// Anchoring rules a node or verifier enforces: the genesis section plus the release
+/// amendments of its `checkpoints.json` (R7b, §16.14).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchoringRules {
+    pub params: AnchoringParams,
+    pub amendments: Vec<AnchoringAmendment>,
+}
+
+impl From<AnchoringParams> for AnchoringRules {
+    fn from(params: AnchoringParams) -> Self {
+        Self {
+            params,
+            amendments: Vec::new(),
+        }
+    }
+}
+
+impl AnchoringRules {
+    pub fn new(params: AnchoringParams, amendments: Vec<AnchoringAmendment>) -> Self {
+        Self { params, amendments }
+    }
+
+    /// Anchors are enforced on this network.
+    pub fn enforced(&self) -> bool {
+        self.params.enforced()
+    }
+
+    /// The key epochs of the genesis and the amendments, before any recovery.
+    pub fn key_epochs(&self) -> Result<KeyEpochs, DomainError> {
+        KeyEpochs::from_rules(&self.params, &self.amendments)
     }
 }
 

@@ -7,7 +7,9 @@
 use blockchain::adapters::bitcoin_taproot::TaprootKeypair;
 use blockchain::adapters::l1_settlement::StaticL1Settlement;
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, NodeHandle, spawn_node_actor};
-use blockchain::domain::anchor::{AnchorRecord, AnchoringParams, RecoveryParams};
+use blockchain::domain::anchor::{
+    AnchorRecord, AnchoringAmendment, AnchoringParams, AnchoringRules, RecoveryParams,
+};
 use blockchain::domain::anchor_recovery::{OutputKey, RecoveryRecord, anchor_output_key};
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::error::DomainError;
@@ -160,11 +162,28 @@ fn validator_with_window(
 ) -> NodeHandle {
     let mut cfg = NodeConfig::validator(&db.0);
     cfg.committee = Some(n.committee.clone());
-    cfg.anchoring = n.anchoring.clone();
+    cfg.anchoring = n.anchoring.clone().into();
     cfg.l1_settlement = l1;
     if let Some(w) = live_window_secs {
         cfg.anchor_live_window_secs = w;
     }
+    spawn_node_actor(cfg).unwrap()
+}
+
+/// A node syncing from scratch with the release file of a hard fork: checkpoints plus the
+/// anchoring amendments (R7b).
+fn validator_with_release(
+    n: &Net,
+    db: &TempDb,
+    l1: Arc<StaticL1Settlement>,
+    checkpoints: &[(u64, [u8; 32])],
+    amendments: Vec<AnchoringAmendment>,
+) -> NodeHandle {
+    let mut cfg = NodeConfig::validator(&db.0);
+    cfg.committee = Some(n.committee.clone());
+    cfg.anchoring = AnchoringRules::new(n.anchoring.clone(), amendments);
+    cfg.checkpoints = checkpoints.iter().copied().collect();
+    cfg.l1_settlement = l1;
     spawn_node_actor(cfg).unwrap()
 }
 
@@ -495,4 +514,108 @@ async fn nodes_that_are_not_live_never_quarantine() {
         6
     ));
     node.shutdown().await;
+}
+
+const KEY_D: u8 = 0x0d;
+
+#[tokio::test]
+async fn release_amendment_unblocks_a_network_whose_recovery_quorum_is_lost() {
+    let n = net();
+    let (hdb, fdb, odb, adb) = (
+        TempDb::new("a_honest"),
+        TempDb::new("a_forged"),
+        TempDb::new("a_old_release"),
+        TempDb::new("a_amended"),
+    );
+    let honest = chain(&n, &hdb, 7, None).await;
+    let forged = chain(&n, &fdb, 6, Some([9; 32])).await;
+    let r0 = n.recovery().output_key().unwrap();
+
+    // Honest anchor of block 2, then the leaked key A anchors a forged block 6. The recovery
+    // quorum is lost too: an attacker holding it installs C (revoking nothing useful).
+    let l1 = Arc::new(StaticL1Settlement::new(1100));
+    l1.register_anchor(anchor(&honest[1], 990, KEY_A, 1));
+    l1.register_anchor(anchor(&forged[5], 1005, KEY_A, 0x66));
+    l1.register_recovery(recovery(r0, KEY_C, r0, 1008, 0, 0x70));
+    l1.register_anchor(anchor(&forged[3], 1009, KEY_C, 0x67));
+
+    // Without the release a node syncing from scratch stays stuck before the poisoned height.
+    let old = validator(&n, &odb, l1.clone());
+    for pkg in &honest[..3] {
+        old.apply_remote_block(pkg.clone()).await.unwrap();
+    }
+    assert!(is_conflict(
+        &old.apply_remote_block(honest[3].clone()).await,
+        4
+    ));
+
+    // The release: a checkpoint of the honest anchored height plus an amendment revoking
+    // everything from L1 1004 (the attacker's recovery at 1008 included) and installing D.
+    let new_quorum = RecoveryParams {
+        keys: vec![x_only(0x41), x_only(0x42), x_only(0x43)],
+        threshold: 2,
+        max_revoke_l1_blocks: 144,
+    };
+    let amendment = AnchoringAmendment {
+        from_l1_height: 1010,
+        revoke_from_l1: 1004,
+        keys: vec![x_only(KEY_D)],
+        recovery: new_quorum.clone(),
+        reason: "recovery quorum compromised".into(),
+    };
+    let amended = validator_with_release(
+        &n,
+        &adb,
+        l1.clone(),
+        &[(2, honest[1].block.hash())],
+        vec![amendment.clone()],
+    );
+    for pkg in &honest {
+        amended.apply_remote_block(pkg.clone()).await.unwrap();
+    }
+    let status = amended.status().await.unwrap();
+    assert_eq!(status.height, 7);
+    assert!(status.anchor_conflict.is_none());
+    assert_eq!(status.anchored_height, Some(2));
+
+    let anchoring = amended.anchoring_status().await.unwrap();
+    assert_eq!(anchoring.anchor_keys, vec![hex::encode(signer(KEY_D))]);
+    assert_eq!(
+        anchoring.recovery_key,
+        Some(hex::encode(new_quorum.output_key().unwrap()))
+    );
+    assert!(
+        anchoring.recoveries.is_empty(),
+        "the attacker's recovery is void"
+    );
+    assert_eq!(anchoring.amendments.len(), 1);
+    assert_eq!(anchoring.amendments[0].hash, hex::encode(amendment.hash()));
+    assert_eq!(anchoring.amendments[0].revoke_from_l1, 1004);
+
+    // From now on only D counts: an A or C anchor is ignored, a D anchor is enforced, and a
+    // recovery spending the genesis script is ignored.
+    l1.set_height(1120);
+    l1.register_anchor(anchor(&forged[4], 1011, KEY_A, 0x71));
+    l1.register_anchor(anchor(&forged[2], 1012, KEY_C, 0x72));
+    l1.register_recovery(recovery(r0, KEY_C, r0, 1013, 0, 0x73));
+    l1.register_anchor(anchor(&honest[5], 1014, KEY_D, 0x74));
+    amended.apply_remote_block(honest[6].clone()).await.ok();
+    let status = amended.status().await.unwrap();
+    assert!(
+        status.anchor_conflict.is_none(),
+        "{:?}",
+        status.anchor_conflict
+    );
+    assert_eq!(status.anchored_height, Some(6));
+    assert!(
+        amended
+            .anchoring_status()
+            .await
+            .unwrap()
+            .recoveries
+            .is_empty()
+    );
+
+    old.shutdown().await;
+    amended.shutdown().await;
 }

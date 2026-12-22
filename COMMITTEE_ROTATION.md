@@ -880,7 +880,7 @@ Custo da verificação completa: uma leitura paginada do histórico de até 3 en
 
 ## 16. R7: troca das chaves de âncora pelo Bitcoin
 
-Status: **aprovada (D23–D32); R7a implementada (§16.13).** Substitui a ideia inicial da §15.8 (D17, "reaproveitar o `VaultUpdate`") pelas decisões D23–D30 (§13). A análise que levou a esta versão está na §16.11.
+Status: **aprovada (D23–D32); R7a implementada (§16.13); R7b implementada (§16.14 desenho, §16.15 implementação).** Substitui a ideia inicial da §15.8 (D17, "reaproveitar o `VaultUpdate`") pelas decisões D23–D30 (§13). A análise que levou a esta versão está na §16.11.
 
 ### 16.1 O problema
 
@@ -1146,3 +1146,172 @@ Recomendação: duas rodadas, como na R6. A R7a fecha a falha operacional: a red
 - Testnet: `smoke-l1.sh --anchor-recovery`, no job `testnet-l1`. O `bitcoind` aceitou as duas transações de recuperação 2-de-3, o que valida a witness `multi_a` contra o consenso.
 - Mutação: 23 de 23 mutantes mortos. Cobre épocas, revogação, índice, quarentena, liveness, retrocesso, poller e montagem da witness.
 
+### 16.14 Desenho da R7b (aprovado com as recomendações da §16.14.7)
+
+#### 16.14.1 O que a R7a já entregou do escopo original da R7b
+
+- O `verify-peg-out-proof --esplora-url` já reconstrói as épocas a partir da cadeia de recuperação lida no Bitcoin (§16.7, primeira parte da D29).
+- A testnet já verifica uma prova feita depois de duas recuperações.
+
+Falta cobrir isso com testes em processo, inclusive o caso de uma âncora revogada que não pode sustentar uma prova.
+
+A R7b fica com quatro entregas:
+1. a emenda de release (D27);
+2. `checkpoints export` (D29), com `checkpoints amend` para escrever a emenda;
+3. a revisão do pacote de recuperação pelos custodiantes (`recover show`);
+4. o espelho gRPC de `/anchoring`.
+
+#### 16.14.2 Emenda de release (D27)
+
+**Formato.** O `checkpoints.json` ganha uma lista opcional de emendas:
+
+```json
+{
+  "genesis_hash": "<hex>",
+  "checkpoints": [ { "height": 4096, "block_hash": "<hex>" } ],
+  "anchoring_amendments": [
+    {
+      "from_l1_height": 912345,
+      "revoke_from_l1": 912000,
+      "keys": ["<x-only>"],
+      "recovery": { "keys": ["<x-only>", "..."], "threshold": 2, "max_revoke_l1_blocks": 4032 },
+      "reason": "recovery quorum compromised (incident 2027-03)"
+    }
+  ]
+}
+```
+
+- **Por que lista, e não um objeto:** cada release acumula as emendas anteriores. Um nó novo, com a release mais recente, precisa reconstruir a mesma história que os nós antigos.
+- `reason` é só informativo.
+- O `genesis_hash` do arquivo já amarra a emenda à rede.
+
+**Semântica.** A emenda é uma recuperação sintética na altura L1 Y = `from_l1_height`, com revogação a partir de X = `revoke_from_l1`, sem limite. `KeyEpochs::from_rules(genesis, amendments).with_recoveries(records)` processa os eventos em ordem de altura L1. Para cada emenda (Xᵢ, Yᵢ):
+- as recuperações com altura L1 em [Xᵢ, Yᵢ] são **nulas**: um quorum de recuperação roubado pode ter instalado chaves do atacante nessa faixa;
+- a época em vigor termina em Xᵢ, e nada conta entre Xᵢ e Yᵢ;
+- uma nova época começa em Yᵢ + 1 com `keys`;
+- o script de recuperação vigente passa a ser o de `recovery`, assim como o `max_revoke_l1_blocks`;
+- as recuperações depois de Yᵢ precisam gastar o script novo. As anteriores a Xᵢ continuam valendo normalmente.
+
+O processamento é determinístico na gênese, nas emendas e nos registros do Bitcoin, e é a mesma função para o nó e para o verificador.
+
+**Regras do arquivo:**
+- emenda **exige ao menos um checkpoint** no mesmo arquivo (D27). Os checkpoints têm precedência sobre as âncoras, então fixam o histórico honesto mesmo contra âncoras de chaves que a emenda não alcança;
+- X ≤ Y, as emendas vêm em Y estritamente crescente, e `keys` e `recovery` são validados como na gênese;
+- rede sem `anchoring.keys` na gênese recusa emendas: emenda não liga ancoragem numa rede que não a tinha.
+
+**No nó:**
+- a emenda vem de `--checkpoints-file` / `QTREEXO_CHECKPOINTS_FILE`, como os checkpoints. Fica na configuração e não é gravada no banco: quem define a regra é a release, e é a mesma fonte dos checkpoints;
+- o `L1Settlement::set_anchoring` passa a receber `AnchoringRules { params, amendments }`. Assim o poller do Esplora também varre o script de recuperação da emenda e as chaves que ela instala;
+- o Bridge assina com a chave da emenda, que precisa estar no seu `--l1-anchor-sk`;
+- `GET /anchoring` lista as emendas aplicadas, com o hash de cada uma, para os operadores conferirem que rodam a mesma release;
+- nó sem a emenda continua parado no alerta de lacuna ou de conflito. Ele não segue nada errado: só deixa de acompanhar (é o hard fork que preserva o estado).
+
+**No verificador:** `verify-peg-out-proof --esplora-url --checkpoints-file` aplica as emendas do arquivo.
+
+#### 16.14.3 `qtreexo checkpoints export` e `checkpoints amend` (D29)
+
+```bash
+qtreexo checkpoints export --rpc-url <nó> --esplora-url <url> --genesis genesis.json \
+  --every 4096 [--at <h> ...] [--merge checkpoints.json] --out checkpoints.json
+qtreexo checkpoints amend --file checkpoints.json --from-l1-height Y --revoke-from-l1 X \
+  --anchor-key <x-only> --recovery-key ... --recovery-threshold m --reason "..."
+```
+
+- **Recomendação: duas fontes independentes.**
+  - O export lê as âncoras no Bitcoin (`scan_authorized_anchors` + épocas + emendas já no arquivo) e os hashes dos blocos no nó (`GET /blocks/{h}`). Só exporta a altura se os dois concordam.
+  - Assim, quem gera a release não confia sozinho no nó nem no Esplora.
+- **O que entra no arquivo:**
+  - só alturas com âncora autorizada madura e fora da quarentena;
+  - com `--every N`, a maior altura ancorada em cada janela [kN, (k+1)N);
+  - com `--at h`, a altura precisa estar ancorada, senão erro.
+- **O que o export recusa:**
+  - um nó em `anchor_conflict` em qualquer altura ≤ a maior altura exportada;
+  - um hash do nó que difere da âncora.
+- `--merge` mantém os checkpoints e as emendas de um arquivo anterior e recusa conflitos.
+- **`amend`:**
+  - recusa o arquivo sem checkpoint;
+  - avisa quando o checkpoint mais novo é anterior à última altura ancorada antes de X, porque então ele não fixa o trecho atacado;
+  - grava o arquivo validado.
+
+#### 16.14.4 Revisão do pacote pelos custodiantes
+
+Hoje o custodiante assina um pacote que não lê. A proposta:
+- **`qtreexo anchoring recover show --package rec.json --genesis genesis.json`**, offline, mostra:
+  - a rede e o chain id;
+  - a saída gasta e o troco;
+  - as novas chaves de âncora com os endereços;
+  - o próximo quorum e o endereço dele;
+  - `revoke_from_l1` e a taxa;
+  - as assinaturas já presentes.
+
+  Confere também que o script gasto é o da gênese ou o do quorum informado.
+- **O `sign` imprime o mesmo resumo** no stderr antes de assinar.
+- **`--expect-new-anchor-key <x-only>` (opcional) no `sign`:** recusa assinar se o pacote instalar outra chave, protegendo contra um coordenador malicioso.
+
+#### 16.14.5 Espelho gRPC
+
+`rpc GetAnchoring(GetAnchoringRequest) returns (AnchoringStatusMsg)`, só leitura, com os mesmos campos do `GET /anchoring`, inclusive as emendas.
+
+#### 16.14.6 Testes
+
+| Área | Testes |
+|---|---|
+| Domínio | emenda nula as recuperações em [X, Y]; recuperação depois de Y só vale se gasta o script da emenda; nada conta entre X e Y; duas emendas em sequência; X > Y, Y fora de ordem, chave inválida e emenda em rede sem ancoragem são recusados |
+| Arquivo | emenda sem checkpoint recusada; `genesis_hash` errado recusado; ida e volta do JSON |
+| Nó (em processo, L1 estático) | rede travada por âncora envenenada **e** quorum de recuperação perdido: nó novo para; com a release (checkpoint + emenda) ele sincroniza; o Bridge troca para a chave da emenda; `/anchoring` mostra a emenda; nó sem a release continua parado |
+| Verificador | prova posterior a uma recuperação, via Esplora simulado; âncora revogada não sustenta a prova; prova verificada com emenda vinda de `--checkpoints-file` |
+| Export | só alturas ancoradas e fora da quarentena; `--every` e `--at`; recusa nó em conflito e divergência entre nó e Esplora; o arquivo gerado é lido por `load_checkpoints_file`; `--merge` |
+| CLI de recuperação | `show` detecta pacote adulterado; `sign --expect-new-anchor-key` recusa chave diferente |
+| gRPC | `GetAnchoring` espelha o REST |
+| Testnet | `smoke-l1.sh --anchor-amendment`, depois da fase de recuperação. Simula a perda do quorum (envenena com C e não recupera), gera a release com `checkpoints export` + `amend` (chave D nova), reinicia os nós com o arquivo (atualização em rolagem) e mostra que o `late-node` destrava, o Bridge ancora com D e o estado (saldos, cofres) se preserva |
+| Mutação | regras da emenda, export e verificador |
+
+#### 16.14.7 Decisões abertas (recomendação em negrito)
+
+1. Emendas em lista ou objeto único: **lista**, acumulada a cada release.
+2. Onde a emenda vive no nó: **configuração (`--checkpoints-file`), como os checkpoints**; alternativa: gravar no banco, o que deixa um erro de operador permanente.
+3. Fontes do export: **Bitcoin para as âncoras e nó para os hashes, obrigatoriamente as duas**; alternativa: só o índice do nó.
+4. Fase da testnet com reinício em rolagem: **sim**, no job `testnet-l1`. Acrescenta 2 a 3 minutos.
+5. `recover show` e `--expect-new-anchor-key`: **sim**, porque fecha a assinatura às cegas.
+
+#### 16.14.8 Fora da R7b
+
+- Âncoras com limiar (R8, §16.10).
+- Distribuição assinada da release, isto é, assinatura do `checkpoints.json`. É problema do processo de release, que já confia no binário.
+
+### 16.15 Implementação da R7b
+
+**Domínio (`src/domain/anchor_recovery.rs`, puro).**
+- `AnchoringAmendment` (Y, X, chaves, quorum, `reason`) com `validate` e `hash` (BLAKE3 com contexto próprio, sem o `reason`). `validate_amendments` exige Y estritamente crescente.
+- `KeyEpochs::from_rules(params, amendments)` guarda as regras (chaves da gênese, script de recuperação, `max_revoke_l1_blocks` e as emendas resolvidas em chaves de saída). `with_recoveries` reconstrói as épocas do zero a cada chamada, intercalando recuperações e emendas por altura L1:
+  - recuperações em [Xᵢ, Yᵢ] de qualquer emenda são descartadas antes da ordenação;
+  - a emenda corta **todas** as épocas em Xᵢ (`until_l1 = min(until_l1, Xᵢ)`), então uma emenda posterior com X anterior ao Y da anterior também anula a época dela;
+  - o script de recuperação e o `max_revoke_l1_blocks` passam a ser os da emenda.
+- `AnchoringRules { params, amendments }` em `domain/anchor.rs`, com `key_epochs()`. É o que o nó, o settlement, o verificador e o CLI recebem.
+
+**Arquivo (`src/adapters/checkpoint_file.rs`).**
+- `load_checkpoints_file` devolve `ReleaseFile { checkpoints, amendments }`. `checkpoints_to_json` escreve o arquivo validado.
+- Regras: emenda sem checkpoint é recusada na leitura e na escrita; a rede sem `anchoring.keys` é recusada quando as regras são montadas (`key_epochs`).
+- Export puro e testável: `select_export_heights` (âncoras autorizadas, fora da quarentena, em `1..=topo`; `--every`/`--at`) e `confirm_with_node` (hash do nó igual ao da âncora; recusa conflito até a maior altura). `blocking_conflict_height` ignora o alerta causado pela própria âncora em quarentena: sem isso, o export recusaria justamente o nó ao vivo que precisa gerar a release depois de um vazamento.
+
+**Nó e settlement.** `NodeConfig.anchoring` e `L1Settlement::set_anchoring` recebem `AnchoringRules`. O poller do Esplora passa a varrer o script de recuperação e as chaves da emenda. O `main` lê as emendas do `--checkpoints-file`, valida contra a gênese e registra os hashes. `GET /anchoring` ganhou `amendments` (hash, Y, X, chaves, script de recuperação, motivo) e o `max_revoke_l1_blocks` passou a ser o do quorum vigente.
+
+**Verificador.** `verify-peg-out-proof --esplora-url --checkpoints-file` monta as épocas com as emendas do arquivo.
+
+**CLI.**
+- `qtreexo checkpoints export` e `checkpoints amend` (`src/cli_checkpoints.rs`). `amend --file -` lê da entrada padrão e escreve na saída, para encadear com o export dentro de um container sem shell.
+- `anchoring recover show` (resumo lido da própria transação: saída gasta, chaves novas com endereço, próximo quorum, troco, revogação, taxa, assinaturas; recusa rede errada e quorum desconhecido) e `recover sign --expect-new-anchor-key`. O `sign` imprime o resumo antes de assinar.
+- `recover build --checkpoints-file`: usa o quorum da última emenda como padrão e o `max_revoke_l1_blocks` do quorum vigente.
+
+**gRPC.** `GetAnchoring` → `AnchoringStatusMsg`, mapeado por `anchoring_status_to_proto` a partir do mesmo `AnchoringStatus` do REST.
+
+**Testes.**
+- Domínio: emenda anula recuperações na janela e troca o quorum; recuperação depois de Y só vale gastando o script da emenda e respeitando o limite de revogação dela; emenda posterior que revoga para dentro da anterior; validação (X > Y, chaves, quorum, Y fora de ordem ou repetido, rede sem ancoragem) e hash sem o `reason`.
+- Arquivo: ida e volta, emenda sem checkpoint, X > Y; export por janela, `--at`, quarentena, conflito e divergência com o nó.
+- Nó em processo: rede com âncora envenenada **e** quorum roubado (o atacante instala C): sem a release o nó novo para; com checkpoint + emenda ele sincroniza, `/anchoring` mostra a emenda, só âncoras de D contam e recuperações do script antigo são ignoradas.
+- Esplora simulado: com a emenda, a recuperação na janela é nula, a âncora de A depois de X não conta, a de D conta e o Bridge assina com D.
+- Verificador (binário): âncora revogada pela emenda não sustenta a prova; âncora de D sustenta.
+- CLI: export/`--merge`/divergência/`amend` com e sem aviso de cobertura, arquivo sem checkpoint e Y fora de ordem; `recover show` com pacote adulterado e quorum desconhecido; `sign --expect-new-anchor-key`.
+- gRPC: `GetAnchoring` igual ao `GET /anchoring`.
+- Testnet: `smoke-l1.sh --anchor-amendment` (fase 6, no job `testnet-l1`), com a chave D e o quorum novo gerados pelo `gen-keys.sh` e o overlay `docker-compose.release.yml` para o reinício em rolagem.
+- Mutação: 20 de 20 mutantes mortos (janela [X, Y] nas duas bordas, intercalação, corte de todas as épocas, script e limite de revogação da emenda, validação, regra do checkpoint, seleção e conferência do export, alerta da quarentena, verificador, `--expect-new-anchor-key` e aviso do `amend`). O mutante da borda X sobreviveu na primeira rodada e ganhou teste próprio.

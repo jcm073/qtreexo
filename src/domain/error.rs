@@ -172,6 +172,8 @@ pub enum DomainError {
     EpochChainTooLong { steps: usize, max: usize },
     #[error("invalid genesis: {0}")]
     InvalidGenesis(&'static str),
+    #[error("invalid anchoring amendment: {0}")]
+    InvalidAnchoringAmendment(&'static str),
     #[error("invalid BFT committee configuration: {0}")]
     InvalidCommitteeConfig(&'static str),
     #[error("block carries {actual} committee votes, more than the quorum {max}")]

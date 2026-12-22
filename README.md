@@ -26,7 +26,7 @@
 
 ```text
 ├── build.rs                # Geração de stubs tonic/prost + FileDescriptorSet sem protoc C++
-├── proto/qtreexo.proto     # Contrato Protobuf v1 (19 RPCs) compilado via protox puro-Rust
+├── proto/qtreexo.proto     # Contrato Protobuf v1 (20 RPCs) compilado via protox puro-Rust
 └── src/
     ├── domain/                 # Núcleo 100% puro (zero I/O, determinístico)
     │   ├── error.rs            # DomainError tipado (thiserror)
@@ -39,7 +39,8 @@
     │   ├── genesis.rs          # Genesis (chain id, rede L1, comitê, cofre, rotação, anchoring) + genesis_hash
     │   ├── rotation.rs         # CommitteeUpdate/CommitteeSchedule e cadeia de épocas (R2–R4)
     │   ├── vault.rs            # VaultDescriptor, VaultUpdate normal/emergência, VaultSchedule em altura L1 (R5)
-    │   ├── anchor.rs           # AnchoringParams, AnchorIndex (primeira âncora autorizada vence) e checkpoints (R6)
+    │   ├── anchor.rs           # AnchoringParams/AnchoringRules, AnchorIndex (primeira âncora autorizada vence, quarentena) e checkpoints (R6/R7)
+    │   ├── anchor_recovery.rs  # Recuperação QRK1, KeyEpochs (épocas de chaves de âncora) e emendas de release (R7a/R7b)
     │   └── wallet.rs           # Montagem e assinatura de transferências
     ├── ports/                  # Contratos (Traits de entrada/saída)
     │   ├── storage.rs          # Trait StateRepository (commits ACID + rollback UndoData + zk_proofs/zk_epoch_proofs)
@@ -58,7 +59,8 @@
     │   ├── genesis_file.rs     # genesis.json (GenesisJson ↔ Genesis, inclusive a seção anchoring)
     │   ├── committee_file.rs   # Propostas de CommitteeUpdate em JSON (qtreexo committee)
     │   ├── vault_file.rs       # /vaults e propostas de VaultUpdate em JSON (qtreexo vault)
-    │   ├── checkpoint_file.rs  # checkpoints.json (genesis_hash + altura → hash) para --checkpoints-file
+    │   ├── checkpoint_file.rs  # checkpoints.json (checkpoints + emendas de ancoragem) e seleção/conferência do export (R6/R7b)
+    │   ├── anchor_recovery_tx.rs # Pacote de recuperação m-de-n: montagem, revisão, assinatura e witness multi_a (R7)
     │   ├── peer_identity.rs    # Verificação da metade libp2p das provas de posse do comitê
     │   ├── node_actor.rs       # NodeActor em thread dedicada + NodeHandle (Clone + Send + Sync)
     │   ├── bft_driver.rs       # Driver assíncrono BFT (rodadas temporizadas, view-change exponencial, sync catch-up)
@@ -69,6 +71,8 @@
     │   ├── api_guard.rs        # Autenticação Bearer em tempo constante (BLAKE3) + Rate Limiter por IP
     │   └── keystore.rs         # Keystore local Argon2id + ChaCha20-Poly1305
     ├── lib.rs
+    ├── cli_anchoring.rs        # qtreexo anchoring (status, recover build|show|sign|finalize, publish-raw)
+    ├── cli_checkpoints.rs      # qtreexo checkpoints (export, amend)
     └── main.rs                 # Composition Root CLI
 ```
 
@@ -328,7 +332,29 @@ qtreexo anchoring recover finalize --package rec.json --broadcast-esplora-url <u
 - **Épocas:** a chave antiga vale até a altura L1 da recuperação, exclusive. A nova vale a partir da altura seguinte. Com `revoke_from_l1 = X`, as âncoras da chave antiga a partir de X deixam de valer. X pode estar no máximo `max_revoke_l1_blocks` (padrão 4032) abaixo da recuperação. O nó recalcula o índice, limpa o `anchor_conflict` e volta a sincronizar com os peers que tinha banido.
 - **Bridge com várias chaves:** `--l1-anchor-sk` / `QTREEXO_L1_ANCHOR_SK` aceita uma lista separada por vírgulas. O Bridge assina com a chave do conjunto vigente e troca assim que a recuperação é minerada (1 confirmação).
 - **Quarentena:** um nó ao vivo que vê uma âncora autorizada, minerada depois de ele ficar ao vivo, apontar para uma altura acima do próprio topo, a coloca em quarentena. Uma âncora honesta nunca vem antes do bloco. A âncora em quarentena não é aplicada, então a rede ao vivo não para. O nó alerta com `anchor_ahead_of_tip` no `/health` e com a métrica `qtreexo.l1.anchor.ahead_of_tip`: é o gatilho da cerimônia. Nós que entram depois continuam aplicando a âncora até a recuperação com revogação.
+- **Revisão antes de assinar (R7b):** `qtreexo anchoring recover show --package rec.json --genesis genesis.json [--checkpoints-file ...]` lê a própria transação e mostra a saída gasta, as novas chaves de âncora com os endereços, o próximo quorum, o troco, `revoke_from_l1`, a taxa e as assinaturas já presentes. Recusa um pacote de outra rede ou que gaste um quorum desconhecido (nem o da gênese, nem o de uma emenda, nem o passado em `--recovery-key`). O `sign` imprime o mesmo resumo no stderr e, com `--expect-new-anchor-key <x-only>` (repetível), recusa assinar um pacote que instale outra chave.
 - **Exercício:** `qtreexo anchoring publish-raw` publica uma âncora arbitrária com uma chave dada. Use só em rede de teste.
+
+#### 4.5 Release: checkpoints conferidos e emenda das regras de ancoragem (R7b)
+
+Se o próprio quorum de recuperação se perde ou vaza, a última saída é uma **emenda de release**: o `checkpoints.json` da release passa a trocar as chaves de âncora e o quorum de recuperação a partir de uma altura do Bitcoin. É um hard fork que preserva o estado: todos os nós reiniciam com o arquivo novo (desenho em [COMMITTEE_ROTATION.md §16.14](COMMITTEE_ROTATION.md)).
+
+```bash
+# Checkpoints das alturas ancoradas: âncoras lidas no Bitcoin, hashes conferidos bloco a bloco no nó
+qtreexo checkpoints export --rpc-url http://127.0.0.1:8080 --genesis genesis.json \
+  --esplora-url <url> --every 4096 [--at <h> ...] [--merge checkpoints.json] --out checkpoints.json
+# Emenda: vale a partir da altura L1 Y+1, anulando tudo (âncoras e recuperações) em [X, Y]
+qtreexo checkpoints amend --file checkpoints.json --genesis genesis.json \
+  --from-l1-height <Y> --revoke-from-l1 <X> --anchor-key <x-only D> \
+  --recovery-key <x-only> --recovery-key <x-only> --recovery-threshold 2 --reason "..."
+qtreexo start ... --checkpoints-file checkpoints.json      # em todos os nós, um de cada vez
+```
+
+- **Export com duas fontes:** as âncoras vêm do Bitcoin (com as épocas da gênese, das recuperações e das emendas já presentes no arquivo); os hashes vêm do `GET /blocks/{h}` do nó. Só entram alturas com âncora autorizada madura e fora da quarentena do nó, e só se as duas fontes concordam. `--every N` pega a maior altura ancorada de cada janela de N blocos; `--at h` exige que h esteja ancorada. O export recusa um nó em `anchor_conflict` até a maior altura exportada, exceto o alerta causado pela própria âncora em quarentena. `--merge` mantém os checkpoints e as emendas de um arquivo anterior e recusa conflitos.
+- **Emenda:** é uma recuperação sintética na altura L1 Y. As recuperações mineradas em [X, Y] são nulas (um quorum roubado pode ter instalado chaves do atacante ali), toda chave de âncora deixa de valer em X, as novas chaves valem a partir de Y+1 e o quorum da emenda passa a ser o vigente: recuperações posteriores precisam gastá-lo. Emendas se acumulam em lista, em Y crescente.
+- **Regras do arquivo:** uma emenda exige ao menos um checkpoint no mesmo arquivo, porque os checkpoints fixam o histórico honesto. O `amend` avisa quando o checkpoint mais novo fica abaixo da última altura ancorada antes de X. Rede sem `anchoring.keys` recusa emendas. `amend --file -` lê da entrada padrão e escreve na saída.
+- **No nó:** a emenda vem só da configuração (`--checkpoints-file` / `QTREEXO_CHECKPOINTS_FILE`) e não é gravada no banco. `GET /anchoring` lista as emendas com o hash de cada uma, para os operadores conferirem que rodam a mesma release. O Bridge assina com a chave da emenda, que precisa estar no seu `--l1-anchor-sk`. Um nó sem a release continua parado no alerta, sem seguir nada errado.
+- **Verificador:** `verify-peg-out-proof --esplora-url --checkpoints-file` aplica as emendas do arquivo.
 
 ### 5. Liquidação Bitcoin L1: Peg-Out, Prova de Queima & Âncora Taproot (`anchor-l1`)
 ```bash
@@ -407,6 +433,7 @@ docker compose -f docker-compose.yml -f docker-compose.l1.yml up -d --wait   # E
 ./smoke-l1.sh --vault-rotate  # + troca do cofre na cadeia (cadeia nova): depósitos no cofre novo e no antigo dentro e fora da janela
 ./smoke-l1.sh --anchored-pegout --late-node  # prova de Peg-Out ancorada via Esplora (R6b) + nó que entra tarde (porta 8086)
 ./smoke-l1.sh --anchor-recovery   # troca A->B, chave B vazada (quarentena), recuperação B->C com revogação (R7)
+./smoke-l1.sh --anchor-amendment  # + chave C vazada e quorum perdido: export + amend (chave D), reinício em rolagem (R7b)
 ./smoke-l1.sh --all           # todas as fases
 docker compose -f docker-compose.yml -f docker-compose.l1.yml --profile late down   # inclui o late-node
 docker compose -f docker-compose.yml -f docker-compose.l1.yml down
@@ -499,7 +526,7 @@ O workflow [`release.yml`](.github/workflows/release.yml) compila cada arquitetu
 | `GET /l1/pegouts` | Lista os recibos de queima Peg-Out (`PegOutReceipt`) persistidos |
 | `GET /l1/pegouts/{txid}/{vout}/proof` | Exporta a prova criptográfica `PegOutBurnProof` (Merkle + quórum BFT + cadeia de épocas do comitê + `anchor_link` até a âncora L1, R6b; `?from_epoch=N` parte de uma época confiável). `202` + `Retry-After` enquanto a âncora não amadurece, `409` em conflito de âncora, `?allow_unanchored=true` para inspeção |
 | `GET /l1/anchors` | Lista os registros de ancoragem Taproot L1 (`L1AnchorRecord`) persistidos |
-| `GET /anchoring` | Regras de ancoragem em vigor (R7): chaves de âncora e script de recuperação vigentes, recuperações aplicadas, âncoras em quarentena e `anchor_ahead_of_tip` |
+| `GET /anchoring` | Regras de ancoragem em vigor (R7): chaves de âncora e script de recuperação vigentes, emendas de release com o hash de cada uma (R7b), recuperações aplicadas, âncoras em quarentena e `anchor_ahead_of_tip` |
 | `POST /l1/anchor` | Assina e transmite âncora **BIP-341 P2TR / BIP-360 P2MR** (`--l1-output-mode`) da ponta atual via Esplora (`503` se L1 não configurada) |
 | `GET /blocks/{height}/zk-proof` | Verifica e retorna a prova ZK-STARK (`Plonky3`) persistida para o bloco (`404` se inexistente) |
 | `POST /blocks/{height}/zk-proof` | Gera (se `--zk-prover` estiver ativo) ou carrega do cache a prova ZK-STARK do bloco e verifica |
@@ -517,7 +544,7 @@ Exposta via `--grpc-listen` ([proto/qtreexo.proto](proto/qtreexo.proto) / [src/a
 | :--- | :--- | :--- |
 | **Consultas Unárias** | `GetStatus`, `GetBlock`, `GetBalance`, `GetMempool` | Telemetria da ponta, blocos/pacotes Utreexo binários, saldo e mempool |
 | **Submissão & PQC** | `SubmitTransaction`, `SubmitTransactionStream`, `GetKemPublicKey`, `SubmitSealedTransaction` | Envio binário individual, lote client-streaming (até 4.096 txs) e envelope `ML-KEM-768` com `GRPC_SEALED_TX_AAD` |
-| **Bitcoin L1 Bridge** | `ListPegOuts`, `GetPegOutProof`, `ListL1Anchors`, `PublishL1Anchor` | Auditoria de queimadores Peg-Out, provas Merkle+BFT e âncoras P2TR/P2MR |
+| **Bitcoin L1 Bridge** | `ListPegOuts`, `GetPegOutProof`, `ListL1Anchors`, `PublishL1Anchor`, `GetAnchoring` | Auditoria de queimadores Peg-Out, provas Merkle+BFT, âncoras P2TR/P2MR e regras de ancoragem em vigor (espelho de `GET /anchoring`, com as emendas) |
 | **Provas ZK-STARK (`Plonky3`)** | `GetBlockZkProof`, `VerifyBlockZkProof`, `GetEpochZkProof`, `VerifyEpochZkProof` | Geração sob demanda / consulta e verificação criptográfica de provas STARK por bloco e por época (`1..=64` blocos, Merkle `Poseidon2`) |
 | **Streaming Reativo** | `SubscribeBlocks`, `SubscribeTransactions`, `SubscribePegOuts` | Push em tempo real via HTTP/2 *zero-polling* |
 | **Infraestrutura Padrão** | `grpc.health.v1.Health/Check`, `grpc.reflection.v1*.ServerReflection` | Health probe Kubernetes/Envoy e introspecção imediata com `grpcurl` |
@@ -570,7 +597,7 @@ No CI, o job `fuzz` roda cada alvo por 60 s (nightly fixada) e publica os *crash
 
 No CI, a cada push:
 - **`testnet`:** `smoke.sh --crash --rotate`, com consenso BFT, queda de um validador, catch-up e rotação on-chain do comitê (troca do validador 3 pelo 4 com a rede no ar). Depois da rotação, o validador 0 queima parte das recompensas num Peg-Out remoto (`peg-out --rpc-url` contra o Bridge), e a prova desse burn, assinada pela época 1, precisa levar 1 passo de cadeia de épocas e passar no `verify-peg-out-proof` só com a gênese.
-- **`testnet-l1`:** `smoke-l1.sh --pegin --anchored-pegout --late-node`, com Bitcoin L1 regtest, âncoras `QTRX`/`QTRZ` (indexadas por todos os nós, sem conflito), prova de época ZK, Peg-In `QPI1`, prova de Peg-Out ancorada verificada via Esplora (R6b) e um nó que entra tarde e sincroniza conferindo as âncoras.
+- **`testnet-l1`:** `smoke-l1.sh --pegin --anchor-recovery --anchor-amendment --anchored-pegout --late-node`, com Bitcoin L1 regtest, âncoras `QTRX`/`QTRZ` (indexadas por todos os nós, sem conflito), prova de época ZK, Peg-In `QPI1`, recuperação das chaves de âncora com quarentena e revogação (R7), emenda de release com reinício em rolagem (R7b), prova de Peg-Out ancorada verificada via Esplora (R6b) e um nó que entra tarde e sincroniza conferindo as âncoras.
 
 Veja as [seções 6 e 6.1](#6-testnet-multi-nó-com-docker-1-bridge--4-validadores-bft).
 

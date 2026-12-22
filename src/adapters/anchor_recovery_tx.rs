@@ -66,6 +66,82 @@ pub struct RecoveryPackage {
 /// A recovery key (x-only) and its valid BIP-340 signature.
 pub type RecoverySignature = ([u8; 32], [u8; 64]);
 
+/// An output of a recovery, as shown to a custodian.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SummaryOutput {
+    /// x-only anchor key (hex), or `m of n` for the next recovery script.
+    pub key: String,
+    pub address: String,
+    pub value_sats: u64,
+}
+
+/// Human-readable review of a [`RecoveryPackage`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecoverySummary {
+    pub chain_id: u32,
+    pub btc_network: String,
+    pub spent_outpoint: String,
+    pub spent_address: String,
+    pub spent_sats: u64,
+    pub spent_quorum: String,
+    pub new_anchor_outputs: Vec<SummaryOutput>,
+    pub next_recovery: SummaryOutput,
+    pub next_recovery_keys: Vec<String>,
+    pub revoke_from_l1: Option<u64>,
+    pub fee_sats: u64,
+    pub signed_by: Vec<String>,
+    pub threshold: u8,
+}
+
+impl std::fmt::Display for RecoverySummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "recovery of chain {:#x} on Bitcoin {}",
+            self.chain_id, self.btc_network
+        )?;
+        writeln!(
+            f,
+            "  spends        {} ({} sats) at {}, recovery quorum {}",
+            self.spent_outpoint, self.spent_sats, self.spent_address, self.spent_quorum
+        )?;
+        for o in &self.new_anchor_outputs {
+            writeln!(
+                f,
+                "  anchor key    {} -> {} ({} sats)",
+                o.key, o.address, o.value_sats
+            )?;
+        }
+        writeln!(
+            f,
+            "  next recovery {} -> {} ({} sats, change)",
+            self.next_recovery.key, self.next_recovery.address, self.next_recovery.value_sats
+        )?;
+        for k in &self.next_recovery_keys {
+            writeln!(f, "                key {k}")?;
+        }
+        match self.revoke_from_l1 {
+            Some(x) => writeln!(
+                f,
+                "  revokes       anchors of the replaced keys from Bitcoin height {x}"
+            )?,
+            None => writeln!(f, "  revokes       nothing (planned rotation)")?,
+        }
+        writeln!(f, "  fee           {} sats", self.fee_sats)?;
+        write!(
+            f,
+            "  signatures    {} of {}{}",
+            self.signed_by.len(),
+            self.threshold,
+            if self.signed_by.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", self.signed_by.join(", "))
+            }
+        )
+    }
+}
+
 /// What a recovery should do.
 pub struct RecoveryPlan<'a> {
     pub chain_id: u32,
@@ -335,6 +411,79 @@ impl RecoveryPackage {
         Ok(out)
     }
 
+    /// x-only anchor keys the package installs.
+    pub fn new_anchor_keys(&self) -> Result<Vec<[u8; 32]>, BitcoinL1Error> {
+        parse_x_only_list(&self.new_anchor_keys)
+    }
+
+    /// What the package does, read from the transaction itself (after [`Self::check`]): what
+    /// a custodian reviews before signing (R7b, §16.14.4).
+    pub fn summary(&self) -> Result<RecoverySummary, BitcoinL1Error> {
+        self.check()?;
+        let network = crate::adapters::bitcoin_taproot::BitcoinNetwork::from_str(&self.btc_network)
+            .map_err(|_| err("unknown btc_network"))?
+            .to_bitcoin_network();
+        let address = |script: &ScriptBuf| {
+            bitcoin::Address::from_script(script, network)
+                .map(|a| a.to_string())
+                .map_err(|_| err("output has no address"))
+        };
+        let tx = self.unsigned_tx()?;
+        let prevout = self.prevout_txout()?;
+        let new_keys = self.new_anchor_keys()?;
+        let n = new_keys.len();
+        let mut new_anchor_outputs = Vec::with_capacity(n);
+        for (key, out) in new_keys.iter().zip(&tx.output) {
+            new_anchor_outputs.push(SummaryOutput {
+                key: hex::encode(key),
+                address: address(&out.script_pubkey)?,
+                value_sats: out.value.to_sat(),
+            });
+        }
+        let next = &tx.output[n];
+        let out_total = tx
+            .output
+            .iter()
+            .try_fold(0u64, |acc, o| acc.checked_add(o.value.to_sat()))
+            .ok_or(BitcoinL1Error::Overflow)?;
+        let signed_by = self
+            .valid_signers()?
+            .iter()
+            .map(|(k, _)| hex::encode(k))
+            .collect();
+        Ok(RecoverySummary {
+            chain_id: self.chain_id,
+            btc_network: self.btc_network.clone(),
+            spent_outpoint: format!("{}:{}", self.prevout.txid, self.prevout.vout),
+            spent_address: address(&prevout.script_pubkey)?,
+            spent_sats: self.prevout.value_sats,
+            spent_quorum: format!(
+                "{} of {}",
+                self.recovery_threshold,
+                self.recovery_keys.len()
+            ),
+            new_anchor_outputs,
+            next_recovery: SummaryOutput {
+                key: format!(
+                    "{} of {}",
+                    self.next_recovery_threshold,
+                    self.next_recovery_keys.len()
+                ),
+                address: address(&next.script_pubkey)?,
+                value_sats: next.value.to_sat(),
+            },
+            next_recovery_keys: self.next_recovery_keys.clone(),
+            revoke_from_l1: (self.revoke_from_l1 != 0).then_some(u64::from(self.revoke_from_l1)),
+            fee_sats: self
+                .prevout
+                .value_sats
+                .checked_sub(out_total)
+                .ok_or(BitcoinL1Error::Overflow)?,
+            signed_by,
+            threshold: self.recovery_threshold,
+        })
+    }
+
     /// The signed transaction: exactly `threshold` signatures (the first valid ones in key
     /// order; `NUMEQUAL` needs the exact count), empty pushes for the other keys.
     pub fn finalize(&self) -> Result<Transaction, BitcoinL1Error> {
@@ -413,6 +562,29 @@ mod tests {
         })
         .unwrap();
         (pkg, current)
+    }
+
+    #[test]
+    fn summary_reads_the_transaction() {
+        let (mut pkg, _) = plan_package(500);
+        let s = pkg.summary().unwrap();
+        assert_eq!(s.new_anchor_outputs.len(), 1);
+        assert_eq!(s.new_anchor_outputs[0].key, hex::encode(x_only(9)));
+        assert_eq!(s.new_anchor_outputs[0].value_sats, 10_000);
+        assert!(s.new_anchor_outputs[0].address.starts_with("bcrt1p"));
+        assert_eq!(s.next_recovery.value_sats, 100_000 - 10_000 - 1_000);
+        assert_eq!(s.next_recovery.key, "1 of 2");
+        assert_eq!(s.fee_sats, 1_000);
+        assert_eq!(s.revoke_from_l1, Some(500));
+        assert_eq!(s.spent_quorum, "2 of 3");
+        assert!(s.signed_by.is_empty());
+        pkg.sign(&[2; 32]).unwrap();
+        let s = pkg.summary().unwrap();
+        assert_eq!(s.signed_by, vec![hex::encode(x_only(2))]);
+        assert!(s.to_string().contains("signatures    1 of 2"));
+        // A package whose stated keys disagree with its transaction has no summary.
+        pkg.new_anchor_keys = vec![hex::encode(x_only(8))];
+        assert!(pkg.summary().is_err());
     }
 
     #[test]

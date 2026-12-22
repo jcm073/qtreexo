@@ -19,3 +19,4 @@
 /deploy/testnet/.env
 /deploy/testnet/keys/
 /deploy/testnet/data/
+/deploy/testnet/release/

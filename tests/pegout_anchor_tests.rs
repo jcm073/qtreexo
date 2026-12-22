@@ -8,13 +8,14 @@ use axum::{
 use bitcoin::Txid;
 use bitcoin::hashes::Hash;
 use blockchain::adapters::bitcoin_taproot::{TaprootKeypair, build_anchor_op_return};
+use blockchain::adapters::checkpoint_file::{ReleaseFile, checkpoints_to_json};
 use blockchain::adapters::genesis_file::genesis_to_json;
 use blockchain::adapters::l1_settlement::StaticL1Settlement;
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, NodeHandle, spawn_node_actor};
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::anchor::{
-    AnchorIndex, AnchorRecord, AnchorSource, AnchoringParams, RecoveryParams, anchor_key_script,
-    verify_anchor_target,
+    AnchorIndex, AnchorRecord, AnchorSource, AnchoringAmendment, AnchoringParams, RecoveryParams,
+    anchor_key_script, verify_anchor_target,
 };
 use blockchain::domain::anchor_recovery::anchor_output_key;
 use blockchain::domain::crypto::MlDsaSecretSeed;
@@ -116,7 +117,7 @@ async fn burn_chain(
 ) -> (NodeHandle, [u8; 32], Vec<BlockPackage>) {
     let mut cfg = NodeConfig::bridge(dir.0.join(format!("{name}.redb"))).with_chain_id(CHAIN);
     cfg.committee = Some(n.genesis.committee_config().unwrap());
-    cfg.anchoring = n.genesis.anchoring.clone();
+    cfg.anchoring = n.genesis.anchoring.clone().into();
     cfg.l1_settlement = l1;
     let node = spawn_node_actor(cfg).unwrap();
     let voters: Vec<(u16, MlDsaSecretSeed)> = n
@@ -408,7 +409,7 @@ async fn conflicted_nodes_refuse_and_dev_networks_skip_the_link() {
     node.shutdown().await;
     let mut cfg = NodeConfig::bridge(dir.0.join("cp.redb")).with_chain_id(CHAIN);
     cfg.committee = Some(n.genesis.committee_config().unwrap());
-    cfg.anchoring = n.genesis.anchoring.clone();
+    cfg.anchoring = n.genesis.anchoring.clone().into();
     cfg.checkpoints.insert(3, [5; 32]);
     l1.register_anchor(anchor(&pkgs[3], 900, 4));
     cfg.l1_settlement = l1;
@@ -686,12 +687,65 @@ async fn cli_verifies_the_anchor_link_via_esplora_or_checkpoint() {
 
     // An earlier authorized anchor at height 4 commits to another block: the proof's
     // anchor is not the first, so it is refused.
-    state.lock().unwrap().confirmed = vec![honest, anchor_tx(&key_spk, 0x45, 4, [9; 32], 890)];
-    let out = run(proof_path, vec!["--esplora-url".into(), url])
-        .await
-        .unwrap();
+    state.lock().unwrap().confirmed =
+        vec![honest.clone(), anchor_tx(&key_spk, 0x45, 4, [9; 32], 890)];
+    let out = run(
+        proof_path.clone(),
+        vec!["--esplora-url".into(), url.clone()],
+    )
+    .await
+    .unwrap();
     assert!(!out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("INVALID"), "{}", text(&out));
+
+    // R7b: a release amendment revoking from L1 850 voids the genesis key's anchor at 900, so
+    // it no longer sustains the proof; an anchor of the amended key D does.
+    let d_key = TaprootKeypair::from_bytes(&[0x0d; 32])
+        .unwrap()
+        .x_only_public_key()
+        .unwrap()
+        .serialize();
+    let release = ReleaseFile {
+        checkpoints: BTreeMap::from([(1, pkgs[0].block.hash())]),
+        amendments: vec![AnchoringAmendment {
+            from_l1_height: 950,
+            revoke_from_l1: 850,
+            keys: vec![d_key],
+            recovery: RecoveryParams {
+                keys: vec![d_key],
+                threshold: 1,
+                max_revoke_l1_blocks: 144,
+            },
+            reason: "drill".into(),
+        }],
+    };
+    let release_path = dir.0.join("checkpoints.json");
+    std::fs::write(
+        &release_path,
+        checkpoints_to_json(&n.genesis.genesis_hash().unwrap(), &release).unwrap(),
+    )
+    .unwrap();
+    let with_release = || {
+        vec![
+            "--esplora-url".to_string(),
+            url.clone(),
+            "--checkpoints-file".to_string(),
+            release_path.display().to_string(),
+        ]
+    };
+    state.lock().unwrap().confirmed = vec![honest.clone()];
+    let out = run(proof_path.clone(), with_release()).await.unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("INVALID"), "{}", text(&out));
+
+    let d_spk = anchor_key_script(&d_key).unwrap();
+    state.lock().unwrap().confirmed = vec![
+        honest,
+        anchor_tx(&d_spk, 0x46, 4, pkgs[3].block.hash(), 960),
+    ];
+    let out = run(proof_path, with_release()).await.unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("L1 height 960"), "{}", text(&out));
 }
 
 #[tokio::test]
@@ -743,6 +797,214 @@ async fn grpc_fails_precondition_until_anchored_then_reports_the_anchor() {
         proof.anchor_target().unwrap(),
         Some((4, pkgs[3].block.hash()))
     );
+
+    // `GetAnchoring` mirrors `GET /anchoring` field by field.
+    let anchoring = client
+        .get_anchoring(blockchain::adapters::grpc_api::proto::GetAnchoringRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let rest = node.anchoring_status().await.unwrap();
+    assert!(anchoring.enforced);
+    assert_eq!(anchoring.anchor_keys, rest.anchor_keys);
+    assert_eq!(
+        anchoring,
+        blockchain::adapters::grpc_api::anchoring_status_to_proto(rest)
+    );
     grpc.shutdown();
+    node.shutdown().await;
+}
+
+// --- CLI: checkpoints export / amend (R7b) ---------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_exports_checkpoints_confirmed_by_bitcoin_and_the_node_then_amends_them() {
+    use blockchain::adapters::checkpoint_file::load_checkpoints_file;
+
+    let n = net(true);
+    let dir = TempDir::new("export");
+    let l1 = Arc::new(StaticL1Settlement::new(1000));
+    let (node, _burn, pkgs) = burn_chain(&n, &dir, "export", 5, l1.clone()).await;
+    let rpc = spawn_rpc_server(
+        "127.0.0.1:0".parse().unwrap(),
+        RpcState::new(node.clone(), None),
+    )
+    .await
+    .unwrap();
+    let rpc_url = format!("http://{}", rpc.local_addr);
+
+    // Bitcoin anchors heights 2, 3 and 4; the anchor of 5 is still immature.
+    let key_spk = anchor_key_script(&n.genesis.anchoring.keys[0]).unwrap();
+    let a = |txid: u8, h: usize, l1: u32| {
+        anchor_tx(&key_spk, txid, h as u64, pkgs[h - 1].block.hash(), l1)
+    };
+    let state = Arc::new(Mutex::new(Mock {
+        tip: 1000,
+        confirmed: vec![
+            a(0x52, 2, 900),
+            a(0x53, 3, 910),
+            a(0x54, 4, 920),
+            a(0x55, 5, 999),
+        ],
+    }));
+    let app = Router::new()
+        .route("/blocks/tip/height", get(tip))
+        .route("/address/{addr}/txs", get(txs))
+        .route("/address/{addr}/txs/chain/{last}", get(txs_chain))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let esplora = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let genesis_path = dir.0.join("genesis.json");
+    std::fs::write(&genesis_path, genesis_to_json(&n.genesis).unwrap()).unwrap();
+    let run = |args: Vec<String>| {
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_blockchain"))
+                .args(args)
+                .env_remove("QTREEXO_API_TOKEN")
+                .output()
+                .unwrap()
+        })
+    };
+    let text = |o: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let s = |p: &std::path::Path| p.display().to_string();
+    let export = |extra: &[&str], out: &std::path::Path| {
+        let mut v: Vec<String> = [
+            "checkpoints",
+            "export",
+            "--rpc-url",
+            &rpc_url,
+            "--genesis",
+            &s(&genesis_path),
+            "--esplora-url",
+            &esplora,
+            "--out",
+            &s(out),
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+        v.extend(extra.iter().map(|x| x.to_string()));
+        v
+    };
+    let g_hash = n.genesis.genesis_hash().unwrap();
+
+    // Windows of 2: [2,4) -> 3, [4,6) -> 4 (5 is not mature).
+    let every = dir.0.join("every.json");
+    let out = run(export(&["--every", "2"], &every)).await.unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let release = load_checkpoints_file(&every, &g_hash).unwrap();
+    assert_eq!(
+        release.checkpoints.keys().copied().collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    assert_eq!(release.checkpoints[&4], pkgs[3].block.hash());
+
+    let out = run(export(&["--at", "5"], &dir.0.join("x.json")))
+        .await
+        .unwrap();
+    assert!(!out.status.success(), "immature anchor: {}", text(&out));
+
+    // Only --at 2, merged with the file above.
+    let merged = dir.0.join("merged.json");
+    let out = run(export(&["--at", "2", "--merge", &s(&every)], &merged))
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let release = load_checkpoints_file(&merged, &g_hash).unwrap();
+    assert_eq!(release.checkpoints.len(), 3);
+
+    // Bitcoin and the node disagree at height 3 (an earlier anchor of another block).
+    state
+        .lock()
+        .unwrap()
+        .confirmed
+        .push(anchor_tx(&key_spk, 0x5a, 3, [9; 32], 905));
+    let out = run(export(&["--at", "3"], &dir.0.join("y.json")))
+        .await
+        .unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("the node holds"), "{}", text(&out));
+    state.lock().unwrap().confirmed.pop();
+
+    // A file pinning only height 2, then an amendment revoking from L1 930: the history
+    // anchored at 3 and 4 before X is not covered by the newest checkpoint -> warning.
+    let only2 = dir.0.join("only2.json");
+    let out = run(export(&["--at", "2"], &only2)).await.unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let d_key = hex::encode(
+        TaprootKeypair::from_bytes(&[0x0d; 32])
+            .unwrap()
+            .x_only_public_key()
+            .unwrap()
+            .serialize(),
+    );
+    let amend = |file: &std::path::Path, x: &str, y: &str| -> Vec<String> {
+        [
+            "checkpoints",
+            "amend",
+            "--file",
+            &s(file),
+            "--genesis",
+            &s(&genesis_path),
+            "--from-l1-height",
+            y,
+            "--revoke-from-l1",
+            x,
+            "--anchor-key",
+            &d_key,
+            "--recovery-key",
+            &d_key,
+            "--recovery-threshold",
+            "1",
+            "--max-revoke-l1-blocks",
+            "144",
+            "--reason",
+            "drill",
+            "--esplora-url",
+            &esplora,
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect()
+    };
+    let out = run(amend(&only2, "930", "1000")).await.unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("WARNING"), "{}", text(&out));
+    let release = load_checkpoints_file(&only2, &g_hash).unwrap();
+    assert_eq!(release.amendments.len(), 1);
+    assert_eq!(release.amendments[0].from_l1_height, 1000);
+
+    // With checkpoints up to 4 there is nothing to warn about.
+    let out = run(amend(&every, "930", "1000")).await.unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!text(&out).contains("WARNING"), "{}", text(&out));
+
+    // A second amendment must come later; a file without checkpoints takes none.
+    let out = run(amend(&every, "950", "1000")).await.unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    let empty = dir.0.join("empty.json");
+    std::fs::write(
+        &empty,
+        format!(
+            r#"{{"genesis_hash":"{}","checkpoints":[]}}"#,
+            hex::encode(g_hash)
+        ),
+    )
+    .unwrap();
+    let out = run(amend(&empty, "930", "1000")).await.unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("no checkpoint"), "{}", text(&out));
+
+    rpc.shutdown();
     node.shutdown().await;
 }

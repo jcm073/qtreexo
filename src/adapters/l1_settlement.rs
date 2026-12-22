@@ -3,7 +3,7 @@ use crate::adapters::bitcoin_taproot::{
     build_and_sign_p2mr_anchor_tx, build_and_sign_taproot_anchor_tx, parse_anchor_op_return_script,
     parse_pegin_op_return_script, script_address,
 };
-use crate::domain::anchor::{AnchorRecord, AnchoringParams};
+use crate::domain::anchor::{AnchorRecord, AnchoringRules};
 use crate::domain::anchor_recovery::{
     KeyEpochs, OutputKey, RecoveryRecord, anchor_output_key, p2tr_output_key, p2tr_script,
     parse_recovery_tx,
@@ -342,11 +342,11 @@ pub fn scan_authorized_anchors(
     esplora_url: &str,
     network: BitcoinNetwork,
     chain_id: u32,
-    params: &AnchoringParams,
+    rules: &AnchoringRules,
 ) -> Result<AnchoringHistory, SettlementError> {
     let settlement =
         BitcoinEsploraSettlement::new(EsploraConfig::new(esplora_url, network, chain_id))?;
-    settlement.set_anchoring(params);
+    settlement.set_anchoring(rules);
     settlement.refresh_anchors()?;
     Ok(AnchoringHistory {
         anchors: settlement.anchor_records_since(0).0,
@@ -960,8 +960,8 @@ impl L1Settlement for BitcoinEsploraSettlement {
         })
     }
 
-    fn set_anchoring(&self, params: &AnchoringParams) {
-        let genesis = match KeyEpochs::from_genesis(params) {
+    fn set_anchoring(&self, rules: &AnchoringRules) {
+        let genesis = match rules.key_epochs() {
             Ok(e) => e,
             Err(e) => {
                 tracing::error!(error = %e, "invalid anchoring parameters; anchors not scanned");

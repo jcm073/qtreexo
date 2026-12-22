@@ -12,7 +12,7 @@ use crate::adapters::poseidon2_accumulator::{
     Poseidon2UtxoTree, compute_stateless_epoch_io_commitment,
 };
 use crate::adapters::redb_store::RedbStore;
-use crate::domain::anchor::{AnchorIndex, AnchorSource, AnchoringParams, KeyEpochs};
+use crate::domain::anchor::{AnchorIndex, AnchorSource, AnchoringRules};
 use crate::domain::anchor_recovery::RecoveryRecord;
 use crate::domain::crypto::{Hash256, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
@@ -135,7 +135,7 @@ pub struct NodeConfig {
     /// Bitcoin network of the vaults (for addresses served by the API).
     pub btc_network: crate::adapters::bitcoin_taproot::BitcoinNetwork,
     /// Keys whose L1 anchors order competing histories (from the genesis, R6).
-    pub anchoring: AnchoringParams,
+    pub anchoring: AnchoringRules,
     /// Operator-trusted `height -> block hash` checkpoints (take precedence over anchors).
     pub checkpoints: BTreeMap<u64, Hash256>,
     /// Verifies the libp2p half of committee possession proofs.
@@ -162,7 +162,7 @@ impl NodeConfig {
             vault: None,
             vault_rotation: VaultRotationParams::default(),
             btc_network: Default::default(),
-            anchoring: AnchoringParams::default(),
+            anchoring: AnchoringRules::default(),
             checkpoints: BTreeMap::new(),
             peer_verifier: Arc::new(Libp2pPeerVerifier),
             mempool_config: MempoolConfig::default(),
@@ -185,7 +185,7 @@ impl NodeConfig {
             vault: None,
             vault_rotation: VaultRotationParams::default(),
             btc_network: Default::default(),
-            anchoring: AnchoringParams::default(),
+            anchoring: AnchoringRules::default(),
             checkpoints: BTreeMap::new(),
             peer_verifier: Arc::new(Libp2pPeerVerifier),
             mempool_config: MempoolConfig::default(),
@@ -266,9 +266,25 @@ pub struct AnchoringStatus {
     /// P2TR output key (hex) of the recovery script in force.
     pub recovery_key: Option<String>,
     pub max_revoke_l1_blocks: Option<u64>,
+    /// Release amendments in force (`checkpoints.json`, R7b): operators compare the hashes.
+    pub amendments: Vec<AmendmentInfo>,
     pub recoveries: Vec<AppliedRecoveryInfo>,
     pub quarantined: Vec<AnchorAheadInfo>,
     pub anchor_ahead_of_tip: Option<AnchorAheadInfo>,
+}
+
+/// A release amendment of the anchoring rules.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AmendmentInfo {
+    /// Identity of the amendment (hex), the same on every node running the release.
+    pub hash: String,
+    pub from_l1_height: u64,
+    pub revoke_from_l1: u64,
+    /// P2TR output keys (hex) of the anchor keys it installs.
+    pub anchor_keys: Vec<String>,
+    /// P2TR output key (hex) of the recovery script it installs.
+    pub recovery_key: String,
+    pub reason: String,
 }
 
 /// A recovery transaction that took effect.
@@ -1400,7 +1416,7 @@ struct NodeActor {
     /// only anchors mined after it may be quarantined. `None` while not live.
     live_since_l1: Option<u64>,
     anchor_live_window_secs: u64,
-    anchoring: AnchoringParams,
+    anchoring: AnchoringRules,
     /// Lowest height where an anchor contradicts the local chain.
     anchor_conflict: Option<AnchorConflictInfo>,
     /// The gap warning was logged and the gap has not halved since.
@@ -2761,7 +2777,7 @@ impl NodeActor {
         if !added {
             return;
         }
-        let Ok(genesis) = KeyEpochs::from_genesis(&self.anchoring) else {
+        let Ok(genesis) = self.anchoring.key_epochs() else {
             return;
         };
         let epochs = genesis.with_recoveries(&self.recoveries);
@@ -2811,11 +2827,19 @@ impl NodeActor {
             enforced: self.anchoring.enforced(),
             anchor_keys: epochs.current_keys().iter().map(hex::encode).collect(),
             recovery_key: epochs.current_recovery_key().map(hex::encode),
-            max_revoke_l1_blocks: self
-                .anchoring
-                .recovery
-                .as_ref()
-                .map(|r| r.max_revoke_l1_blocks),
+            max_revoke_l1_blocks: epochs.max_revoke_l1_blocks(),
+            amendments: epochs
+                .amendments()
+                .iter()
+                .map(|a| AmendmentInfo {
+                    hash: hex::encode(a.hash),
+                    from_l1_height: a.from_l1_height,
+                    revoke_from_l1: a.revoke_from_l1,
+                    anchor_keys: a.keys.iter().map(hex::encode).collect(),
+                    recovery_key: hex::encode(a.recovery_key),
+                    reason: a.reason.clone(),
+                })
+                .collect(),
             recoveries: epochs
                 .applied()
                 .iter()
@@ -2945,18 +2969,18 @@ impl NodeActor {
         self.metrics
             .set_anchor_index(self.anchors.len() as u64, gap);
         // Hysteresis: warn once per excursion; re-arm only after the gap halves.
-        if gap > self.anchoring.max_gap_blocks {
+        if gap > self.anchoring.params.max_gap_blocks {
             if !self.anchor_gap_alerted {
                 tracing::warn!(
                     tip = self.tip.height,
                     anchored_height = anchored,
                     gap,
-                    max_gap_blocks = self.anchoring.max_gap_blocks,
+                    max_gap_blocks = self.anchoring.params.max_gap_blocks,
                     "newest L1 anchor lags the tip beyond anchoring.max_gap_blocks"
                 );
                 self.anchor_gap_alerted = true;
             }
-        } else if gap <= self.anchoring.max_gap_blocks / 2 {
+        } else if gap <= self.anchoring.params.max_gap_blocks / 2 {
             self.anchor_gap_alerted = false;
         }
     }
@@ -3727,8 +3751,7 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                 }
 
                 let recoveries = store.load_anchor_recoveries()?;
-                let epochs =
-                    KeyEpochs::from_genesis(&config.anchoring)?.with_recoveries(&recoveries);
+                let epochs = config.anchoring.key_epochs()?.with_recoveries(&recoveries);
                 let mut anchors = AnchorIndex::with_epochs(config.checkpoints, epochs);
                 for rec in store.load_anchors()? {
                     anchors.insert(rec);

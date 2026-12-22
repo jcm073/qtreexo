@@ -274,13 +274,136 @@ pub fn parse_recovery_tx(
     })
 }
 
+/// Release amendment of the anchoring rules (R7b, D27): the last resort when the recovery
+/// quorum itself is lost or compromised. Distributed in `checkpoints.json`, it acts as a
+/// synthetic recovery at Bitcoin height `from_l1_height` (Y) revoking from `revoke_from_l1`
+/// (X), with no bound on how far back:
+///
+/// - recovery transactions mined in `[X, Y]` are void (a stolen quorum may have installed the
+///   attacker's keys there);
+/// - every anchor key set stops authorizing at X, and nothing counts in `[X, Y]`;
+/// - `keys` authorize from `Y + 1`;
+/// - `recovery` becomes the recovery script in force: later recoveries must spend it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnchoringAmendment {
+    pub from_l1_height: u64,
+    pub revoke_from_l1: u64,
+    /// x-only anchor keys installed (1..=3, distinct).
+    pub keys: Vec<[u8; 32]>,
+    pub recovery: RecoveryParams,
+    /// Informational; not part of [`AnchoringAmendment::hash`].
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl AnchoringAmendment {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.keys.is_empty() || self.keys.len() > MAX_RECOVERY_NEW_KEYS {
+            return Err(DomainError::InvalidAnchoringAmendment(
+                "keys must hold 1..=3 anchor keys",
+            ));
+        }
+        for (i, key) in self.keys.iter().enumerate() {
+            if XOnlyPublicKey::from_slice(key).is_err() {
+                return Err(DomainError::InvalidAnchoringAmendment(
+                    "keys holds an invalid x-only key",
+                ));
+            }
+            if self.keys[..i].contains(key) {
+                return Err(DomainError::InvalidAnchoringAmendment(
+                    "keys holds a duplicate key",
+                ));
+            }
+        }
+        self.recovery.validate()?;
+        if self.revoke_from_l1 > self.from_l1_height {
+            return Err(DomainError::InvalidAnchoringAmendment(
+                "revoke_from_l1 must not exceed from_l1_height",
+            ));
+        }
+        if self.from_l1_height > u64::from(u32::MAX) {
+            return Err(DomainError::InvalidAnchoringAmendment(
+                "from_l1_height is not a Bitcoin height",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Identity of the amendment (everything but `reason`): operators compare it to check they
+    /// run the same release.
+    pub fn hash(&self) -> Hash256 {
+        let mut m = Vec::with_capacity(32 + 33 * (self.keys.len() + self.recovery.keys.len()));
+        m.extend_from_slice(&self.from_l1_height.to_be_bytes());
+        m.extend_from_slice(&self.revoke_from_l1.to_be_bytes());
+        m.push(self.keys.len() as u8);
+        for k in &self.keys {
+            m.extend_from_slice(k);
+        }
+        m.push(self.recovery.keys.len() as u8);
+        for k in &self.recovery.keys {
+            m.extend_from_slice(k);
+        }
+        m.push(self.recovery.threshold);
+        m.extend_from_slice(&self.recovery.max_revoke_l1_blocks.to_be_bytes());
+        crate::domain::crypto::hash::anchoring_amendment(&m)
+    }
+}
+
+/// Checks every amendment and their order (strictly increasing `from_l1_height`).
+pub fn validate_amendments(amendments: &[AnchoringAmendment]) -> Result<(), DomainError> {
+    for (i, a) in amendments.iter().enumerate() {
+        a.validate()?;
+        if i > 0 && a.from_l1_height <= amendments[i - 1].from_l1_height {
+            return Err(DomainError::InvalidAnchoringAmendment(
+                "amendments must come in strictly increasing from_l1_height",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An amendment resolved to output keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedAmendment {
+    pub from_l1_height: u64,
+    pub revoke_from_l1: u64,
+    pub keys: Vec<OutputKey>,
+    pub recovery_key: OutputKey,
+    pub max_revoke_l1_blocks: u64,
+    pub hash: Hash256,
+    pub reason: String,
+}
+
+impl AppliedAmendment {
+    fn resolve(a: &AnchoringAmendment) -> Result<Self, DomainError> {
+        Ok(Self {
+            from_l1_height: a.from_l1_height,
+            revoke_from_l1: a.revoke_from_l1,
+            keys: a
+                .keys
+                .iter()
+                .map(anchor_output_key)
+                .collect::<Result<_, _>>()?,
+            recovery_key: a.recovery.output_key()?,
+            max_revoke_l1_blocks: a.recovery.max_revoke_l1_blocks,
+            hash: a.hash(),
+            reason: a.reason.clone(),
+        })
+    }
+
+    fn voids(&self, l1_height: u64) -> bool {
+        (self.revoke_from_l1..=self.from_l1_height).contains(&l1_height)
+    }
+}
+
 /// Anchor keys valid over a range of Bitcoin heights.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyEpoch {
     pub keys: Vec<OutputKey>,
     /// First L1 height whose anchors this set authorizes.
     pub from_l1: u64,
-    /// First L1 height it no longer authorizes (`None`: still in force).
+    /// First L1 height it no longer authorizes (`None`: still in force). An epoch revoked
+    /// before it began (`until_l1 <= from_l1`) authorizes nothing.
     pub until_l1: Option<u64>,
 }
 
@@ -290,8 +413,18 @@ impl KeyEpoch {
     }
 }
 
+/// What the epochs are derived from (genesis plus release amendments).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EpochRules {
+    genesis_keys: Vec<OutputKey>,
+    genesis_recovery_key: OutputKey,
+    genesis_max_revoke: u64,
+    amendments: Vec<AppliedAmendment>,
+}
+
 /// Which keys authorize an anchor at which Bitcoin height: the genesis set, then one epoch per
-/// applied recovery (§16.5). Deterministic in the genesis and the set of recovery records.
+/// applied recovery or release amendment, in Bitcoin-height order (§16.5, §16.14).
+/// Deterministic in the genesis, the amendments and the set of recovery records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyEpochs {
     epochs: Vec<KeyEpoch>,
@@ -299,8 +432,8 @@ pub struct KeyEpochs {
     recovery_keys: Vec<OutputKey>,
     applied: Vec<RecoveryRecord>,
     max_revoke_l1_blocks: u64,
-    /// Every signer counts (networks without `anchoring.keys`, and pre-filtered sources).
-    unrestricted: bool,
+    /// `None`: every signer counts (networks without `anchoring.keys`, pre-filtered sources).
+    rules: Option<EpochRules>,
 }
 
 impl Default for KeyEpochs {
@@ -317,51 +450,107 @@ impl KeyEpochs {
             recovery_keys: Vec::new(),
             applied: Vec::new(),
             max_revoke_l1_blocks: 0,
-            unrestricted: true,
+            rules: None,
         }
     }
 
-    /// The genesis epoch: the genesis anchor keys from L1 height 0.
+    /// The genesis epoch alone: the genesis anchor keys from L1 height 0.
     pub fn from_genesis(
         params: &crate::domain::anchor::AnchoringParams,
     ) -> Result<Self, DomainError> {
+        Self::from_rules(params, &[])
+    }
+
+    /// The genesis epoch plus the release amendments (no recovery applied yet).
+    pub fn from_rules(
+        params: &crate::domain::anchor::AnchoringParams,
+        amendments: &[AnchoringAmendment],
+    ) -> Result<Self, DomainError> {
         if !params.enforced() {
+            if !amendments.is_empty() {
+                return Err(DomainError::InvalidAnchoringAmendment(
+                    "a network without anchoring.keys takes no amendment",
+                ));
+            }
             return Ok(Self::unrestricted());
         }
+        validate_amendments(amendments)?;
         let recovery = params.recovery.as_ref().ok_or(DomainError::InvalidGenesis(
             "anchoring.recovery is required with anchoring.keys",
         ))?;
-        let keys = params
-            .keys
+        let rules = EpochRules {
+            genesis_keys: params
+                .keys
+                .iter()
+                .map(anchor_output_key)
+                .collect::<Result<Vec<_>, _>>()?,
+            genesis_recovery_key: recovery.output_key()?,
+            genesis_max_revoke: recovery.max_revoke_l1_blocks,
+            amendments: amendments
+                .iter()
+                .map(AppliedAmendment::resolve)
+                .collect::<Result<_, _>>()?,
+        };
+        Ok(Self::build(rules, &[]))
+    }
+
+    /// The epochs of the rules given `records`: replaces any recovery applied before. Applies,
+    /// in Bitcoin-height order interleaved with the amendments, every record not voided by an
+    /// amendment that spends the recovery script in force at its position and whose
+    /// revocation is within bounds; the others are ignored.
+    pub fn with_recoveries(self, records: &[RecoveryRecord]) -> Self {
+        match self.rules {
+            None => self,
+            Some(rules) => Self::build(rules, records),
+        }
+    }
+
+    fn build(rules: EpochRules, records: &[RecoveryRecord]) -> Self {
+        let mut sorted: Vec<&RecoveryRecord> = records
             .iter()
-            .map(anchor_output_key)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
+            .filter(|r| !rules.amendments.iter().any(|a| a.voids(r.l1_height)))
+            .collect();
+        sorted.sort_by_key(|r| r.order());
+        sorted.dedup_by_key(|r| r.l1_txid);
+        let mut out = Self {
             epochs: vec![KeyEpoch {
-                keys,
+                keys: rules.genesis_keys.clone(),
                 from_l1: 0,
                 until_l1: None,
             }],
-            recovery_keys: vec![recovery.output_key()?],
+            recovery_keys: vec![rules.genesis_recovery_key],
             applied: Vec::new(),
-            max_revoke_l1_blocks: recovery.max_revoke_l1_blocks,
-            unrestricted: false,
-        })
+            max_revoke_l1_blocks: rules.genesis_max_revoke,
+            rules: None,
+        };
+        let mut amendments = rules.amendments.iter().peekable();
+        for rec in sorted {
+            while let Some(a) = amendments.next_if(|a| a.from_l1_height < rec.l1_height) {
+                out.amend(a);
+            }
+            out.apply(rec);
+        }
+        for a in amendments {
+            out.amend(a);
+        }
+        out.rules = Some(rules);
+        out
     }
 
-    /// Applies, in `(L1 height, txid)` order, every record that spends the recovery script in
-    /// force at its position and whose revocation is within bounds; the others are ignored.
-    pub fn with_recoveries(mut self, records: &[RecoveryRecord]) -> Self {
-        if self.unrestricted {
-            return self;
+    fn amend(&mut self, a: &AppliedAmendment) {
+        for e in &mut self.epochs {
+            e.until_l1 = Some(
+                e.until_l1
+                    .map_or(a.revoke_from_l1, |u| u.min(a.revoke_from_l1)),
+            );
         }
-        let mut sorted: Vec<&RecoveryRecord> = records.iter().collect();
-        sorted.sort_by_key(|r| r.order());
-        sorted.dedup_by_key(|r| r.l1_txid);
-        for rec in sorted {
-            self.apply(rec);
-        }
-        self
+        self.epochs.push(KeyEpoch {
+            keys: a.keys.clone(),
+            from_l1: a.from_l1_height + 1,
+            until_l1: None,
+        });
+        self.recovery_keys.push(a.recovery_key);
+        self.max_revoke_l1_blocks = a.max_revoke_l1_blocks;
     }
 
     fn apply(&mut self, rec: &RecoveryRecord) -> bool {
@@ -397,7 +586,7 @@ impl KeyEpochs {
 
     /// Whether an anchor spending `signer` and confirmed at `l1_height` is authorized.
     pub fn authorizes(&self, signer: &OutputKey, l1_height: u64) -> bool {
-        self.unrestricted
+        self.rules.is_none()
             || self
                 .epochs
                 .iter()
@@ -405,7 +594,7 @@ impl KeyEpochs {
     }
 
     pub fn is_unrestricted(&self) -> bool {
-        self.unrestricted
+        self.rules.is_none()
     }
 
     /// Anchor keys in force now (empty when unrestricted).
@@ -416,6 +605,11 @@ impl KeyEpochs {
     /// Recovery output key in force now.
     pub fn current_recovery_key(&self) -> Option<OutputKey> {
         self.recovery_keys.last().copied()
+    }
+
+    /// `max_revoke_l1_blocks` of the recovery quorum in force (`None` when unrestricted).
+    pub fn max_revoke_l1_blocks(&self) -> Option<u64> {
+        self.rules.as_ref().map(|_| self.max_revoke_l1_blocks)
     }
 
     /// Every recovery output key that was ever in force (all must be scanned on Bitcoin).
@@ -441,6 +635,11 @@ impl KeyEpochs {
     /// Recoveries that took effect, in order.
     pub fn applied(&self) -> &[RecoveryRecord] {
         &self.applied
+    }
+
+    /// Release amendments, in order (all of them always take effect).
+    pub fn amendments(&self) -> &[AppliedAmendment] {
+        self.rules.as_ref().map_or(&[], |r| r.amendments.as_slice())
     }
 }
 
@@ -660,5 +859,163 @@ mod tests {
         let mut p = params();
         p.recovery = None;
         assert!(KeyEpochs::from_genesis(&p).is_err());
+    }
+
+    fn amendment(y: u64, x: u64, key: u8, rec_seed: u8) -> AnchoringAmendment {
+        AnchoringAmendment {
+            from_l1_height: y,
+            revoke_from_l1: x,
+            keys: vec![xonly(key)],
+            recovery: RecoveryParams {
+                keys: vec![xonly(rec_seed), xonly(rec_seed + 1)],
+                threshold: 2,
+                max_revoke_l1_blocks: 500,
+            },
+            reason: "test".into(),
+        }
+    }
+
+    #[test]
+    fn amendment_voids_recoveries_in_its_window_and_replaces_the_quorum() {
+        let p = params();
+        let a = anchor_output_key(&xonly(1)).unwrap();
+        let d = anchor_output_key(&xonly(40)).unwrap();
+        let (b, c, e) = ([0xbb; 32], [0xcc; 32], [0xee; 32]);
+        let r0 = p.recovery.as_ref().unwrap().output_key().unwrap();
+        let am = amendment(300, 150, 40, 50);
+        let r_am = am.recovery.output_key().unwrap();
+        let base = KeyEpochs::from_rules(&p, std::slice::from_ref(&am)).unwrap();
+        // Without any recovery: A until 150, nothing in [150, 300], D from 301.
+        assert!(base.authorizes(&a, 149));
+        assert!(!base.authorizes(&a, 150));
+        assert!(!base.authorizes(&d, 300));
+        assert!(base.authorizes(&d, 301));
+        assert_eq!(base.current_recovery_key(), Some(r_am));
+        assert_eq!(base.max_revoke_l1_blocks(), Some(500));
+        assert_eq!(base.recovery_keys(), &[r0, r_am]);
+        assert_eq!(base.all_anchor_keys(), vec![a, d]);
+        assert_eq!(base.amendments().len(), 1);
+        assert_eq!(base.amendments()[0].hash, am.hash());
+
+        let epochs = base.with_recoveries(&[
+            // Before X: applies (A -> B at 100).
+            rec(100, 1, r0, b, r0, 0),
+            // Inside [X, Y], spending the script then in force: void (stolen quorum).
+            rec(200, 2, r0, c, r0, 0),
+            rec(300, 3, r0, c, r0, 0),
+            // After Y, spending the old genesis script: ignored.
+            rec(310, 4, r0, c, r0, 0),
+            // After Y, spending the amendment's script: applies, revocation bound 500.
+            rec(400, 5, r_am, e, r_am, 0),
+        ]);
+        let applied: Vec<u8> = epochs.applied().iter().map(|r| r.l1_txid[0]).collect();
+        assert_eq!(applied, vec![1, 5]);
+        assert!(epochs.authorizes(&b, 101));
+        assert!(epochs.authorizes(&b, 149));
+        assert!(
+            !epochs.authorizes(&b, 150),
+            "the amendment cuts the set in force at X"
+        );
+        assert!(!epochs.authorizes(&c, 250));
+        assert!(!epochs.authorizes(&c, 350));
+        assert!(epochs.authorizes(&d, 399));
+        assert!(!epochs.authorizes(&d, 400));
+        assert!(epochs.authorizes(&e, 401));
+        assert_eq!(epochs.current_keys(), &[e]);
+
+        // A recovery after Y revoking further back than the amendment's bound is ignored.
+        let far = KeyEpochs::from_rules(&p, std::slice::from_ref(&am))
+            .unwrap()
+            .with_recoveries(&[rec(900, 6, r_am, e, r_am, 399)]);
+        assert!(far.applied().is_empty());
+        let near = KeyEpochs::from_rules(&p, std::slice::from_ref(&am))
+            .unwrap()
+            .with_recoveries(&[rec(900, 6, r_am, e, r_am, 400)]);
+        assert_eq!(near.applied().len(), 1);
+
+        // The window is inclusive at both ends: recoveries mined at X and at Y are void.
+        for edge in [150, 300] {
+            let at_edge = KeyEpochs::from_rules(&p, std::slice::from_ref(&am))
+                .unwrap()
+                .with_recoveries(&[rec(edge, 7, r0, c, r0, 0)]);
+            assert!(at_edge.applied().is_empty(), "recovery at L1 {edge}");
+        }
+    }
+
+    #[test]
+    fn a_later_amendment_can_revoke_back_into_an_earlier_one() {
+        let p = params();
+        let a = anchor_output_key(&xonly(1)).unwrap();
+        let d = anchor_output_key(&xonly(40)).unwrap();
+        let f = anchor_output_key(&xonly(41)).unwrap();
+        let first = amendment(300, 150, 40, 50);
+        let second = amendment(600, 120, 41, 60);
+        let e = KeyEpochs::from_rules(&p, &[first.clone(), second.clone()]).unwrap();
+        assert!(e.authorizes(&a, 119));
+        assert!(
+            !e.authorizes(&a, 120),
+            "the second cut reaches the genesis set"
+        );
+        assert!(
+            !e.authorizes(&d, 301),
+            "the first amendment's set never counts"
+        );
+        assert!(!e.authorizes(&d, 700));
+        assert!(e.authorizes(&f, 601));
+        assert_eq!(
+            e.current_recovery_key(),
+            Some(second.recovery.output_key().unwrap())
+        );
+        // The recovery chain resumes from the second amendment's script only.
+        let r_first = first.recovery.output_key().unwrap();
+        let ignored = e.with_recoveries(&[rec(700, 1, r_first, [0xbb; 32], r_first, 0)]);
+        assert!(ignored.applied().is_empty());
+    }
+
+    #[test]
+    fn amendment_rules_are_validated() {
+        let p = params();
+        let ok = amendment(300, 150, 40, 50);
+        assert!(KeyEpochs::from_rules(&p, std::slice::from_ref(&ok)).is_ok());
+        let mut bad = ok.clone();
+        bad.revoke_from_l1 = 301;
+        assert!(bad.validate().is_err(), "X > Y");
+        let mut bad = ok.clone();
+        bad.keys = vec![];
+        assert!(bad.validate().is_err(), "no key");
+        let mut bad = ok.clone();
+        bad.keys = vec![xonly(40), xonly(40)];
+        assert!(bad.validate().is_err(), "duplicate key");
+        let mut bad = ok.clone();
+        bad.keys = vec![[0u8; 32]];
+        assert!(bad.validate().is_err(), "invalid key");
+        let mut bad = ok.clone();
+        bad.recovery.threshold = 3;
+        assert!(bad.validate().is_err(), "bad quorum");
+        let mut bad = ok.clone();
+        bad.from_l1_height = u64::from(u32::MAX) + 1;
+        bad.revoke_from_l1 = 0;
+        assert!(bad.validate().is_err(), "not a Bitcoin height");
+        let same_y = amendment(300, 200, 41, 60);
+        assert!(
+            KeyEpochs::from_rules(&p, &[ok.clone(), same_y]).is_err(),
+            "Y not increasing"
+        );
+        let earlier = amendment(200, 100, 41, 60);
+        assert!(
+            KeyEpochs::from_rules(&p, &[ok.clone(), earlier]).is_err(),
+            "Y out of order"
+        );
+        assert!(
+            KeyEpochs::from_rules(&AnchoringParams::default(), std::slice::from_ref(&ok)).is_err(),
+            "no amendment on a network without anchoring"
+        );
+        // The reason is informational: it does not change the identity.
+        let mut renamed = ok.clone();
+        renamed.reason = "other".into();
+        assert_eq!(renamed.hash(), ok.hash());
+        let mut moved = ok.clone();
+        moved.from_l1_height = 301;
+        assert_ne!(moved.hash(), ok.hash());
     }
 }

@@ -1,4 +1,4 @@
-use crate::domain::anchor::{AnchorRecord, AnchoringParams};
+use crate::domain::anchor::{AnchorRecord, AnchoringRules};
 use crate::domain::anchor_recovery::RecoveryRecord;
 use crate::domain::crypto::Hash256;
 use crate::domain::l1::{L1AnchorRecord, L2AnchorCommitment};
@@ -66,9 +66,9 @@ pub trait L1Settlement: Send + Sync {
     /// with the chain's vault schedule).
     fn set_watched_vaults(&self, _scripts: Vec<Vec<u8>>) {}
 
-    /// Genesis anchoring rules (R6/R7): the observer scans the recovery chain and every anchor
-    /// key that was ever authorized.
-    fn set_anchoring(&self, _params: &AnchoringParams) {}
+    /// Anchoring rules (genesis plus release amendments, R6/R7): the observer scans the
+    /// recovery chain and every anchor key that was ever authorized.
+    fn set_anchoring(&self, _rules: &AnchoringRules) {}
 
     /// Anchors with at least `MIN_L1_CONFIRMATIONS` spending a key that was ever authorized
     /// (the node filters them by key epoch). The log is append-only: returns the entries from

@@ -78,7 +78,7 @@ services:
       testnet:
         ipv4_address: 172.28.0.21
 
-  # Creates the regtest wallet, matures coinbase, funds the anchor keys (A, B, C) with several
+  # Creates the regtest wallet, matures coinbase, funds the anchor keys (A, B, C, D) with several
   # confirmed UTXOs and the recovery script with one, then mines one block every L1_BLOCK_SECS (healthy once funded).
   l1-miner:
     <<: *bitcoin-image
@@ -90,6 +90,7 @@ services:
       L1_ANCHOR_XONLY: ${L1_ANCHOR_XONLY:?run ./gen-keys.sh first}
       L1_ANCHOR2_ADDRESS: ${L1_ANCHOR2_ADDRESS:?run ./gen-keys.sh first}
       L1_ANCHOR3_ADDRESS: ${L1_ANCHOR3_ADDRESS:?run ./gen-keys.sh first}
+      L1_ANCHOR4_ADDRESS: ${L1_ANCHOR4_ADDRESS:?run ./gen-keys.sh first}
       L1_RECOVERY_ADDRESS: ${L1_RECOVERY_ADDRESS:?run ./gen-keys.sh first}
       L1_BLOCK_SECS: ${L1_BLOCK_SECS:-5}
     depends_on:
@@ -116,8 +117,9 @@ services:
         condition: service_healthy
     environment:
       <<: *l1-env
-      # Anchor keys A (genesis), B, C: the Bridge signs with the one in force (R7 recovery).
-      QTREEXO_L1_ANCHOR_SK: ${L1_ANCHOR_SK:?run ./gen-keys.sh first},${L1_ANCHOR2_SK:?run ./gen-keys.sh first},${L1_ANCHOR3_SK:?run ./gen-keys.sh first}
+      # Anchor keys A (genesis), B, C (R7 recoveries) and D (R7b release amendment): the
+      # Bridge signs with the one in force.
+      QTREEXO_L1_ANCHOR_SK: ${L1_ANCHOR_SK:?run ./gen-keys.sh first},${L1_ANCHOR2_SK:?run ./gen-keys.sh first},${L1_ANCHOR3_SK:?run ./gen-keys.sh first},${L1_ANCHOR4_SK:?run ./gen-keys.sh first}
       QTREEXO_L1_ANCHOR_INTERVAL: ${L1_ANCHOR_INTERVAL:-4}
       QTREEXO_ZK_PROVER: "true"
       QTREEXO_ZK_EPOCH_BLOCKS: ${ZK_EPOCH_BLOCKS:-8}

@@ -121,6 +121,11 @@ anchor="$(run l1-keygen --btc-network regtest)"
 # R7: two spare anchor keys (B, C) the recovery quorum can install, and a 2-of-3 quorum.
 anchor2="$(run l1-keygen --btc-network regtest)"
 anchor3="$(run l1-keygen --btc-network regtest)"
+# R7b: anchor key D and a new recovery quorum, installed by a release amendment (hard fork)
+# when the recovery quorum itself is lost (`smoke-l1.sh --anchor-amendment`).
+anchor4="$(run l1-keygen --btc-network regtest)"
+rec4="$(run l1-keygen --btc-network regtest)"
+rec5="$(run l1-keygen --btc-network regtest)"
 rec1="$(run l1-keygen --btc-network regtest)"
 rec2="$(run l1-keygen --btc-network regtest)"
 rec3="$(run l1-keygen --btc-network regtest)"
@@ -128,7 +133,7 @@ v1i="$(run l1-keygen --btc-network regtest)"
 v1r="$(run l1-keygen --btc-network regtest)"
 v2i="$(run l1-keygen --btc-network regtest)"
 v2r="$(run l1-keygen --btc-network regtest)"
-for k in "$anchor" "$anchor2" "$anchor3" "$rec1" "$rec2" "$rec3" "$v1i" "$v1r" "$v2i" "$v2r"; do
+for k in "$anchor" "$anchor2" "$anchor3" "$anchor4" "$rec4" "$rec5" "$rec1" "$rec2" "$rec3" "$v1i" "$v1r" "$v2i" "$v2r"; do
   for f in secret_key_hex x_only_pubkey_hex p2tr_address; do
     if [[ -z "$(json_field "$f" "$k")" ]]; then
       echo "error: could not parse l1-keygen output ($f)" >&2
@@ -146,6 +151,11 @@ done
   echo "L1_ANCHOR3_SK=$(json_field secret_key_hex "$anchor3")"
   echo "L1_ANCHOR3_XONLY=$(json_field x_only_pubkey_hex "$anchor3")"
   echo "L1_ANCHOR3_ADDRESS=$(json_field p2tr_address "$anchor3")"
+  echo "L1_ANCHOR4_SK=$(json_field secret_key_hex "$anchor4")"
+  echo "L1_ANCHOR4_XONLY=$(json_field x_only_pubkey_hex "$anchor4")"
+  echo "L1_ANCHOR4_ADDRESS=$(json_field p2tr_address "$anchor4")"
+  echo "L1_RECOVERY4_XONLY=$(json_field x_only_pubkey_hex "$rec4")"
+  echo "L1_RECOVERY5_XONLY=$(json_field x_only_pubkey_hex "$rec5")"
   echo "L1_RECOVERY1_SK=$(json_field secret_key_hex "$rec1")"
   echo "L1_RECOVERY2_SK=$(json_field secret_key_hex "$rec2")"
   echo "L1_RECOVERY3_SK=$(json_field secret_key_hex "$rec3")"
@@ -193,5 +203,8 @@ echo "l1 vault:  $(sed -n 's/.*"address": "\([^"]*\)".*/\1/p' "$KEYS/genesis-l1.
 chmod 0644 "$KEYS/genesis.json" "$KEYS/genesis-l1.json"
 
 mv "$ENV_FILE.tmp" "$ENV_FILE"
+# Release files (`checkpoints.json`) written by `smoke-l1.sh --anchor-amendment`.
+rm -rf "$HERE/release"
+mkdir -p "$HERE/release"
 mkdir -p "$HERE/data"/{bridge,validator-0,validator-1,validator-2,validator-3,validator-4,late-node,bitcoind,esplora}
 echo "wrote $ENV_FILE, $KEYS/genesis{,-l1}.json and $KEYS/validator-{0..$((VALIDATORS + SPARES - 1))}.key"

@@ -34,7 +34,8 @@ if [ "$height" -lt 101 ]; then
 fi
 
 # Each anchor spends one confirmed UTXO (its change is unconfirmed until the next block),
-# so give every anchor key (A in force; B, C for recoveries, R7) several independent UTXOs,
+# so give every anchor key (A in force; B, C for recoveries, R7; D for a release amendment,
+# R7b) several independent UTXOs,
 # and the recovery script one output to spend.
 # One block after each address: all sends chain on the same change output, and the mempool
 # refuses chains of more than 25 unconfirmed transactions.
@@ -55,6 +56,9 @@ fund "$L1_ANCHOR_ADDRESS" 20 0.001
 if [ -n "${L1_ANCHOR2_ADDRESS:-}" ]; then
   fund "$L1_ANCHOR2_ADDRESS" 10 0.001
   fund "$L1_ANCHOR3_ADDRESS" 10 0.001
+fi
+if [ -n "${L1_ANCHOR4_ADDRESS:-}" ]; then
+  fund "$L1_ANCHOR4_ADDRESS" 10 0.001
 fi
 if [ -n "${L1_RECOVERY_ADDRESS:-}" ]; then
   fund "$L1_RECOVERY_ADDRESS" 1 0.01

@@ -1,4 +1,5 @@
 mod cli_anchoring;
+mod cli_checkpoints;
 
 use blockchain::adapters::api_guard::{ApiGuard, ApiGuardConfig};
 use blockchain::adapters::bft_driver::{BftDriverConfig, spawn_bft_driver};
@@ -33,7 +34,7 @@ use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::adapters::vault_file::{VaultProposal, VaultUpdateJson, VaultsJson};
 use blockchain::domain::anchor::{
-    AnchorIndex, AnchorSource, AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS, KeyEpochs,
+    AnchorIndex, AnchorSource, AnchoringParams, AnchoringRules, DEFAULT_ANCHOR_MAX_GAP_BLOCKS,
     RecoveryParams, parse_checkpoint, verify_anchor_target,
 };
 use blockchain::domain::anchor_recovery::DEFAULT_MAX_REVOKE_L1_BLOCKS;
@@ -522,6 +523,12 @@ enum Commands {
     Anchoring {
         #[command(subcommand)]
         command: cli_anchoring::AnchoringCommand,
+    },
+    /// Release files: checkpoints confirmed by Bitcoin and a node, and amendments of the
+    /// anchoring rules (R7b)
+    Checkpoints {
+        #[command(subcommand)]
+        command: cli_checkpoints::CheckpointsCommand,
     },
     /// On-chain Peg-In vault rotation: propose, prove possession, consent, approve, submit
     Vault {
@@ -1624,10 +1631,15 @@ async fn verify_proof_anchor(
     allow_unanchored: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let mut trusted = std::collections::BTreeMap::new();
+    let mut rules = AnchoringRules::from(genesis.anchoring.clone());
     if let Some(path) = checkpoints_file {
-        for entry in load_checkpoints_file(path, &genesis.genesis_hash()?)? {
+        let release = load_checkpoints_file(path, &genesis.genesis_hash()?)?;
+        for entry in release.checkpoints {
             add_checkpoint(&mut trusted, entry)?;
         }
+        // Release amendments of the anchoring rules apply to the verifier too (R7b).
+        rules.amendments = release.amendments;
+        rules.key_epochs()?;
     }
     for c in checkpoints {
         add_checkpoint(&mut trusted, parse_checkpoint(c)?)?;
@@ -1659,14 +1671,14 @@ async fn verify_proof_anchor(
             return Err("--esplora-url: the genesis has no anchoring.keys".into());
         }
         let network = BitcoinNetwork::from_str(&genesis.btc_network)?;
-        let (url, chain, params) = (url.to_string(), genesis.chain_id, genesis.anchoring.clone());
+        let (url, chain, scan_rules) = (url.to_string(), genesis.chain_id, rules.clone());
         let history = tokio::task::spawn_blocking(move || {
-            scan_authorized_anchors(&url, network, chain, &params)
+            scan_authorized_anchors(&url, network, chain, &scan_rules)
         })
         .await??;
-        // The key epochs come from the recovery chain read on Bitcoin (R7).
-        let epochs =
-            KeyEpochs::from_genesis(&genesis.anchoring)?.with_recoveries(&history.recoveries);
+        // The key epochs come from the recovery chain read on Bitcoin (R7) and the release
+        // amendments (R7b).
+        let epochs = rules.key_epochs()?.with_recoveries(&history.recoveries);
         index = AnchorIndex::with_epochs(trusted, epochs);
         for r in history.anchors {
             index.insert(r);
@@ -1804,6 +1816,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Anchoring { command } => {
             tokio::task::spawn_blocking(move || {
                 cli_anchoring::run_anchoring_command(command).map_err(|e| e.to_string())
+            })
+            .await??;
+        }
+        Commands::Checkpoints { command } => {
+            tokio::task::spawn_blocking(move || {
+                cli_checkpoints::run_checkpoints_command(command).map_err(|e| e.to_string())
             })
             .await??;
         }
@@ -2151,13 +2169,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cfg.rotation = g.rotation;
                 cfg.vault = g.vault();
                 cfg.vault_rotation = g.vault_rotation;
-                cfg.anchoring = g.anchoring.clone();
+                cfg.anchoring = g.anchoring.clone().into();
             }
             let mut trusted_checkpoints = std::collections::BTreeMap::new();
             if let Some(path) = &checkpoints_file {
                 let g = genesis_hash.ok_or("--checkpoints-file requires --genesis")?;
-                for entry in load_checkpoints_file(path, &g)? {
+                let release = load_checkpoints_file(path, &g)?;
+                for entry in release.checkpoints {
                     add_checkpoint(&mut trusted_checkpoints, entry)?;
+                }
+                if !release.amendments.is_empty() {
+                    cfg.anchoring.amendments = release.amendments;
+                    let epochs = cfg.anchoring.key_epochs()?;
+                    tracing::warn!(
+                        amendments = ?epochs
+                            .amendments()
+                            .iter()
+                            .map(|a| hex::encode(a.hash))
+                            .collect::<Vec<_>>(),
+                        "Release amendments of the anchoring rules loaded (R7b)"
+                    );
                 }
             }
             for c in &checkpoints {
@@ -2267,7 +2298,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .serialize();
                         tracing::info!(
                             anchor_key = %hex::encode(xonly),
-                            in_genesis = cfg.anchoring.keys.contains(&xonly),
+                            in_genesis = cfg.anchoring.params.keys.contains(&xonly),
+                            in_amendment = cfg
+                                .anchoring
+                                .amendments
+                                .iter()
+                                .any(|a| a.keys.contains(&xonly)),
                             "anchor signing key loaded (signs while it is in the anchor set in force)"
                         );
                     }

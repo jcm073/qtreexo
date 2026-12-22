@@ -20,11 +20,19 @@
 #      quarantine it and keep going, while a node joining afterwards (late-node) stops at
 #      that height; a recovery B -> C revoking from the leak unblocks it, and the Bridge
 #      anchors with C (runs before 5, so the Peg-Out proof crosses the recovery chain),
-#   7. (--late-node) an observer started mid-run syncs from the Bridge, indexes the L1
+#   7. (--anchor-amendment, R7b; implies --anchor-recovery) the anchor key in force (C) leaks
+#      and the recovery quorum is lost: the live nodes quarantine the poisoned anchor, a node
+#      syncing from scratch stops; the operators build a release (`checkpoints export` from
+#      Bitcoin + the Bridge, `checkpoints amend` installing anchor key D and a new quorum,
+#      revoking from the leak) and roll it out node by node (docker-compose.release.yml):
+#      every node reports the same amendment hash, the stuck node syncs, the Bridge anchors
+#      with D and the chain state (blocks, vaults) is preserved; runs before 5, whose proof
+#      is then verified with the release file,
+#   8. (--late-node) an observer started mid-run syncs from the Bridge, indexes the L1
 #      anchors and agrees with the chain, without anchor conflicts (R6a).
 #
-#   ./smoke-l1.sh [--pegin] [--vault-rotate] [--anchor-recovery] [--anchored-pegout]
-#                 [--late-node] | --all
+#   ./smoke-l1.sh [--pegin] [--vault-rotate] [--anchor-recovery] [--anchor-amendment]
+#                 [--anchored-pegout] [--late-node] | --all
 #
 # Env: BRIDGE / NODES (base URLs), ESPLORA (default http://127.0.0.1:3002),
 #      L1_ANCHOR_INTERVAL (4), ZK_EPOCH_BLOCKS (8), TIMEOUT_SECS (300),
@@ -37,6 +45,7 @@ PEGIN=false
 VAULT_ROTATE=false
 ANCHORED_PEGOUT=false
 ANCHOR_RECOVERY=false
+ANCHOR_AMENDMENT=false
 LATE_NODE=false
 for arg in "$@"; do
   case "$arg" in
@@ -44,9 +53,10 @@ for arg in "$@"; do
     --vault-rotate) PEGIN=true; VAULT_ROTATE=true ;;
     --anchored-pegout) ANCHORED_PEGOUT=true ;;
     --anchor-recovery) ANCHOR_RECOVERY=true ;;
+    --anchor-amendment) ANCHOR_RECOVERY=true; ANCHOR_AMENDMENT=true ;;
     --late-node) LATE_NODE=true ;;
-    --all) PEGIN=true; VAULT_ROTATE=true; ANCHOR_RECOVERY=true; ANCHORED_PEGOUT=true; LATE_NODE=true ;;
-    *) echo "usage: $0 [--pegin] [--vault-rotate] [--anchor-recovery] [--anchored-pegout] [--late-node] | --all" >&2; exit 2 ;;
+    --all) PEGIN=true; VAULT_ROTATE=true; ANCHOR_RECOVERY=true; ANCHOR_AMENDMENT=true; ANCHORED_PEGOUT=true; LATE_NODE=true ;;
+    *) echo "usage: $0 [--pegin] [--vault-rotate] [--anchor-recovery] [--anchor-amendment] [--anchored-pegout] [--late-node] | --all" >&2; exit 2 ;;
   esac
 done
 done_phases="anchors"
@@ -68,7 +78,10 @@ if (( EPOCH % INTERVAL != 0 || EPOCH == INTERVAL )); then
 fi
 
 auth=(-H "Authorization: Bearer $QTREEXO_API_TOKEN")
-dc() { (cd "$HERE" && docker compose -f docker-compose.yml -f docker-compose.l1.yml "$@"); }
+# Compose files of the running nodes (the release overlay joins after a release amendment).
+COMPOSE_FILES=(-f docker-compose.yml -f docker-compose.l1.yml)
+dc() { (cd "$HERE" && docker compose "${COMPOSE_FILES[@]}" "$@"); }
+VERIFY_RELEASE=()
 api() { curl -fsS --max-time 10 "${auth[@]}" "$@" 2>/dev/null || true; }
 esplora() { curl -fsS --max-time 10 "$ESPLORA$1" 2>/dev/null || true; }
 btc_cli() { $COMPOSE exec -T l1-miner bitcoin-cli -regtest -rpcconnect=172.28.0.20 \
@@ -90,7 +103,7 @@ wait_for() {
 read -r -a ALL <<<"$NODES"
 
 # ---------------------------------------------------------------------------------------
-echo "[1/7] L1 tip tracking"
+echo "[1/8] L1 tip tracking"
 l1_tip="$(esplora /blocks/tip/height)"
 [[ -n "$l1_tip" ]] || { echo "FAIL: Esplora at $ESPLORA is not answering" >&2; exit 1; }
 echo "  Esplora tip: $l1_tip"
@@ -122,7 +135,7 @@ done
 echo "  block $EPOCH agreed by ${#ALL[@]} nodes: ${ref:0:16}…"
 
 # ---------------------------------------------------------------------------------------
-echo "[2/7] Bridge L1 anchors (every $INTERVAL blocks; QTRZ at epoch boundary $EPOCH)"
+echo "[2/8] Bridge L1 anchors (every $INTERVAL blocks; QTRZ at epoch boundary $EPOCH)"
 anchors_ready() {
   local list
   list="$(api "$BRIDGE/l1/anchors")"
@@ -180,7 +193,7 @@ echo
 
 # ---------------------------------------------------------------------------------------
 if ! $PEGIN; then
-  echo "[3/7] Peg-In phase skipped (pass --pegin to run it)"
+  echo "[3/8] Peg-In phase skipped (pass --pegin to run it)"
 else
 
 chain_id="${QTREEXO_CHAIN_ID:-$(env_val QTREEXO_CHAIN_ID)}"
@@ -207,7 +220,7 @@ confirmed_height() {
 }
 balance() { api "$BRIDGE/address/$1/balance" | jq -r '.confirmed // 0'; }
 
-echo "[3/7] Peg-In QPI1 -> L2 mint"
+echo "[3/8] Peg-In QPI1 -> L2 mint"
 vault="$(vaults_json | jq -r '.deposit_address // empty')"
 [[ -n "$vault" ]] || { echo "FAIL: the Bridge reports no deposit address (GET /vaults)" >&2; exit 1; }
 read -r dep_txid pkh < <(deposit "$vault" 500000)
@@ -230,10 +243,10 @@ done_phases+=" + Peg-In"
 fi # PEGIN
 
 if ! $VAULT_ROTATE; then
-  echo "[4/7] vault rotation skipped (pass --vault-rotate to run it)"
+  echo "[4/8] vault rotation skipped (pass --vault-rotate to run it)"
 else
 # ---------------------------------------------------------------------------------------
-echo "[4/7] on-chain vault replacement (normal path)"
+echo "[4/8] on-chain vault replacement (normal path)"
 old_vault="$vault"
 before="$(vaults_json)"
 if [[ "$(jq '.vaults | length' <<<"$before")" != 1 ]]; then
@@ -329,9 +342,9 @@ fi # VAULT_ROTATE
 
 # ---------------------------------------------------------------------------------------
 if ! $ANCHOR_RECOVERY; then
-  echo "[5/7] anchor-key recovery skipped (pass --anchor-recovery to run it)"
+  echo "[5/8] anchor-key recovery skipped (pass --anchor-recovery to run it)"
 else
-echo "[5/7] anchor-key recovery on Bitcoin: planned rotation, leaked key, revocation (R7)"
+echo "[5/8] anchor-key recovery on Bitcoin: planned rotation, leaked key, revocation (R7)"
 LATE="${LATE:-http://127.0.0.1:8086}"
 if curl -fsS --max-time 3 "$LATE/health" >/dev/null 2>&1; then
   echo "FAIL: --anchor-recovery needs the late node not started yet" >&2; exit 1
@@ -461,13 +474,133 @@ done_phases+=" + anchor recovery"
 fi # ANCHOR_RECOVERY
 
 # ---------------------------------------------------------------------------------------
+if ! $ANCHOR_AMENDMENT; then
+  echo "[6/8] release amendment skipped (pass --anchor-amendment to run it)"
+else
+echo "[6/8] release amendment: leaked anchor key + lost recovery quorum, hard fork (R7b)"
+url_of() { # <service> -> REST base URL on the host
+  case "$1" in
+    bridge) echo "http://127.0.0.1:8080" ;;
+    validator-*) echo "http://127.0.0.1:$((8081 + ${1#validator-}))" ;;
+    late-node) echo "$LATE" ;;
+  esac
+}
+running="$(dc ps --services --status running | grep -E '^(bridge|validator-[0-9]+)$' | sort -r)"
+
+# (a) A fresh node: the late node forgets its chain and will sync from scratch.
+dc --profile late rm -sf late-node >/dev/null 2>&1
+find "$HERE/data/late-node" -mindepth 1 -delete
+
+# (b) C leaks and anchors a future height P2; no recovery follows (the quorum is lost).
+P2=$(( $(height_of "$BRIDGE") + 60 ))
+fake="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+poisoned=""
+for _ in 1 2 3 4 5; do
+  if poisoned="$(dc exec -T -e QTREEXO_L1_ANCHOR_SK="$(env_val L1_ANCHOR3_SK)" validator-0 \
+      qtreexo anchoring publish-raw --genesis "$GENESIS_IN" --esplora-url "$ESPLORA_IN" \
+      --l2-height "$P2" --l2-block-hash "$fake" 2>&1)"; then break; fi
+  poisoned=""; sleep 3
+done
+[[ -n "$poisoned" ]] || { echo "FAIL: could not publish the poisoned anchor" >&2; exit 1; }
+echo "  leaked key C anchored L2 $P2 ($(jq -r '.bitcoin_txid_display' <<<"$poisoned")); no recovery quorum"
+P="$P2"; X=""
+wait_for "every live node quarantined the anchor of L2 $P2" all_quarantined
+echo
+X2="$X"
+echo "  mined at L1 $X2"
+dc --profile late up -d --no-build late-node >/dev/null 2>&1
+wait_for "the network past L2 $P2 and the fresh node stopped at $((P2 - 1))" late_stuck
+echo
+echo "  fresh node refuses L2 $P2; without a recovery quorum only a release can fix it"
+
+# (c) The release: checkpoints confirmed by Bitcoin and the Bridge, plus the amendment.
+release="$HERE/release/checkpoints.json"
+dc exec -T validator-0 qtreexo checkpoints export --rpc-url http://172.28.0.10:8080 \
+  --genesis "$GENESIS_IN" --esplora-url "$ESPLORA_IN" --every 8 > "$release.tmp"
+Y="$(esplora /blocks/tip/height)"
+dc exec -T validator-0 qtreexo checkpoints amend --file - --genesis "$GENESIS_IN" \
+  --from-l1-height "$Y" --revoke-from-l1 "$X2" --anchor-key "$(env_val L1_ANCHOR4_XONLY)" \
+  --recovery-key "$(env_val L1_RECOVERY4_XONLY)" --recovery-key "$(env_val L1_RECOVERY5_XONLY)" \
+  --recovery-threshold 2 --max-revoke-l1-blocks 144 \
+  --reason "smoke: anchor key C leaked and recovery quorum lost" \
+  --esplora-url "$ESPLORA_IN" < "$release.tmp" > "$release" 2> "$HERE/release/amend.log"
+rm -f "$release.tmp"
+amend_hash="$(sed -n 's/^amendment \([0-9a-f]*\) appended.*/\1/p' "$HERE/release/amend.log")"
+[[ -n "$amend_hash" ]] || { echo "FAIL: amend did not report the amendment" >&2; cat "$HERE/release/amend.log" >&2; exit 1; }
+if grep -q WARNING "$HERE/release/amend.log"; then
+  echo "FAIL: the exported checkpoints do not cover the history before the leak" >&2; exit 1
+fi
+cps="$(jq '.checkpoints | length' "$release")"
+echo "  release: $cps checkpoints (highest $(jq '.checkpoints[-1].height' "$release")), amendment ${amend_hash:0:16}… (revoke from L1 $X2, D from L1 $((Y + 1)))"
+
+# (d) Rolling upgrade: one node at a time, each back and caught up before the next.
+h0=$(( P2 - 5 ))
+hash0="$(api "$BRIDGE/blocks/$h0" | jq -r '.hash')"
+vaults0="$(api "$BRIDGE/vaults" | jq -c '.vaults')"
+COMPOSE_FILES+=(-f docker-compose.release.yml)
+VERIFY_RELEASE=(--checkpoints-file /release/checkpoints.json)
+upgraded() { # <service>
+  local u st
+  u="$(url_of "$1")"
+  st="$(api "$u/anchoring")"
+  printf '\r  %s: height=%s (bridge %s)   ' "$1" "$(height_of "$u")" "$(height_of "$BRIDGE")"
+  jq -e --arg h "$amend_hash" '.amendments | length == 1 and .[0].hash == $h' <<<"$st" >/dev/null 2>&1 \
+    && (( $(height_of "$u") + 3 >= $(height_of "$BRIDGE") ))
+}
+for svc in $running; do
+  dc up -d --no-build "$svc" >/dev/null 2>&1
+  wait_for "$svc back with the release" upgraded "$svc"
+  echo
+done
+dc --profile late up -d --no-build late-node >/dev/null 2>&1
+
+# (e) Same amendment and keys everywhere; the fresh node syncs; the Bridge anchors with D.
+same_rules() {
+  local keys="" ok=true
+  for n in "${ALL[@]}" "$LATE"; do
+    local st k
+    st="$(api "$n/anchoring")"
+    k="$(jq -c '.anchor_keys' <<<"$st" 2>/dev/null || true)"
+    [[ -z "$keys" ]] && keys="$k"
+    [[ -n "$k" && "$k" == "$keys" ]] || ok=false
+    jq -e --arg h "$amend_hash" '.amendments[0].hash == $h and (.recoveries | length) == 2' \
+      <<<"$st" >/dev/null 2>&1 || ok=false
+  done
+  $ok
+}
+wait_for "every node enforcing the amendment" same_rules
+P="$P2"
+wait_for "the fresh node synced past L2 $P2" late_recovered
+echo
+h_am="$(height_of "$BRIDGE")"
+wait_for "the Bridge anchoring with D (anchored past L2 $h_am)" anchored_past "$h_am"
+echo
+d_txs="$(esplora "/address/$(env_val L1_ANCHOR4_ADDRESS)/txs" | jq '[.[] | select(.vin[0].prevout.scriptpubkey_address == "'"$(env_val L1_ANCHOR4_ADDRESS)"'")] | length')"
+(( ${d_txs:-0} > 0 )) || { echo "FAIL: no anchor spent from D" >&2; exit 1; }
+echo "  the Bridge anchors with D ($d_txs anchor tx(s) spent from D)"
+
+# (f) The chain state survived the hard fork.
+for n in "${ALL[@]}" "$LATE"; do
+  [[ "$(api "$n/blocks/$h0" | jq -r '.hash')" == "$hash0" ]] \
+    || { echo "FAIL: $n changed block $h0 across the upgrade" >&2; exit 1; }
+done
+[[ "$(api "$BRIDGE/vaults" | jq -c '.vaults')" == "$vaults0" ]] \
+  || { echo "FAIL: the vault schedule changed across the upgrade" >&2; exit 1; }
+late_p2="$(api "$LATE/blocks/$P2" | jq -r '.hash // empty')"
+[[ -n "$late_p2" && "$late_p2" == "$(api "$BRIDGE/blocks/$P2" | jq -r '.hash // empty')" ]] \
+  || { echo "FAIL: the fresh node disagrees with the Bridge at L2 $P2" >&2; exit 1; }
+echo "  block $h0 and the vaults unchanged on every node; block $P2 agreed by the fresh node"
+done_phases+=" + release amendment"
+fi # ANCHOR_AMENDMENT
+
+# ---------------------------------------------------------------------------------------
 hex_of() { # JSON byte array -> hex
   jq -r 'map(. as $b | "0123456789abcdef"[($b / 16 | floor):($b / 16 | floor) + 1] + "0123456789abcdef"[($b % 16):($b % 16) + 1]) | join("")'
 }
 if ! $ANCHORED_PEGOUT; then
-  echo "[6/7] anchored Peg-Out proof skipped (pass --anchored-pegout to run it)"
+  echo "[7/8] anchored Peg-Out proof skipped (pass --anchored-pegout to run it)"
 else
-echo "[6/7] Peg-Out proof linked to an authorized L1 anchor (R6b)"
+echo "[7/8] Peg-Out proof linked to an authorized L1 anchor (R6b)"
 pkh0="$(env_val VALIDATOR_PKH_0)"
 has_rewards() {
   local b; b="$(api "$BRIDGE/address/$pkh0/balance" | jq -r '.spendable // 0')"
@@ -506,19 +639,20 @@ link_h="$(jq -r '.anchor_link.headers | length' "$proof")"
 anchor_txid="$(jq -r '.anchor_link.l1_txid' "$proof" | hex_of)"
 echo "  linked through $link_h header(s) to the anchor at L2 $((burn_h + link_h)) (L1 tx ${anchor_txid:0:16}…, internal byte order)"
 verified="$(dc exec -T validator-1 qtreexo verify-peg-out-proof --proof - \
-  --esplora-url http://172.28.0.21:3002 < "$proof")" \
+  --esplora-url http://172.28.0.21:3002 "${VERIFY_RELEASE[@]}" < "$proof")" \
   || { echo "FAIL: the anchored proof was rejected" >&2; exit 1; }
 [[ "$verified" == *"verified via Esplora"* ]] \
   || { echo "FAIL: unexpected verifier output: $verified" >&2; exit 1; }
 echo "  $verified"
 if jq 'del(.anchor_link)' "$proof" | dc exec -T validator-1 qtreexo verify-peg-out-proof \
-    --proof - --esplora-url http://172.28.0.21:3002 >/dev/null 2>&1; then
+    --proof - --esplora-url http://172.28.0.21:3002 "${VERIFY_RELEASE[@]}" >/dev/null 2>&1; then
   echo "FAIL: a proof without its anchor link was accepted on an anchored network" >&2; exit 1
 fi
 echo "  proof without its anchor link refused"
 if (( link_h > 0 )); then
   if jq '.anchor_link.headers[-1].timestamp += 1' "$proof" | dc exec -T validator-1 \
-      qtreexo verify-peg-out-proof --proof - --esplora-url http://172.28.0.21:3002 >/dev/null 2>&1; then
+      qtreexo verify-peg-out-proof --proof - --esplora-url http://172.28.0.21:3002 \
+      "${VERIFY_RELEASE[@]}" >/dev/null 2>&1; then
     echo "FAIL: a proof with a tampered link header was accepted" >&2; exit 1
   fi
   echo "  proof with a tampered link header refused"
@@ -529,9 +663,9 @@ fi # ANCHORED_PEGOUT
 
 # ---------------------------------------------------------------------------------------
 if ! $LATE_NODE; then
-  echo "[7/7] late-joining node skipped (pass --late-node to run it)"
+  echo "[8/8] late-joining node skipped (pass --late-node to run it)"
 else
-echo "[7/7] late-joining node syncs against the L1 anchors (R6a)"
+echo "[8/8] late-joining node syncs against the L1 anchors (R6a)"
 LATE="${LATE:-http://127.0.0.1:8086}"
 target_anchored="$(curl -fsS --max-time 3 "$BRIDGE/health" | jq -r '.anchored_height // 0')"
 dc --profile late up -d --no-build late-node >/dev/null 2>&1

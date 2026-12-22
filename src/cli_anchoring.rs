@@ -5,12 +5,13 @@ use blockchain::adapters::anchor_recovery_tx::{
     RecoveryPackage, RecoveryPlan, build_recovery_package,
 };
 use blockchain::adapters::bitcoin_taproot::{BitcoinNetwork, L1FundingUtxo, TaprootKeypair};
+use blockchain::adapters::checkpoint_file::load_checkpoints_file;
 use blockchain::adapters::genesis_file::load_genesis_file;
 use blockchain::adapters::l1_settlement::{
     BitcoinEsploraSettlement, EsploraConfig, scan_authorized_anchors,
 };
 use blockchain::adapters::node_actor::AnchoringStatus;
-use blockchain::domain::anchor::{KeyEpochs, RecoveryParams};
+use blockchain::domain::anchor::{AnchoringRules, RecoveryParams};
 use blockchain::domain::anchor_recovery::p2tr_script;
 use blockchain::domain::genesis::Genesis;
 use blockchain::domain::l1::L2AnchorCommitment;
@@ -59,11 +60,16 @@ pub enum RecoverCommand {
     Build {
         #[arg(long)]
         genesis: PathBuf,
+        /// `checkpoints.json` of the release in force (its anchoring amendments change the
+        /// recovery quorum)
+        #[arg(long)]
+        checkpoints_file: Option<PathBuf>,
         /// Esplora HTTP API URL (defaults to the genesis network's public Esplora)
         #[arg(long)]
         esplora_url: Option<String>,
-        /// x-only keys (hex) of the recovery script in force (default: the genesis quorum;
-        /// after a recovery, the quorum it installed). Repeatable, in script order
+        /// x-only keys (hex) of the recovery script in force (default: the quorum of the
+        /// latest amendment, else of the genesis; after a recovery, pass the quorum it
+        /// installed). Repeatable, in script order
         #[arg(long = "recovery-key")]
         recovery_keys: Vec<String>,
         #[arg(long)]
@@ -88,7 +94,28 @@ pub enum RecoverCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Add this recovery key's signature to a package
+    /// Review a package offline: what it spends, which anchor keys and next quorum it
+    /// installs, what it revokes, the fee and the signatures so far
+    Show {
+        /// Package file (`-` = stdin)
+        #[arg(long)]
+        package: PathBuf,
+        /// The package must belong to this network and spend its recovery quorum (the
+        /// genesis one, an amended one, or one given with --recovery-key)
+        #[arg(long)]
+        genesis: PathBuf,
+        #[arg(long)]
+        checkpoints_file: Option<PathBuf>,
+        /// x-only keys (hex) of a quorum installed by a recovery. Repeatable, in script order
+        #[arg(long = "recovery-key")]
+        recovery_keys: Vec<String>,
+        #[arg(long)]
+        recovery_threshold: Option<u8>,
+        /// Print the review as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add this recovery key's signature to a package (prints its review first)
     Sign {
         /// Package file (`-` = stdin)
         #[arg(long)]
@@ -96,6 +123,10 @@ pub enum RecoverCommand {
         /// Secret key (hex) of one recovery key
         #[arg(long, env = "QTREEXO_RECOVERY_SK", hide_env_values = true)]
         recovery_sk: String,
+        /// Refuse to sign unless the package installs exactly these x-only anchor keys
+        /// (repeatable): protects against a coordinator swapping the new key
+        #[arg(long = "expect-new-anchor-key")]
+        expect_new_anchor_keys: Vec<String>,
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -129,6 +160,19 @@ fn esplora_url(genesis: &Genesis, url: Option<String>) -> CliResult<(BitcoinNetw
     let network = BitcoinNetwork::from_str(&genesis.btc_network)?;
     let url = url.unwrap_or_else(|| network.default_esplora_url().to_string());
     Ok((network, url))
+}
+
+/// Anchoring rules of `genesis` plus the amendments of an optional release file.
+pub fn anchoring_rules(
+    genesis: &Genesis,
+    checkpoints_file: Option<&PathBuf>,
+) -> CliResult<AnchoringRules> {
+    let mut rules = AnchoringRules::from(genesis.anchoring.clone());
+    if let Some(path) = checkpoints_file {
+        rules.amendments = load_checkpoints_file(path, &genesis.genesis_hash()?)?.amendments;
+        rules.key_epochs()?;
+    }
+    Ok(rules)
 }
 
 fn read_package(path: &PathBuf) -> CliResult<RecoveryPackage> {
@@ -197,6 +241,7 @@ fn run_recover_command(cmd: RecoverCommand) -> CliResult<()> {
     match cmd {
         RecoverCommand::Build {
             genesis,
+            checkpoints_file,
             esplora_url: url,
             recovery_keys,
             recovery_threshold,
@@ -209,10 +254,12 @@ fn run_recover_command(cmd: RecoverCommand) -> CliResult<()> {
             out,
         } => {
             let genesis = load_genesis_file(&genesis)?;
-            let base = genesis
-                .anchoring
-                .recovery
-                .clone()
+            let rules = anchoring_rules(&genesis, checkpoints_file.as_ref())?;
+            let base = rules
+                .amendments
+                .last()
+                .map(|a| a.recovery.clone())
+                .or_else(|| genesis.anchoring.recovery.clone())
                 .ok_or("this network has no recovery quorum (anchoring not enforced)")?;
             let current = if recovery_keys.is_empty() {
                 base.clone()
@@ -245,10 +292,11 @@ fn run_recover_command(cmd: RecoverCommand) -> CliResult<()> {
             // The recovery script in force must be the one being spent (a stale quorum
             // would build a transaction nobody honours).
             let (network, url) = esplora_url(&genesis, url)?;
-            let history =
-                scan_authorized_anchors(&url, network, genesis.chain_id, &genesis.anchoring)?;
-            let epochs =
-                KeyEpochs::from_genesis(&genesis.anchoring)?.with_recoveries(&history.recoveries);
+            let history = scan_authorized_anchors(&url, network, genesis.chain_id, &rules)?;
+            let epochs = rules.key_epochs()?.with_recoveries(&history.recoveries);
+            let max_revoke = epochs
+                .max_revoke_l1_blocks()
+                .unwrap_or(base.max_revoke_l1_blocks);
             let current_key = current.output_key()?;
             if epochs.current_recovery_key() != Some(current_key) {
                 return Err(format!(
@@ -269,12 +317,11 @@ fn run_recover_command(cmd: RecoverCommand) -> CliResult<()> {
                 let tip = u64::from(client.get_height()?);
                 let earliest_mined = tip + 1;
                 if u64::from(revoke_from_l1) > earliest_mined
-                    || earliest_mined - u64::from(revoke_from_l1) >= base.max_revoke_l1_blocks
+                    || earliest_mined - u64::from(revoke_from_l1) >= max_revoke
                 {
                     return Err(format!(
-                        "--revoke-from-l1 {revoke_from_l1} must be within the last {} Bitcoin \
-                         blocks of the recovery (tip {tip})",
-                        base.max_revoke_l1_blocks
+                        "--revoke-from-l1 {revoke_from_l1} must be within the last {max_revoke} \
+                         Bitcoin blocks of the recovery (tip {tip})"
                     )
                     .into());
                 }
@@ -317,12 +364,68 @@ fn run_recover_command(cmd: RecoverCommand) -> CliResult<()> {
             );
             write_package(&pkg, out.as_ref())?;
         }
+        RecoverCommand::Show {
+            package,
+            genesis,
+            checkpoints_file,
+            recovery_keys,
+            recovery_threshold,
+            json,
+        } => {
+            let pkg = read_package(&package)?;
+            let genesis = load_genesis_file(&genesis)?;
+            let rules = anchoring_rules(&genesis, checkpoints_file.as_ref())?;
+            let given = if recovery_keys.is_empty() {
+                None
+            } else {
+                Some(RecoveryParams {
+                    keys: parse_x_only(&recovery_keys, "--recovery-key")?,
+                    threshold: recovery_threshold
+                        .ok_or("--recovery-threshold is required with --recovery-key")?,
+                    max_revoke_l1_blocks:
+                        blockchain::domain::anchor_recovery::MIN_MAX_REVOKE_L1_BLOCKS,
+                })
+            };
+            let origin = package_quorum_origin(&pkg, &genesis, &rules, given.as_ref())?;
+            let summary = pkg.summary()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("{summary}");
+                println!("  quorum        {origin}");
+            }
+        }
         RecoverCommand::Sign {
             package,
             recovery_sk,
+            expect_new_anchor_keys,
             out,
         } => {
             let mut pkg = read_package(&package)?;
+            eprintln!("{}", pkg.summary()?);
+            if !expect_new_anchor_keys.is_empty() {
+                let mut expected =
+                    parse_x_only(&expect_new_anchor_keys, "--expect-new-anchor-key")?;
+                let mut actual = pkg.new_anchor_keys()?;
+                expected.sort_unstable();
+                actual.sort_unstable();
+                if expected != actual {
+                    return Err(format!(
+                        "REFUSED: the package installs anchor keys [{}], not the expected [{}]",
+                        actual
+                            .iter()
+                            .map(hex::encode)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        expected
+                            .iter()
+                            .map(hex::encode)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                    .into());
+                }
+            }
             let secret = zeroize::Zeroizing::new(secret32(&recovery_sk, "--recovery-sk")?);
             let key = pkg.sign(&secret)?;
             eprintln!(
@@ -349,4 +452,45 @@ fn run_recover_command(cmd: RecoverCommand) -> CliResult<()> {
         }
     }
     Ok(())
+}
+
+/// Which known quorum the package spends: the genesis one, an amendment's, or the given one.
+fn package_quorum_origin(
+    pkg: &RecoveryPackage,
+    genesis: &Genesis,
+    rules: &AnchoringRules,
+    given: Option<&RecoveryParams>,
+) -> CliResult<String> {
+    if pkg.chain_id != genesis.chain_id || pkg.btc_network != genesis.btc_network {
+        return Err(format!(
+            "the package is for chain {:#x} on {}, not this genesis (chain {:#x} on {})",
+            pkg.chain_id, pkg.btc_network, genesis.chain_id, genesis.btc_network
+        )
+        .into());
+    }
+    let spent = RecoveryParams {
+        keys: pkg.recovery_keys()?,
+        threshold: pkg.recovery_threshold,
+        max_revoke_l1_blocks: blockchain::domain::anchor_recovery::MIN_MAX_REVOKE_L1_BLOCKS,
+    }
+    .output_key()?;
+    let same = |q: &RecoveryParams| q.output_key().is_ok_and(|k| k == spent);
+    if genesis.anchoring.recovery.as_ref().is_some_and(same) {
+        return Ok("the genesis recovery quorum".into());
+    }
+    if let Some(a) = rules.amendments.iter().find(|a| same(&a.recovery)) {
+        return Ok(format!(
+            "the recovery quorum of amendment {} (Bitcoin height {})",
+            hex::encode(a.hash()),
+            a.from_l1_height
+        ));
+    }
+    if given.is_some_and(same) {
+        return Ok("the given recovery quorum (installed by a recovery)".into());
+    }
+    Err(
+        "the package spends a recovery quorum that is neither the genesis one, an amended \
+         one, nor the one given with --recovery-key: do not sign it"
+            .into(),
+    )
 }

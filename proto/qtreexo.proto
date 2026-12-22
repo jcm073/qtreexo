@@ -21,6 +21,8 @@ service QtreexoNode {
   rpc GetPegOutProof(GetPegOutProofRequest) returns (GetPegOutProofResponse);
   rpc ListL1Anchors(ListL1AnchorsRequest) returns (ListL1AnchorsResponse);
   rpc PublishL1Anchor(PublishL1AnchorRequest) returns (L1AnchorRecordMsg);
+  // Anchoring authority in force and its history (mirror of REST `GET /anchoring`, R7)
+  rpc GetAnchoring(GetAnchoringRequest) returns (AnchoringStatusMsg);
 
   // Plonky3 ZK-STARK block & multi-block Merkle epoch validity proofs
   rpc GetBlockZkProof(GetBlockZkProofRequest) returns (GetBlockZkProofResponse);
@@ -180,6 +182,44 @@ message GetPegOutProofResponse {
 }
 
 message ListL1AnchorsRequest {}
+
+message GetAnchoringRequest {}
+
+// Same fields as REST `GET /anchoring`; keys are P2TR output keys (hex), txids in display order.
+message AnchoringStatusMsg {
+  bool enforced = 1;
+  repeated string anchor_keys = 2;
+  optional string recovery_key = 3;
+  optional uint64 max_revoke_l1_blocks = 4;
+  repeated AnchoringAmendmentMsg amendments = 5;
+  repeated AppliedRecoveryMsg recoveries = 6;
+  repeated AnchorAheadMsg quarantined = 7;
+  optional AnchorAheadMsg anchor_ahead_of_tip = 8;
+}
+
+// Release amendment of the anchoring rules (checkpoints.json, R7b).
+message AnchoringAmendmentMsg {
+  string hash = 1;
+  uint64 from_l1_height = 2;
+  uint64 revoke_from_l1 = 3;
+  repeated string anchor_keys = 4;
+  string recovery_key = 5;
+  string reason = 6;
+}
+
+message AppliedRecoveryMsg {
+  uint64 l1_height = 1;
+  string l1_txid = 2;
+  repeated string new_anchor_keys = 3;
+  string next_recovery_key = 4;
+  optional uint64 revoke_from_l1 = 5;
+}
+
+message AnchorAheadMsg {
+  uint64 l2_height = 1;
+  uint64 l1_height = 2;
+  string l1_txid = 3;
+}
 
 message L1AnchorRecordMsg {
   uint32 chain_id = 1;

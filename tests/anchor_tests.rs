@@ -15,7 +15,8 @@ use blockchain::adapters::l1_settlement::{
 };
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, NodeHandle, spawn_node_actor};
 use blockchain::domain::anchor::{
-    AnchorIndex, AnchorRecord, AnchoringParams, KeyEpochs, RecoveryParams, anchor_key_script,
+    AnchorIndex, AnchorRecord, AnchoringAmendment, AnchoringParams, AnchoringRules, KeyEpochs,
+    RecoveryParams, anchor_key_script,
 };
 use blockchain::domain::anchor_recovery::{
     anchor_output_key, encode_recovery_payload, p2tr_script,
@@ -245,7 +246,7 @@ fn esplora_scan_counts_only_mature_authorized_anchors_of_this_chain() {
         BitcoinEsploraSettlement::new(EsploraConfig::new(url, BitcoinNetwork::Regtest, CHAIN))
             .unwrap();
     let params = anchoring_with(xonly);
-    settlement.set_anchoring(&params);
+    settlement.set_anchoring(&params.clone().into());
     assert_eq!(settlement.refresh_anchors().unwrap(), 2);
     let (records, cursor) = settlement.anchor_records_since(0);
     let heights: Vec<(u64, u64)> = records.iter().map(|r| (r.l2_height, r.l1_height)).collect();
@@ -271,7 +272,7 @@ fn esplora_scan_counts_only_mature_authorized_anchors_of_this_chain() {
     assert_eq!(cursor, 3);
 
     // Setting the same keys again keeps the progress (no rescan, no duplicates).
-    settlement.set_anchoring(&params);
+    settlement.set_anchoring(&params.clone().into());
     assert_eq!(settlement.refresh_anchors().unwrap(), 0);
     drop(rt);
 }
@@ -385,6 +386,13 @@ fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
                 vec![esplora_tx(0x50, &spk(b), &op(12, 3), Some(980))],
             ),
         ),
+        (
+            regtest_address(&spk(0x0d)),
+            (
+                vec![],
+                vec![esplora_tx(0x60, &spk(0x0d), &op(16, 4), Some(975))],
+            ),
+        ),
     ]);
     let state: Shared = Arc::new(Mutex::new(MockState {
         tip: 1000,
@@ -410,7 +418,7 @@ fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
         let mut cfg = EsploraConfig::new(url.clone(), BitcoinNetwork::Regtest, CHAIN);
         cfg.anchor_keypairs = keys.iter().map(|k| kp(*k)).collect();
         let s = BitcoinEsploraSettlement::new(cfg).unwrap();
-        s.set_anchoring(&params);
+        s.set_anchoring(&params.clone().into());
         s
     };
     let signing = |s: &BitcoinEsploraSettlement| {
@@ -461,6 +469,44 @@ fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
     assert_eq!(more.len(), 1);
     assert_eq!(more[0].new_anchor_keys, vec![out_key(c)]);
     assert_eq!(more[0].next_recovery_key, r2);
+
+    // R7b: a release amendment (recovery quorum lost) voids the recovery mined at 960,
+    // installs D from 971 with a new quorum: D's anchors are scanned and the Bridge signs
+    // with D.
+    let d = 0x0d;
+    let rules = AnchoringRules::new(
+        params.clone(),
+        vec![AnchoringAmendment {
+            from_l1_height: 970,
+            revoke_from_l1: 950,
+            keys: vec![xonly(d)],
+            recovery: quorum(0x50),
+            reason: "recovery quorum lost".into(),
+        }],
+    );
+    let mut cfg = EsploraConfig::new(url.clone(), BitcoinNetwork::Regtest, CHAIN);
+    cfg.anchor_keypairs = [a, b, c, d].iter().map(|k| kp(*k)).collect();
+    let amended = BitcoinEsploraSettlement::new(cfg).unwrap();
+    amended.set_anchoring(&rules);
+    amended.refresh_anchors().unwrap();
+    assert_eq!(signing(&amended).unwrap(), xonly(d));
+    let epochs = rules
+        .key_epochs()
+        .unwrap()
+        .with_recoveries(&amended.recovery_records_since(0).0);
+    assert!(
+        epochs.applied().is_empty(),
+        "the recovery at 960 is void; the one at 999 spends a script never in force"
+    );
+    let mut index = AnchorIndex::with_epochs(BTreeMap::new(), epochs);
+    for rec in amended.anchor_records_since(0).0 {
+        index.insert(rec);
+    }
+    let counted: Vec<(u64, u64)> = index
+        .anchors()
+        .map(|r| (r.l2_height, r.l1_height))
+        .collect();
+    assert_eq!(counted, vec![(4, 940), (16, 975)], "A at 970 is revoked");
     drop(rt);
 }
 

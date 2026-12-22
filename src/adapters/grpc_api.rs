@@ -1,6 +1,8 @@
 use crate::adapters::api_guard::{ApiGuard, GuardRejection};
 use crate::adapters::mempool::MempoolError;
-use crate::adapters::node_actor::{NodeError, NodeEvent, NodeHandle, NodeMode};
+use crate::adapters::node_actor::{
+    AnchorAheadInfo, AnchoringStatus, NodeError, NodeEvent, NodeHandle, NodeMode,
+};
 use crate::adapters::observability::{QtreexoMetrics, extract_grpc_context};
 use crate::domain::crypto::{Hash256, PqKem, PqKemPublicKey, PqKemSecretKey, PqSealedEnvelope};
 use crate::domain::l1::{L1AnchorRecord, PegOutReceipt};
@@ -45,7 +47,8 @@ const MAX_STREAM_SUBMIT_TXS: usize = 4096;
 
 use proto::qtreexo_node_server::{QtreexoNode, QtreexoNodeServer};
 use proto::{
-    BlockEvent, GetBalanceRequest, GetBalanceResponse, GetBlockRequest, GetBlockResponse,
+    AnchorAheadMsg, AnchoringAmendmentMsg, AnchoringStatusMsg, AppliedRecoveryMsg, BlockEvent,
+    GetAnchoringRequest, GetBalanceRequest, GetBalanceResponse, GetBlockRequest, GetBlockResponse,
     GetBlockZkProofRequest, GetBlockZkProofResponse, GetEpochZkProofRequest,
     GetEpochZkProofResponse, GetKemPublicKeyRequest, GetKemPublicKeyResponse, GetMempoolRequest,
     GetMempoolResponse, GetPegOutProofRequest, GetPegOutProofResponse, GetStatusRequest,
@@ -312,6 +315,53 @@ fn pegout_receipt_to_proto(r: &PegOutReceipt) -> PegOutReceiptMsg {
         l1_script_pubkey: r.l1_script_pubkey.clone(),
         forced_exit: r.forced_exit,
         receipt_hash: r.receipt_hash().to_vec(),
+    }
+}
+
+fn anchor_ahead_to_proto(a: AnchorAheadInfo) -> AnchorAheadMsg {
+    AnchorAheadMsg {
+        l2_height: a.l2_height,
+        l1_height: a.l1_height,
+        l1_txid: a.l1_txid,
+    }
+}
+
+/// `GET /anchoring` as a protobuf message (same fields, same encodings).
+pub fn anchoring_status_to_proto(s: AnchoringStatus) -> AnchoringStatusMsg {
+    AnchoringStatusMsg {
+        enforced: s.enforced,
+        anchor_keys: s.anchor_keys,
+        recovery_key: s.recovery_key,
+        max_revoke_l1_blocks: s.max_revoke_l1_blocks,
+        amendments: s
+            .amendments
+            .into_iter()
+            .map(|a| AnchoringAmendmentMsg {
+                hash: a.hash,
+                from_l1_height: a.from_l1_height,
+                revoke_from_l1: a.revoke_from_l1,
+                anchor_keys: a.anchor_keys,
+                recovery_key: a.recovery_key,
+                reason: a.reason,
+            })
+            .collect(),
+        recoveries: s
+            .recoveries
+            .into_iter()
+            .map(|r| AppliedRecoveryMsg {
+                l1_height: r.l1_height,
+                l1_txid: r.l1_txid,
+                new_anchor_keys: r.new_anchor_keys,
+                next_recovery_key: r.next_recovery_key,
+                revoke_from_l1: r.revoke_from_l1,
+            })
+            .collect(),
+        quarantined: s
+            .quarantined
+            .into_iter()
+            .map(anchor_ahead_to_proto)
+            .collect(),
+        anchor_ahead_of_tip: s.anchor_ahead_of_tip.map(anchor_ahead_to_proto),
     }
 }
 
@@ -788,6 +838,22 @@ impl QtreexoNode for QtreexoGrpcService {
             Ok(Response::new(ListL1AnchorsResponse {
                 anchors: anchors.iter().map(l1_anchor_to_proto).collect(),
             }))
+        })
+        .await
+    }
+
+    async fn get_anchoring(
+        &self,
+        request: Request<GetAnchoringRequest>,
+    ) -> Result<Response<AnchoringStatusMsg>, Status> {
+        self.run_unary("GetAnchoring", request.metadata(), async {
+            let status = self
+                .state
+                .handle
+                .anchoring_status()
+                .await
+                .map_err(map_node_error)?;
+            Ok(Response::new(anchoring_status_to_proto(status)))
         })
         .await
     }
