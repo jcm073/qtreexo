@@ -4,7 +4,8 @@
 //! BFT gives finality to whoever followed the network live, not to a node that joins later.
 //! The rule closing that gap: **for each anchored L2 height, the block of the earliest
 //! authorized anchor confirmed on Bitcoin wins**. An anchor is authorized when its
-//! transaction spends a P2TR key-path output of one of the genesis `anchoring.keys`.
+//! transaction spends an output of an anchor script in force: from the genesis, the m-of-n
+//! `anchoring.signers` policy (R8), spent through its `multi_a` script path.
 //!
 //! An anchor never makes a block valid (every block still needs its committee's quorum); it
 //! only decides which of two valid chains existed first. Operator checkpoints follow the
@@ -15,17 +16,13 @@
 //! (an honest anchor never precedes its block).
 
 pub use crate::domain::anchor_recovery::{
-    AnchoringAmendment, AppliedAmendment, KeyEpochs, OutputKey, RecoveryParams,
+    AnchoringAmendment, AppliedAmendment, KeyEpochs, OutputKey, QuorumFault, RecoveryParams,
+    SignerPolicy,
 };
 use crate::domain::crypto::Hash256;
 use crate::domain::error::DomainError;
-use bitcoin::ScriptBuf;
-use bitcoin::secp256k1::{Secp256k1, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// A genesis authorizes at most this many anchor keys (any one of them may anchor).
-pub const MAX_ANCHOR_KEYS: usize = 3;
 
 /// Default for `anchoring.max_gap_blocks`: L2 blocks the newest anchored height may lag
 /// behind the tip before the node warns. The lag always includes the anchor interval plus 6
@@ -35,14 +32,15 @@ pub const DEFAULT_ANCHOR_MAX_GAP_BLOCKS: u64 = 4096;
 /// Anchoring rules of a network (genesis `anchoring` section).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AnchoringParams {
-    /// x-only secp256k1 keys whose P2TR key-path spends authorize an anchor. Empty: anchors
-    /// are not enforced (dev networks).
-    pub keys: Vec<[u8; 32]>,
+    /// m-of-n anchor signers (R8): an anchor spends an output of this policy's `multi_a`
+    /// script. `None`: anchors are not enforced (dev networks).
+    #[serde(default)]
+    pub signers: Option<SignerPolicy>,
     /// Monitoring only (not consensus): warn when the newest anchored height is more than
     /// this many blocks behind the tip.
     pub max_gap_blocks: u64,
-    /// Cold quorum that replaces `keys` through Bitcoin recovery transactions (R7). Required
-    /// whenever `keys` is not empty.
+    /// Cold quorum that replaces the anchor signers through Bitcoin recovery transactions (R7).
+    /// Required whenever `signers` is set.
     #[serde(default)]
     pub recovery: Option<RecoveryParams>,
 }
@@ -50,7 +48,7 @@ pub struct AnchoringParams {
 impl Default for AnchoringParams {
     fn default() -> Self {
         Self {
-            keys: Vec::new(),
+            signers: None,
             max_gap_blocks: DEFAULT_ANCHOR_MAX_GAP_BLOCKS,
             recovery: None,
         }
@@ -59,43 +57,42 @@ impl Default for AnchoringParams {
 
 impl AnchoringParams {
     pub fn validate(&self) -> Result<(), DomainError> {
-        if self.keys.len() > MAX_ANCHOR_KEYS {
-            return Err(DomainError::InvalidGenesis(
-                "anchoring.keys holds at most 3 keys",
-            ));
-        }
-        for (i, key) in self.keys.iter().enumerate() {
-            if XOnlyPublicKey::from_slice(key).is_err() {
-                return Err(DomainError::InvalidGenesis(
-                    "anchoring.keys holds an invalid x-only key",
-                ));
-            }
-            if self.keys[..i].contains(key) {
-                return Err(DomainError::InvalidGenesis(
-                    "anchoring.keys holds a duplicate key",
-                ));
-            }
+        if let Some(why) = self.signers.as_ref().and_then(SignerPolicy::fault) {
+            return Err(DomainError::InvalidGenesis(match why {
+                QuorumFault::KeyCount => "anchoring.signers.keys must hold 1..=5 keys",
+                QuorumFault::InvalidKey => "anchoring.signers.keys holds an invalid x-only key",
+                QuorumFault::DuplicateKey => "anchoring.signers.keys holds a duplicate key",
+                QuorumFault::Threshold => "anchoring.signers.threshold must be within 1..=keys",
+            }));
         }
         if self.max_gap_blocks == 0 {
             return Err(DomainError::InvalidGenesis(
                 "anchoring.max_gap_blocks must be at least 1",
             ));
         }
-        match (&self.recovery, self.keys.is_empty()) {
-            (None, false) => Err(DomainError::InvalidGenesis(
-                "anchoring.recovery is required with anchoring.keys",
+        match (&self.recovery, &self.signers) {
+            (None, Some(_)) => Err(DomainError::InvalidGenesis(
+                "anchoring.recovery is required with anchoring.signers",
             )),
-            (Some(_), true) => Err(DomainError::InvalidGenesis(
-                "anchoring.recovery needs anchoring.keys",
+            (Some(_), None) => Err(DomainError::InvalidGenesis(
+                "anchoring.recovery needs anchoring.signers",
             )),
-            (Some(r), false) => r.validate(),
-            (None, true) => Ok(()),
+            (Some(r), Some(signers)) => {
+                r.validate()?;
+                if signers.shares_a_key_with(&r.keys) {
+                    return Err(DomainError::InvalidGenesis(
+                        "a key cannot be both an anchor signer and a recovery key",
+                    ));
+                }
+                Ok(())
+            }
+            (None, None) => Ok(()),
         }
     }
 
     /// Anchors are enforced on this network.
     pub fn enforced(&self) -> bool {
-        !self.keys.is_empty()
+        self.signers.is_some()
     }
 }
 
@@ -130,18 +127,24 @@ impl AnchoringRules {
     pub fn key_epochs(&self) -> Result<KeyEpochs, DomainError> {
         KeyEpochs::from_rules(&self.params, &self.amendments)
     }
-}
 
-/// `script_pubkey` an anchor transaction must spend: the key-path-only P2TR of `key`
-/// (BIP-86 style tweak, no script tree). Network independent.
-pub fn anchor_key_script(key: &[u8; 32]) -> Result<ScriptBuf, DomainError> {
-    let xonly = XOnlyPublicKey::from_slice(key)
-        .map_err(|_| DomainError::InvalidGenesis("anchor key is not a valid x-only key"))?;
-    Ok(ScriptBuf::new_p2tr(
-        &Secp256k1::verification_only(),
-        xonly,
-        None,
-    ))
+    /// Signer policies these rules name (the genesis one, then each amendment's), so a Bridge
+    /// or a reviewer can map an output key back to its keys and threshold. Policies installed
+    /// by recovery transactions appear on Bitcoin only as output keys.
+    pub fn known_policies(&self) -> Vec<SignerPolicy> {
+        let mut out: Vec<SignerPolicy> = Vec::new();
+        let named = self
+            .params
+            .signers
+            .iter()
+            .chain(self.amendments.iter().flat_map(|a| a.signers.iter()));
+        for p in named {
+            if !out.contains(p) {
+                out.push(p.clone());
+            }
+        }
+        out
+    }
 }
 
 /// An authorized anchor with at least `MIN_L1_CONFIRMATIONS` on Bitcoin.
@@ -439,13 +442,12 @@ mod tests {
 
     #[test]
     fn anchoring_params_rules() {
-        let key = crate::domain::vault::x_only_public_key(&[7u8; 32]).unwrap();
-        let other = crate::domain::vault::x_only_public_key(&[8u8; 32]).unwrap();
+        let x = |seed: u8| crate::domain::vault::x_only_public_key(&[seed; 32]).unwrap();
         let ok = AnchoringParams {
-            keys: vec![key, other],
+            signers: Some(SignerPolicy::new(vec![x(7), x(8), x(9)], 2)),
             max_gap_blocks: 16,
             recovery: Some(RecoveryParams {
-                keys: vec![key],
+                keys: vec![x(1)],
                 threshold: 1,
                 max_revoke_l1_blocks: 144,
             }),
@@ -454,29 +456,44 @@ mod tests {
         assert!(ok.enforced());
         assert!(AnchoringParams::default().validate().is_ok());
         assert!(!AnchoringParams::default().enforced());
-        let dup = AnchoringParams {
-            keys: vec![key, key],
+        let with_signers = |keys: Vec<[u8; 32]>, threshold: u8| AnchoringParams {
+            signers: Some(SignerPolicy::new(keys, threshold)),
             ..ok.clone()
         };
-        assert!(dup.validate().is_err());
-        let distinct: Vec<[u8; 32]> = (1..=4u8)
-            .map(|i| crate::domain::vault::x_only_public_key(&[i; 32]).unwrap())
-            .collect();
-        let three = AnchoringParams {
-            keys: distinct[..3].to_vec(),
-            ..ok.clone()
-        };
-        assert!(three.validate().is_ok());
-        let too_many = AnchoringParams {
-            keys: distinct,
-            ..ok.clone()
-        };
-        assert!(too_many.validate().is_err(), "4 distinct keys");
-        let bad_key = AnchoringParams {
-            keys: vec![[0u8; 32]],
-            ..ok.clone()
-        };
-        assert!(bad_key.validate().is_err());
+        assert!(with_signers(vec![x(7)], 1).validate().is_ok(), "1 of 1");
+        assert!(
+            with_signers(vec![x(7), x(7)], 1).validate().is_err(),
+            "duplicate"
+        );
+        assert!(
+            with_signers(vec![x(7), x(8)], 3).validate().is_err(),
+            "3 of 2"
+        );
+        assert!(
+            with_signers(vec![x(7), x(8)], 0).validate().is_err(),
+            "0 of 2"
+        );
+        assert!(with_signers(vec![], 1).validate().is_err(), "no key");
+        assert!(
+            with_signers((10..15).map(x).collect(), 3)
+                .validate()
+                .is_ok(),
+            "3 of 5"
+        );
+        assert!(
+            with_signers((10..16).map(x).collect(), 3)
+                .validate()
+                .is_err(),
+            "6 keys"
+        );
+        assert!(
+            with_signers(vec![[0u8; 32]], 1).validate().is_err(),
+            "invalid key"
+        );
+        assert!(
+            with_signers(vec![x(7), x(1)], 2).validate().is_err(),
+            "a signer key is also a recovery key"
+        );
         let no_gap = AnchoringParams {
             max_gap_blocks: 0,
             ..ok.clone()
@@ -488,13 +505,13 @@ mod tests {
         };
         assert!(
             no_recovery.validate().is_err(),
-            "keys need a recovery quorum"
+            "signers need a recovery quorum"
         );
         let orphan = AnchoringParams {
-            keys: vec![],
+            signers: None,
             ..ok.clone()
         };
-        assert!(orphan.validate().is_err(), "recovery without keys");
+        assert!(orphan.validate().is_err(), "recovery without signers");
         let bad_recovery = AnchoringParams {
             recovery: Some(RecoveryParams {
                 threshold: 2,
@@ -506,11 +523,77 @@ mod tests {
     }
 
     #[test]
+    fn signer_policy_script_and_text_form() {
+        let x = |seed: u8| crate::domain::vault::x_only_public_key(&[seed; 32]).unwrap();
+        let p = SignerPolicy::new(vec![x(1), x(2), x(3)], 2);
+        // Same shape as the recovery quorum: NUMS internal key, one `multi_a` leaf.
+        let leaf = p.leaf_script().unwrap();
+        assert_eq!(leaf.len(), 3 * 34 + 2);
+        assert_eq!(
+            p.output_key().unwrap(),
+            RecoveryParams {
+                keys: p.keys.clone(),
+                threshold: 2,
+                max_revoke_l1_blocks: 144
+            }
+            .output_key()
+            .unwrap()
+        );
+        assert_eq!(p.script_pubkey().unwrap().len(), 34);
+        assert_ne!(
+            p.output_key().unwrap(),
+            SignerPolicy::new(p.keys.clone(), 1).output_key().unwrap(),
+            "the threshold is part of the script"
+        );
+        let text = p.to_string();
+        assert!(text.starts_with("2:"));
+        assert_eq!(text.parse::<SignerPolicy>().unwrap(), p);
+        assert!("2".parse::<SignerPolicy>().is_err());
+        assert!(
+            format!("3:{},{}", hex::encode(x(1)), hex::encode(x(2)))
+                .parse::<SignerPolicy>()
+                .is_err()
+        );
+        assert!("1:abcd".parse::<SignerPolicy>().is_err());
+    }
+
+    #[test]
+    fn known_policies_list_the_genesis_then_the_amendments() {
+        let x = |seed: u8| crate::domain::vault::x_only_public_key(&[seed; 32]).unwrap();
+        let genesis = SignerPolicy::new(vec![x(1), x(2), x(3)], 2);
+        let amended = SignerPolicy::new(vec![x(4)], 1);
+        let recovery = RecoveryParams {
+            keys: vec![x(9)],
+            threshold: 1,
+            max_revoke_l1_blocks: 144,
+        };
+        let rules = AnchoringRules::new(
+            AnchoringParams {
+                signers: Some(genesis.clone()),
+                recovery: Some(recovery.clone()),
+                ..AnchoringParams::default()
+            },
+            vec![AnchoringAmendment {
+                from_l1_height: 300,
+                revoke_from_l1: 200,
+                signers: vec![amended.clone(), genesis.clone()],
+                recovery,
+                reason: String::new(),
+            }],
+        );
+        assert_eq!(rules.known_policies(), vec![genesis, amended]);
+        assert!(AnchoringRules::default().known_policies().is_empty());
+    }
+
+    #[test]
     fn epochs_filter_and_recompute_the_winners() {
         let (a, b) = ([0xaa; 32], [0xbb; 32]);
         let epochs = |cut: Option<u64>| {
             let p = AnchoringParams {
-                keys: vec![crate::domain::vault::x_only_public_key(&[1; 32]).unwrap()],
+                signers: Some(SignerPolicy::new(
+                    vec![crate::domain::vault::x_only_public_key(&[1; 32]).unwrap()],
+                    1,
+                )),
                 recovery: Some(RecoveryParams {
                     keys: vec![crate::domain::vault::x_only_public_key(&[2; 32]).unwrap()],
                     threshold: 1,

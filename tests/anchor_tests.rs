@@ -16,11 +16,9 @@ use blockchain::adapters::l1_settlement::{
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, NodeHandle, spawn_node_actor};
 use blockchain::domain::anchor::{
     AnchorIndex, AnchorRecord, AnchoringAmendment, AnchoringParams, AnchoringRules, KeyEpochs,
-    RecoveryParams, anchor_key_script,
+    RecoveryParams, SignerPolicy,
 };
-use blockchain::domain::anchor_recovery::{
-    anchor_output_key, encode_recovery_payload, p2tr_script,
-};
+use blockchain::domain::anchor_recovery::{encode_recovery_payload, p2tr_script};
 
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::error::DomainError;
@@ -36,10 +34,11 @@ use std::sync::{Arc, Mutex};
 
 const CHAIN: u32 = 0x5154_5354;
 
-/// Anchoring rules with `key` as the only anchor key (and a throwaway recovery quorum).
+/// Anchoring rules with `key` as the only anchor signer, 1 of 1 (and a throwaway recovery
+/// quorum).
 fn anchoring_with(key: [u8; 32]) -> AnchoringParams {
     AnchoringParams {
-        keys: vec![key],
+        signers: Some(SignerPolicy::new(vec![key], 1)),
         max_gap_blocks: 16,
         recovery: Some(RecoveryParams {
             keys: vec![
@@ -192,11 +191,11 @@ fn esplora_tx(
 fn esplora_scan_counts_only_mature_authorized_anchors_of_this_chain() {
     let key = TaprootKeypair::generate().unwrap();
     let xonly = key.x_only_public_key().unwrap().serialize();
-    let key_spk = anchor_key_script(&xonly).unwrap();
-    assert_eq!(
+    let key_spk = SignerPolicy::new(vec![xonly], 1).script_pubkey().unwrap();
+    assert_ne!(
         key_spk,
         key.p2tr_script_pubkey().unwrap(),
-        "same script as the signer"
+        "R8: the anchor script is the signers' multi_a leaf, not the key path"
     );
     let other_spk = TaprootKeypair::generate()
         .unwrap()
@@ -310,15 +309,19 @@ fn regtest_address(script: &bitcoin::Script) -> String {
 fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
     let kp = |b: u8| TaprootKeypair::from_bytes(&[b; 32]).unwrap();
     let xonly = |b: u8| kp(b).x_only_public_key().unwrap().serialize();
-    let out_key = |b: u8| anchor_output_key(&xonly(b)).unwrap();
+    let policy = |b: u8| SignerPolicy::new(vec![xonly(b)], 1);
+    let out_key = |b: u8| policy(b).output_key().unwrap();
     let (a, b, c) = (0x0a, 0x0b, 0x0c);
+    // Genesis: A plus two more signers, 2 of 3.
+    let (a2, a3) = (0x1a, 0x2a);
+    let genesis_signers = SignerPolicy::new(vec![xonly(a), xonly(a2), xonly(a3)], 2);
     let quorum = |base: u8| RecoveryParams {
         keys: vec![xonly(base), xonly(base + 1), xonly(base + 2)],
         threshold: 2,
         max_revoke_l1_blocks: 144,
     };
     let params = AnchoringParams {
-        keys: vec![xonly(a)],
+        signers: Some(genesis_signers.clone()),
         max_gap_blocks: 16,
         recovery: Some(quorum(0x20)),
     };
@@ -326,7 +329,13 @@ fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
     let r1 = quorum(0x30).output_key().unwrap();
     let r2 = quorum(0x40).output_key().unwrap();
     let (r0_spk, r1_spk) = (p2tr_script(&r0), p2tr_script(&r1));
-    let spk = |k: u8| p2tr_script(&out_key(k));
+    let spk = |k: u8| {
+        if k == a {
+            genesis_signers.script_pubkey().unwrap()
+        } else {
+            p2tr_script(&out_key(k))
+        }
+    };
     let op = |h: u64, hash: u8| build_anchor_op_return(&commitment(h, hash)).unwrap();
 
     let other = TaprootKeypair::generate()
@@ -414,21 +423,45 @@ fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
         url
     });
 
+    // The policies B and C come from recoveries: on Bitcoin they are only output keys, so the
+    // Bridge is told about them (`--l1-anchor-policy`).
     let settlement_with = |keys: &[u8]| {
         let mut cfg = EsploraConfig::new(url.clone(), BitcoinNetwork::Regtest, CHAIN);
         cfg.anchor_keypairs = keys.iter().map(|k| kp(*k)).collect();
+        cfg.anchor_policies = vec![policy(b), policy(c)];
         let s = BitcoinEsploraSettlement::new(cfg).unwrap();
         s.set_anchoring(&params.clone().into());
         s
     };
+    // The policy that signs and its signer keys (sorted).
     let signing = |s: &BitcoinEsploraSettlement| {
-        s.signing_keypair()
-            .map(|k| k.x_only_public_key().unwrap().serialize())
+        s.signing_plan().map(|(p, signers)| {
+            let mut keys: Vec<[u8; 32]> = signers
+                .iter()
+                .map(|k| k.x_only_public_key().unwrap().serialize())
+                .collect();
+            keys.sort_unstable();
+            (p, keys)
+        })
     };
+    let one = |k: u8| (policy(k), vec![xonly(k)]);
 
-    let settlement = settlement_with(&[a, b, c]);
+    let settlement = settlement_with(&[a, a2, a3, b, c]);
     assert!(!settlement.anchor_scan_ready());
-    assert_eq!(signing(&settlement).unwrap(), xonly(a));
+    let (p, signers) = signing(&settlement).unwrap();
+    assert_eq!(p, genesis_signers);
+    assert_eq!(signers.len(), 2, "exactly the threshold signs");
+    assert!(signers.iter().all(|k| genesis_signers.keys.contains(k)));
+    // Holding three of the 2-of-3 keys, the Bridge draws which two sign (§17.15): over many
+    // draws every key takes part.
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..64 {
+        seen.extend(signing(&settlement).unwrap().1);
+    }
+    assert_eq!(seen.len(), 3, "each of the three signers is drawn");
+    let short = settlement_with(&[a, b, c]);
+    let err = signing(&short).unwrap_err().to_string();
+    assert!(err.contains("holds 1 of its keys"), "{err}");
     // Anchors of every key ever authorized are logged; the epochs decide which count.
     assert_eq!(settlement.refresh_anchors().unwrap(), 3);
     assert!(settlement.anchor_scan_ready());
@@ -457,7 +490,7 @@ fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
     assert_eq!(counted, vec![(4, 940), (12, 980)]);
 
     // The Bridge signs with C as soon as its recovery is mined; without C it cannot anchor.
-    assert_eq!(signing(&settlement).unwrap(), xonly(c));
+    assert_eq!(signing(&settlement).unwrap(), one(c));
     let without_c = settlement_with(&[a, b]);
     without_c.refresh_anchors().unwrap();
     assert!(signing(&without_c).is_err());
@@ -479,7 +512,7 @@ fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
         vec![AnchoringAmendment {
             from_l1_height: 970,
             revoke_from_l1: 950,
-            keys: vec![xonly(d)],
+            signers: vec![policy(d)],
             recovery: quorum(0x50),
             reason: "recovery quorum lost".into(),
         }],
@@ -489,7 +522,11 @@ fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
     let amended = BitcoinEsploraSettlement::new(cfg).unwrap();
     amended.set_anchoring(&rules);
     amended.refresh_anchors().unwrap();
-    assert_eq!(signing(&amended).unwrap(), xonly(d));
+    assert_eq!(
+        signing(&amended).unwrap(),
+        one(d),
+        "the amendment names D's policy: no configuration needed"
+    );
     let epochs = rules
         .key_epochs()
         .unwrap()
@@ -766,13 +803,16 @@ fn validator_of_an_anchored_network_refuses_to_start_without_bitcoin_or_checkpoi
         rotation: Default::default(),
         vault_rotation: Default::default(),
         anchoring: AnchoringParams {
-            keys: vec![
-                TaprootKeypair::generate()
-                    .unwrap()
-                    .x_only_public_key()
-                    .unwrap()
-                    .serialize(),
-            ],
+            signers: Some(SignerPolicy::new(
+                vec![
+                    TaprootKeypair::generate()
+                        .unwrap()
+                        .x_only_public_key()
+                        .unwrap()
+                        .serialize(),
+                ],
+                1,
+            )),
             max_gap_blocks: 16,
             recovery: Some(RecoveryParams {
                 keys: vec![

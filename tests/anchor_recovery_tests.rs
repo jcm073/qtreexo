@@ -8,9 +8,9 @@ use blockchain::adapters::bitcoin_taproot::TaprootKeypair;
 use blockchain::adapters::l1_settlement::StaticL1Settlement;
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, NodeHandle, spawn_node_actor};
 use blockchain::domain::anchor::{
-    AnchorRecord, AnchoringAmendment, AnchoringParams, AnchoringRules, RecoveryParams,
+    AnchorRecord, AnchoringAmendment, AnchoringParams, AnchoringRules, RecoveryParams, SignerPolicy,
 };
-use blockchain::domain::anchor_recovery::{OutputKey, RecoveryRecord, anchor_output_key};
+use blockchain::domain::anchor_recovery::{OutputKey, RecoveryRecord};
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::error::DomainError;
 use blockchain::domain::model::{BlockPackage, CommitteeConfig};
@@ -50,7 +50,9 @@ fn x_only(seed: u8) -> [u8; 32] {
 
 /// Output key of anchor key `seed` (what an anchor transaction spends).
 fn signer(seed: u8) -> OutputKey {
-    anchor_output_key(&x_only(seed)).unwrap()
+    SignerPolicy::new(vec![x_only(seed)], 1)
+        .output_key()
+        .unwrap()
 }
 
 const KEY_A: u8 = 0x0a;
@@ -83,7 +85,7 @@ fn net() -> Net {
         .map(|(i, s)| (i as u16, s))
         .collect();
     let anchoring = AnchoringParams {
-        keys: vec![x_only(KEY_A)],
+        signers: Some(SignerPolicy::new(vec![x_only(KEY_A)], 1)),
         max_gap_blocks: 1_000,
         recovery: Some(RecoveryParams {
             keys: vec![x_only(0x21), x_only(0x22), x_only(0x23)],
@@ -559,7 +561,7 @@ async fn release_amendment_unblocks_a_network_whose_recovery_quorum_is_lost() {
     let amendment = AnchoringAmendment {
         from_l1_height: 1010,
         revoke_from_l1: 1004,
-        keys: vec![x_only(KEY_D)],
+        signers: vec![SignerPolicy::new(vec![x_only(KEY_D)], 1)],
         recovery: new_quorum.clone(),
         reason: "recovery quorum compromised".into(),
     };

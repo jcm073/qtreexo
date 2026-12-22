@@ -1,6 +1,6 @@
 # Rotação do Comitê BFT On-Chain — Desenho
 
-Status: **R0–R5 implementadas** (§14.4–§14.8); **R6 implementada** (R6a §15.12, R6b §15.13); **R7 em desenho** (§16); **R8 planejada** (§16.10). Revisada quanto a segurança e performance (§14). Corresponde ao item "Rotação do comitê BFT on-chain" da Etapa 7 do [ROADMAP](ROADMAP.MD). As decisões em aberto estão na §13.
+Status: **R0–R5 implementadas** (§14.4–§14.8); **R6 implementada** (R6a §15.12, R6b §15.13); **R7 implementada** (R7a §16.13, R7b §16.15); **R8a implementada** (§17.16); R8b em desenho (§17). Revisada quanto a segurança e performance (§14). Corresponde ao item "Rotação do comitê BFT on-chain" da Etapa 7 do [ROADMAP](ROADMAP.MD). As decisões em aberto estão na §13.
 
 ## 1. Estado atual
 
@@ -395,13 +395,13 @@ Propriedades:
 | R4 ✅ | API `/committee` e rollback da época (entregues com R2/R3); cadeia de épocas na prova de Peg-Out, cada passo com o bloco de inclusão (§8, §14.7) | reorg desfaz a época; prova com cadeia de épocas verificável a partir da gênese ou de uma época confiável; proposta aprovada e não incluída não forja época |
 | R5 ✅ | Cofres L1 na cadeia (§10): `VaultDescriptor` na gênese, `VaultUpdate` com caminhos normal e de emergência, `vault_update_hash` no cabeçalho, cronograma em altura L1, `GET /vaults` e `qtreexo vault` | regras de §10.6; depósito no cofre antigo dentro e fora da janela; emergência com intervalo sem cofre; reorg desfaz a troca; `smoke-l1.sh --vault-rotate` |
 | R6 ✅ | Sync e provas conferidos contra âncoras L1 autorizadas ou checkpoints (§15): R6a (índice de âncoras, regra no sync, conflito, checkpoints) e R6b (prova de Peg-Out ancorada) | cadeia alternativa assinada por chaves aposentadas rejeitada por um nó novo; prova de Peg-Out forjada sem ligação a âncora recusada (§15.11) |
-| R7 | Troca das chaves de âncora por transação de recuperação no Bitcoin e quarentena de âncoras prematuras (§16) | troca planejada e recuperação com revogação; rede ao vivo não para com âncora futura envenenada (§16.12) |
-| R8 | Âncoras com limiar: chave quente agregada MuSig2 com assinantes remotos (§16.10) | uma chave quente vazada sozinha não ancora |
+| R7 ✅ | Troca das chaves de âncora por transação de recuperação no Bitcoin e quarentena de âncoras prematuras (§16) | troca planejada e recuperação com revogação; rede ao vivo não para com âncora futura envenenada (§16.12) |
+| R8 (R8a ✅) | Âncoras com limiar: script `multi_a` m-de-n gasto pelo script path (R8a, §17.16), com assinantes remotos e política própria (R8b) (§17) | uma chave quente vazada sozinha não ancora |
 | Testnet ✅ | `smoke.sh --rotate`: troca a chave de um validador com a rede no ar | consenso contínuo durante a troca e na ativação |
 
 ## 13. Decisões
 
-D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 decididas para a R5; D13–D17 decididas para a R6; D18–D22 decididas e implementadas na R6b (§15.13); D23–D31 decididas para a R7 e D32 para a R8 (§16).
+D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 decididas para a R5; D13–D17 decididas para a R6; D18–D22 decididas e implementadas na R6b (§15.13); D23–D31 decididas e implementadas na R7; D32–D40 decididas para a R8 (§17.13), com D32, D33 e D39 implementadas na R8a e a parte local da D38 e da D40 também (§17.16); D34–D37 e o restante da D38 e da D40 ficam para a R8b.
 
 | # | Decisão | Proposta |
 |---|---|---|
@@ -417,7 +417,7 @@ D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 
 | D10 | Compromisso no cabeçalho | campo próprio `vault_update_hash` (§10.3) |
 | D11 | Cofre antigo na emergência | fecha após `grace_l1_blocks`, aceitando um intervalo sem Peg-In (§10.4) |
 | D12 | Janelas padrão | `grace_l1_blocks` 144, `emergency_delay_l1_blocks` 1.008, configuráveis na gênese (§10.2) |
-| D13 | Autoridade das âncoras (R6) | **decidido:** chaves de âncora na gênese (`anchoring.keys`, até 3); só contam âncoras que gastam uma delas; a chave ordena, não valida (§15.3) |
+| D13 | Autoridade das âncoras (R6) | **decidido:** chaves de âncora na gênese (`anchoring.keys`, até 3); só contam âncoras que gastam uma delas; a chave ordena, não valida (§15.3). Na R8, `anchoring.keys` deu lugar a `anchoring.signers` (D33) |
 | D14 | Regra de conflito (R6) | **decidido:** por altura, vale a primeira âncora autorizada com 6 confirmações, desempate por `(altura L1, txid)`; o nó recusa no sync e alerta, sem reverter, quando o conflito aparece depois (§15.5, §15.6) |
 | D15 | Prova de Peg-Out (R6) | **decidido:** `AnchorLink` com os cabeçalhos do burn até a primeira altura ancorada; verificação completa com `--esplora-url`; `202` enquanto a âncora não confirma (§15.7) |
 | D16 | Nó sem Bitcoin (R6) | **decidido:** checkpoints (`--checkpoint`, `checkpoints.json`); validadores de rede com `anchoring.keys` não iniciam sem Esplora nem checkpoint (§15.6) |
@@ -436,7 +436,8 @@ D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 
 | D29 | Verificação externa (R7) | **decidida:** o verificador reconstrói as épocas a partir do Bitcoin com o mesmo código do nó; a prova de Peg-Out não muda; `qtreexo checkpoints export` (§16.7) |
 | D30 | Fases e escopo (R7) | **decidida:** R7a (épocas, revogação, quarentena, Bridge, alerta, CLI) e R7b (verificador, export, emenda); testnet com troca planejada + vazamento simulado; âncoras com limiar ficam para a R8 (§16.12) |
 | D31 | Quarentena de âncoras prematuras (R7a) | **decidida:** um nó sincronizado que indexa uma âncora acima do próprio topo a marca como prematura (persistida) e não a aplica ao aceitar blocos; nós em sincronização aplicam tudo como hoje. A rede ao vivo não para com uma chave vazada; só nós novos e provas da faixa esperam a recuperação (§16.6) |
-| D32 | Âncoras com limiar (R8) | **decidida:** chave quente agregada MuSig2 (ex.: 2 de 3) com assinantes em máquinas separadas; para o Bitcoin é uma chave P2TR comum, então entra por uma recuperação da R7 sem mudar consenso nem verificador (§16.10) |
+| D32 | Âncoras com limiar (R8) | **decidida e implementada (R8a):** script tapscript `multi_a` m-de-n (internal key NUMS), gasto pelo script path, em vez de MuSig2, que é n-de-n; sem mudança no índice nem no verificador (§17.2, §17.16) |
+| D33–D40 | Formato, assinante remoto, política, ZK, autenticação, chaves no Bridge, fases e metadados (R8) | **decididas** como recomendado (§17.13); D33 e D39 implementadas na R8a, D38 e D40 em parte; D34–D37 na R8b |
 
 ## 14. Revisão de segurança e performance
 
@@ -711,7 +712,7 @@ Até lá, a recuperação de uma chave vazada é por checkpoint e nova release. 
 | R6b | `AnchorLink` na prova de Peg-Out; REST/gRPC com `202` enquanto pendente; `verify-peg-out-proof --esplora-url` | prova forjada com cadeia de épocas de chaves aposentadas recusada; cabeçalhos que não ligam o burn ao bloco ancorado recusados; âncora que não é a primeira da altura recusada; mutação |
 | Testnet ✅ | `smoke-l1.sh`: um nó novo entra tarde e sincroniza conferindo as âncoras; a prova de Peg-Out é verificada com `--esplora-url` | `smoke-l1.sh --anchored-pegout --late-node` (fases 5 e 6); `--pegin` e `--vault-rotate` continuam passando |
 | R7 | troca das chaves de âncora por transação de recuperação no Bitcoin e quarentena de âncoras prematuras (desenho na §16) | §16.12 |
-| R8 | âncoras com limiar (MuSig2, assinantes remotos) (§16.10) | — |
+| R8 | âncoras com limiar (`multi_a`, assinantes remotos) (§17) | §17.12; R8a implementada (§17.16) |
 
 ### 15.12 Implementação da R6a
 
@@ -1057,6 +1058,8 @@ Para quando o quorum de recuperação também se perdeu (menos de m chaves) ou f
 
 ### 16.10 Próximo passo: R8, âncoras com limiar (D32)
 
+> Esboço original. O desenho da R8 está na §17, que troca o MuSig2 (n-de-n) por um script `multi_a` m-de-n (§17.2).
+
 A quarentena e a recuperação contêm o estrago de uma chave quente vazada, mas não o impedem: nós novos e provas ficam esperando a recuperação. A R8 fecha a causa: **uma chave sozinha deixa de conseguir ancorar.**
 
 - **Chave quente agregada MuSig2 (BIP-327)**, por exemplo 2 de 3, com cada parte em uma máquina e um custodiante diferentes. O Bridge coordena; os **assinantes remotos** guardam cada parte e assinam cada âncora.
@@ -1315,3 +1318,315 @@ Hoje o custodiante assina um pacote que não lê. A proposta:
 - gRPC: `GetAnchoring` igual ao `GET /anchoring`.
 - Testnet: `smoke-l1.sh --anchor-amendment` (fase 6, no job `testnet-l1`), com a chave D e o quorum novo gerados pelo `gen-keys.sh` e o overlay `docker-compose.release.yml` para o reinício em rolagem.
 - Mutação: 20 de 20 mutantes mortos (janela [X, Y] nas duas bordas, intercalação, corte de todas as épocas, script e limite de revogação da emenda, validação, regra do checkpoint, seleção e conferência do export, alerta da quarentena, verificador, `--expect-new-anchor-key` e aviso do `amend`). O mutante da borda X sobreviveu na primeira rodada e ganhou teste próprio.
+
+## 17. R8: âncoras com limiar
+
+Status: **R8a implementada (§17.16); R8b em desenho.** Revisa a D32 e propõe as D33–D40 (§17.13, §17.15). Substitui o esboço da §16.10.
+
+### 17.1 O que a R8 fecha
+
+Até a R7, uma única chave quente vazada envenena alturas futuras:
+- a quarentena mantém a rede ao vivo;
+- nós novos, provas de Peg-Out da faixa e validadores que estavam desligados esperam a recuperação (cerimônia mais 6 confirmações);
+- sobra o risco residual da §16.6 (nó eclipsado + quorum aposentado + âncora forjada).
+
+A R8 fecha a causa: **uma chave sozinha não forma uma âncora válida no Bitcoin.** Para envenenar, o atacante precisa de m chaves, ou do Bridge mais m assinantes que burlem a própria política (§17.6).
+
+**O que não muda:** índice de âncoras, épocas, recuperação `QRK1`, quarentena, verificador externo, prova de Peg-Out, bloco e cabeçalho L2.
+
+### 17.2 Revisão da D32: script `multi_a` em vez de MuSig2
+
+O esboço (§16.10) falava em "MuSig2 2 de 3", mas o MuSig2 (BIP-327) é **n-de-n**: com três partes, perder uma para a âncora. Um limiar real com uma chave agregada exige FROST.
+
+O índice confere só duas coisas (`anchor_from_tx`, `spends_output_key`):
+1. a transação gasta uma saída cuja **output key** P2TR está no conjunto vigente;
+2. ela traz o `OP_RETURN` v2 da rede.
+
+Ele não olha a witness, e a validade do gasto fica com o consenso do Bitcoin. Por isso qualquer P2TR serve de "chave de âncora", inclusive um script m-de-n. A R7 já aceita isso hoje: uma recuperação pode instalar uma saída assim.
+
+| Opção | Limiar real | Rodadas | Estado secreto por assinatura | Índice/verificador | Custo por âncora |
+|---|---|---|---|---|---|
+| A. MuSig2 agregado | não (n-de-n) | 2 | nonce secreto; reutilizar vaza a chave | sem mudança | igual ao atual |
+| B. Três agregados MuSig2 2-de-2 nos 3 slots do conjunto | só 2 de 3 | 2 | idem | sem mudança | igual |
+| C. FROST (key path) | sim | 2, mais DKG | nonces e cerimônia de DKG; biblioteca externa (k256) | sem mudança | igual |
+| **D. Tapscript `multi_a` m-de-n (internal key NUMS)** | **sim, até 5** | **1** | **nenhum** | **sem mudança** | **~+70 vB** |
+
+**Recomendação: D.**
+- **É o mesmo script e o mesmo código da recuperação da R7:** `multi_a`, NUMS, witness na ordem das chaves, PSBT.
+- **Uma rodada, sem estado.** O assinante recebe a transação, confere, assina (BIP-340 com aux rand) e esquece. Não há nonce para guardar, sincronizar ou reutilizar por engano depois de um crash. Some a classe de bugs mais perigosa do MuSig2/FROST.
+- **Tolera assinante fora do ar** sem protocolo extra: quaisquer m servem.
+- **Custo:** ~70 vB por âncora (duas assinaturas, o script e o control block), cerca de 700 sats a 10 sat/vB. A privacidade não pesa, porque a âncora é pública por definição.
+- MuSig2 e FROST só ganhariam no tamanho; não compensa a complexidade nem o risco de nonce.
+
+### 17.3 Gênese, recuperação e emenda com políticas (D33)
+
+```json
+"anchoring": {
+  "signers": { "keys": ["<x-only>", "<x-only>", "<x-only>"], "threshold": 2 },
+  "max_gap_blocks": 4096,
+  "recovery": { "keys": ["..."], "threshold": 2, "max_revoke_l1_blocks": 4032 }
+}
+```
+
+- **`anchoring.signers` substitui `anchoring.keys`** (quebra de formato, cadeia nova). O script é um P2TR com internal key NUMS e uma folha `multi_a`. O atual `recovery_script` vira um `threshold_script(keys, m)` usado pelos dois papéis.
+- **Limites:** 1 ≤ m ≤ n ≤ 5, chaves distintas.
+  - Recusar chave que esteja ao mesmo tempo nos assinantes e na recuperação, porque isso juntaria a chave quente e a fria.
+  - Produção: 2 de 3. Dev: 1 de 1, pelo mesmo caminho de código.
+- **Toda âncora passa a ser gasta pelo script path.** O Bridge fica com um único caminho de assinatura; o gasto BIP-86 por key path sai.
+- **Recuperação (`QRK1`):** o formato da transação não muda. Cada saída nova continua sendo um P2TR, agora derivado de uma política `{keys, threshold}` (até 3 políticas).
+  - A CLI troca `--new-anchor-key <x-only>` por `--new-anchor-signers 2:<k1>,<k2>,<k3>` (repetível).
+  - `recover show` passa a mostrar a política, e `recover sign --expect-new-anchor-signers` confere a política inteira, não só a output key.
+- **Emenda (`anchoring_amendments`):** `keys` vira `signers: [{keys, threshold}]`. O hash da emenda passa a cobrir as políticas.
+- **O nó não precisa conhecer a política:** o índice trabalha com output keys.
+  - Quem precisa dela é o Bridge, que monta a witness, e os assinantes. Eles a recebem por configuração e conferem que ela deriva uma output key do conjunto vigente.
+  - O `/anchoring` mostra a política quando ela é conhecida (gênese ou emenda); para recuperações, mostra a output key.
+
+### 17.4 Transação de âncora
+
+As saídas continuam as mesmas: compromisso P2TR, `OP_RETURN` v2 e troco. Mudam três coisas:
+- **Entrada:** gasta o UTXO do script de limiar pelo script path. A witness é `[sig_n … sig_1, script, control_block]`, com assinatura vazia para quem não assinou, na mesma ordem da recuperação.
+- **Saída de compromisso:** a internal key passa a ser NUMS (hoje é a chave do Bridge, que deixa de existir). O troco volta ao mesmo script de limiar.
+- **`SIGHASH_DEFAULT`:** cobre todas as entradas, os prevouts (BIP-341) e as saídas. A assinatura de um assinante não serve para nenhuma outra transação, e prevouts falsos na PSBT só produzem uma assinatura inválida no Bitcoin.
+- O modo P2MR (`--l1-output-mode bip360`) recebe a mesma mudança no gasto do funding.
+
+### 17.5 Assinante remoto: `qtreexo anchor-signer` (D34)
+
+```text
+qtreexo anchor-signer --genesis genesis.json [--checkpoints-file checkpoints.json] \
+  --key-file signer.key --node-url http://meu-no:8080 --listen 0.0.0.0:7400 \
+  --max-fee-sats 5000 --max-feerate 50 --token-file bridge.token
+```
+
+- **É o mesmo binário, num subcomando.** Cada assinante roda ao lado de um **nó completo próprio**, de outro operador (na prática, ao lado de validadores independentes), e confia só nele.
+- **O Bridge coordena** com `--l1-anchor-signer <url>` (repetível; também por `QTREEXO_L1_ANCHOR_SIGNERS`):
+  1. monta a PSBT;
+  2. pede as assinaturas a todos os assinantes em paralelo;
+  3. confere cada assinatura contra a chave pública da política antes de aceitá-la;
+  4. espera todos responderem ou uma janela curta depois da m-ésima válida, sorteia m entre os válidos (§17.15, D40), finaliza e transmite.
+
+  Tempo limite por rodada: 10 s. Sem m assinaturas, o Bridge não ancora nesta rodada, alerta e tenta de novo na próxima.
+- **Protocolo:** REST/JSON com axum, que já está no projeto.
+  - Pedido `POST /v1/sign-anchor` com `{ psbt (BIP-174, base64), commitment, epoch_proof? }`.
+  - Resposta `{ key, signature }`, ou recusa com motivo tipado (`height_above_tip`, `block_hash_mismatch`, `fee_too_high`…).
+  - A PSBT é o padrão, carrega os prevouts do sighash e é o mesmo formato do `recover sign`.
+- **Sem estado de sessão.** O único estado persistido é a última altura assinada e o horário dela, para a regra 6 da §17.6.
+- **No processo do Bridge, as chaves locais** (`--l1-anchor-sk`) viram um assinante em processo com o mesmo trait (`AnchorSigner { Local, Remote }`) e a mesma política. Dev, 1 de 1 e testes usam o mesmo código.
+
+### 17.6 Política do assinante (D35)
+
+É o núcleo da segurança da R8. O assinante só assina quando **todas** as regras valem:
+
+1. **Formato.** Todas as entradas gastam saídas do script de limiar do próprio assinante. As saídas são exatamente:
+   - o compromisso P2TR derivado de (NUMS, compromisso pedido);
+   - o `OP_RETURN` v2 com o `chain_id` da gênese;
+   - opcionalmente, um troco para o mesmo script.
+
+   Nada mais.
+2. **Taxa.** Fee ≤ `--max-fee-sats` e feerate ≤ `--max-feerate`, para que ninguém drene o saldo do script em taxas.
+3. **Conteúdo, conferido no nó próprio.**
+   - O nó está ao vivo (varredura de âncoras pronta e topo recente, os mesmos critérios da quarentena) e sem `anchor_conflict`.
+   - `l2_height` ≤ topo do nó.
+   - O compromisso pedido é **byte a byte** o que o próprio nó calcula para aquela altura: hash do bloco, raiz Utreexo e raiz dos Peg-Outs. Isso vem de um novo endpoint `GET /anchoring/commitment/{h}`, com o mesmo código que o `node_actor` usa hoje para montar a âncora.
+4. **ZK (`QTRZ`).** A extensão de época confere com a prova (§17.7, D36).
+5. **Conjunto vigente.** A output key da política está no conjunto vigente segundo o `/anchoring` do nó. O assinante não assina para um conjunto aposentado.
+6. **Frequência.**
+   - `l2_height` ≥ última altura assinada.
+   - Repetir a mesma altura (RBF, ou reancoragem depois de uma recuperação que caiu num reorg) só depois de `--min-resign-secs` (padrão 600).
+   - No máximo uma altura nova a cada `--min-interval-secs`.
+
+   Isso limita o gasto de taxa por quem alcance o endpoint.
+
+Com essas regras, **um Bridge comprometido não obtém de um assinante honesto uma âncora envenenada** (altura acima do topo ou hash diferente). Para envenenar seria preciso comprometer m assinantes, ou enganar os nós próprios de m assinantes. Cada um desses nós é um nó completo que exige o quorum do comitê vigente, e a quarentena da R7 continua por baixo como rede de proteção.
+
+### 17.7 ZK: o assinante confere a prova de época (D36)
+
+- **(a) Recomendada:** o Bridge envia a prova de época junto com o pedido. O assinante a verifica com o mesmo verificador que o nó usa antes de ancorar, e confere `prev_zk_utxo_root`/`new_zk_utxo_root` contra o `/zk/accumulator/{h}` do próprio nó.
+  - Sem isso, um Bridge comprometido com m−1 assinantes conseguiria um `QTRZ` com raiz ZK falsa e hash de bloco correto. Esse compromisso enganaria quem confia na raiz ZK ancorada.
+  - O custo é o mesmo que o nó já paga hoje, uma vez por época.
+- **(b) Alternativa:** os assinantes só assinam `QTRX`. É mais simples, mas perde as âncoras ZK.
+
+### 17.8 Autenticação Bridge → assinante (D37)
+
+O conteúdo do pedido é público (vai para o Bitcoin) e as assinaturas se autenticam sozinhas, porque o Bridge as confere contra a chave pública. A autenticação protege só contra abuso (pedir assinaturas válidas fora de hora para gastar taxa), e a regra 6 já limita esse dano. A segurança está na política, não no canal.
+
+- **Proposta:** token Bearer por Bridge (reaproveita o `api_guard`, com comparação em tempo constante) e TLS nativo opcional (`--tls-cert`/`--tls-key`, rustls), recomendado em produção. O Bridge aceita URLs `https://`.
+- **mTLS obrigatório foi descartado:** custa uma PKI sem ganho real de segurança.
+
+### 17.9 Onde ficam as chaves (D38)
+
+- **Produção:** o Bridge não tem **nenhuma** chave da política; são três assinantes de operadores diferentes, 2 de 3.
+  - Um Bridge comprometido sozinho não consegue nada além de parar de ancorar, o que já dispara o alerta de lacuna (`max_gap_blocks`).
+- **Dev e 1 de 1:** chave local no Bridge, com o assinante em processo.
+- **Misto** (o Bridge com uma chave e assinantes remotos): permitido, mas não recomendado, porque reduz o requisito para "Bridge + m−1 assinantes".
+
+### 17.10 Observabilidade
+
+- **Bridge:**
+  - métrica `qtreexo.l1.anchor.signatures{signer, result=ok|refused|timeout|invalid}`;
+  - `/health` aberto mostra só `anchoring: ok|degraded`; o detalhe por assinante (`reachable`, `threshold`) fica no `/metrics` autenticado e no log, para não publicar a disponibilidade (§17.15);
+  - alerta `anchor_signers_below_threshold`.
+- **Assinante:**
+  - `/health` só em loopback ou com token, e métrica `qtreexo.signer.requests{result, reason}`;
+  - cada recusa registrada no log com o motivo.
+  - Uma recusa por `height_above_tip` ou `block_hash_mismatch` significa Bridge comprometido, ou nó próprio atrasado, e é alerta.
+
+### 17.11 Ameaças e limites
+
+| Caso | Resultado |
+|---|---|
+| Uma chave de assinante vazada | **não-evento:** sozinha não satisfaz o `multi_a`; o bitcoind recusa a transação. Troca planejada pela recuperação, sem revogação |
+| Máquina de um assinante comprometida (chave + política burlada) | igual a uma chave vazada |
+| Bridge comprometido | não tem chave; pede âncoras envenenadas e os assinantes recusam (e alertam); pode parar de ancorar (alerta de lacuna) ou gastar taxa até os limites da regra 6 |
+| Bridge + m−1 assinantes comprometidos | o m-ésimo, honesto, recusa; nada sai |
+| m assinantes comprometidos | igual a uma chave quente vazada na R7: quarentena, alerta `anchor_ahead_of_tip`, recuperação com revogação |
+| Nó próprio de um assinante atrasado ou fora do ar | o assinante recusa; é só liveness, e os outros m bastam |
+| Nós próprios de m assinantes enganados | exige alimentar m nós completos com blocos com quorum válido; mesma classe de ataque da §16.6, agora multiplicada por m |
+| Observador lê a witness para saber quem está fora do ar | só liveness; com o sorteio, nada vaza com todos no ar e ausências curtas somem no ruído; com 3 de 5, saber de uma falha não basta para parar as âncoras (§17.15) |
+| Menos de m assinantes no ar | sem âncoras novas até voltarem; alerta. Com perda definitiva de chaves, recuperação para uma política nova |
+
+### 17.12 Fases e testes (D39)
+
+| Fase | Conteúdo | Testes |
+|---|---|---|
+| R8a | `threshold_script`; gênese `anchoring.signers`; recuperação, emenda e CLI com políticas; Bridge assina pelo script path com m chaves locais (assinante em processo); compromisso com internal key NUMS; `/anchoring` e gRPC com a política; `anchoring drill` com m chaves | âncora 2-de-3 indexada; política inválida na gênese (m > n, chave repetida, chave também na recuperação) recusada; recuperação instala uma política e o Bridge passa a usá-la; `recover sign --expect-new-anchor-signers` recusa política trocada; emenda com política; mutação |
+| R8b | `qtreexo anchor-signer`; política (§17.6); `GET /anchoring/commitment/{h}`; verificação da prova de época no assinante; Bridge com assinantes remotos, paralelismo e timeout; token e TLS; métricas e alertas | uma variação adulterada recusada por regra (altura acima do topo, hash, raiz, fee, feerate, saída extra, entrada de outro script, outro `chain_id`, conjunto aposentado, altura menor, reassinatura cedo demais, `QTRZ` com raiz falsa); em processo, Bridge + 3 assinantes: um fora do ar ainda ancora, dois fora não ancoram e alertam, Bridge pedindo âncora envenenada é recusado; mutação |
+| Testnet | `gen-keys.sh` gera 3 chaves de assinante (2 de 3) e as políticas das recuperações; containers `anchor-signer-{0,1,2}`, cada um ligado ao REST de um validador diferente; `smoke-l1.sh --threshold-anchors`: (1) âncoras saem com 2 de 3; (2) `anchor-signer-2` parado, as âncoras continuam; (3) âncora com uma só chave: o bitcoind recusa; (4) Bridge "comprometido" pede altura futura: todos recusam, métrica sobe; (5) as fases da R7 simulam o vazamento de m chaves | job `testnet-l1` cobre a fase |
+
+**Recomendação: duas rodadas, como na R6 e na R7.**
+- A R8a já entrega a propriedade "uma chave vazada não ancora" no Bitcoin. O esforço é parecido com o da R7b: gênese, assinatura do Bridge e CLI.
+- A R8b tira as chaves do Bridge e põe a política em máquinas independentes. É maior, porque traz um serviço novo.
+
+### 17.13 Decisões (escolha em negrito)
+
+| # | Decisão | Opções |
+|---|---|---|
+| D32 (revisada) | Mecanismo do limiar | **tapscript `multi_a` m-de-n com NUMS (§17.2)**; FROST; MuSig2 n-de-n — implementada (R8a) |
+| D33 | Formato | **`anchoring.signers {keys, threshold}` no lugar de `anchoring.keys`; todo gasto de âncora pelo script path; políticas na recuperação e na emenda**; manter `keys` BIP-86 ao lado das políticas (dois caminhos) — implementada (R8a) |
+| D34 | Assinante | **subcomando `anchor-signer`, REST/JSON + PSBT, o Bridge coordena (push), sem estado de sessão**; gRPC; o assinante puxando do Bridge — R8b |
+| D35 | Política | **as seis regras da §17.6, com o compromisso conferido byte a byte no nó próprio**; só conferir altura e hash — R8b |
+| D36 | ZK no assinante | **verificar a prova de época (a)**; só `QTRX` (b) — R8b |
+| D37 | Autenticação | **Bearer + TLS nativo opcional**; mTLS obrigatório — R8b |
+| D38 | Chaves no Bridge | **nenhuma em produção; local só em dev/1 de 1**; Bridge com uma das m — na R8a as m chaves ainda ficam no Bridge (testnet); a retirada vem com a R8b |
+| D40 | Metadados (§17.15) | **coletar de todos e sortear m entre os válidos; `/health` aberto sem detalhe dos assinantes; 3 de 5 como orientação de produção**; primeiras m válidas; par preferencial fixo — R8a: sorteio entre as chaves locais e `/health` sem detalhe; coleta remota na R8b |
+| D39 | Fases | **R8a (script de limiar ponta a ponta) e R8b (assinantes remotos e política)**; uma rodada só — R8a entregue |
+
+### 17.14 Fora da R8
+
+- MuSig2 e FROST: só ganhariam no tamanho da transação.
+- HSM ou PKCS#11 nos assinantes. A chave fica atrás de um trait, pronta para isso depois.
+- Custódia por limiar dos cofres (§10.9).
+
+### 17.15 Estudo: vazamento de metadados das âncoras com limiar (D40)
+
+Com o `multi_a`, a witness de cada âncora é pública. Esta seção mede o que ela revela, para que isso serve a um atacante, até onde dá para esconder e o que vale a pena fazer.
+
+#### 17.15.1 O que vaza
+
+| Dado | Onde | Novo? |
+|---|---|---|
+| Política (chaves e limiar) | script revelado no gasto | não: já está no `genesis.json`. Para uma política instalada por recuperação, só a output key fica on-chain até a primeira âncora |
+| **Subconjunto que assinou cada âncora** | assinaturas vazias na witness | **sim** |
+| **Latência relativa dos assinantes** | com "as primeiras m válidas" (§17.5), os mais rápidos aparecem sempre | **sim** |
+| **Disponibilidade ao longo do tempo** | um assinante que deixa de aparecer | **sim** |
+| **Disponibilidade em tempo real** | `/health` aberto com `anchor_signers` (§17.10, como estava) | **sim, e é o pior** |
+| Conteúdo, taxa e troco | a transação | não: a âncora é pública e identificável pelo `OP_RETURN` |
+| Chaves privadas, política dos assinantes, endereços dos assinantes | — | não vaza |
+
+#### 17.15.2 Para que isso serve ao atacante
+
+- **Saber quando a rede está no limite.** Com 2 de 3, um assinante fora deixa exatamente m no ar. Derrubar mais um (DoS) para as âncoras. É o uso principal: o vazamento diz **quando** atacar a liveness.
+- **Mapear papéis.** Ver quem assina sempre e quem quase nunca assina indica que máquinas estão ativas e qual delas fica de reserva. A reserva tende a ser a menos vigiada.
+- **Correlacionar janelas de manutenção** dos operadores.
+- **Não ajuda a envenenar.** Envenenar continua exigindo m chaves ou m políticas burladas (§17.6).
+
+O impacto é de **liveness**, não de safety. Mesmo assim importa, porque âncoras paradas ampliam a janela sem âncora (§16.6).
+
+#### 17.15.3 Limite fundamental
+
+Enquanto as assinaturas forem atribuíveis a uma chave, **uma ausência longa sempre aparece com o tempo**: o assinante simplesmente para de constar. Só a agregação (FROST ou MuSig2) esconde quem assinou, e ela traz de volta o estado de nonce que a §17.2 eliminou.
+
+Por isso o objetivo realista é outro:
+1. não vazar nada quando todos estão no ar;
+2. esconder ausências curtas;
+3. atrasar a detecção das longas;
+4. tirar o valor da informação, com margem acima do limiar.
+
+#### 17.15.4 Opções analisadas
+
+| Opção | Todos no ar | Um assinante fora | Custo | Veredito |
+|---|---|---|---|---|
+| O1. Primeiras m válidas (desenho anterior da §17.5) | vaza o ranking de latência; o mais lento nunca aparece, nem é testado on-chain | visível na 1ª âncora | nenhum | descartar |
+| O2. Par preferencial fixo, reserva só em falha | constante; revela qual assinante é a reserva | falha de um preferido: visível na 1ª âncora; falha da reserva: invisível | espera pelo par | inferior à O3 |
+| **O3. Coletar de todos e escolher um subconjunto uniforme aleatório entre os disponíveis** | **sem padrão nem latência** | **ausência só estatística** (tabela abaixo); falhas curtas somem no ruído | espera curta de coleta | **recomendada** |
+| O4. Árvore Taproot, uma folha por subconjunto | revela a folha, que é o subconjunto | igual à O3 | `C(n,m)` folhas; ganho nulo, porque as chaves já são públicas | descartar |
+| O5. Híbrido: key path MuSig2 n-de-n + script path `multi_a` | indistinguível de uma assinatura simples | a mudança para o script path denuncia a falha na 1ª âncora | volta o nonce e as 2 rodadas | descartar (§17.2) |
+| O6. FROST | esconde tudo | esconde tudo | DKG, nonce, biblioteca externa | descartar (§17.2) |
+| **O7. Margem acima do limiar: 3 de 5** | — | **sobra 1 de folga**: saber da falha não basta para parar as âncoras | ~+34 vB por âncora | **recomendada para produção** |
+| **O8. Não publicar a disponibilidade fora da cadeia** | — | — | nenhum | **obrigatória** |
+
+**Quanto a O3 atrasa a detecção.** Com um subconjunto uniforme, a chance de um assinante não aparecer numa âncora é 1 − m/n. A chance de ele não aparecer em k âncoras seguidas, por acaso, é (1 − m/n)^k:
+
+| Política | k = 3 | k = 5 | k = 8 |
+|---|---|---|---|
+| 2 de 3 | 3,7% | 0,4% | 0,02% |
+| 3 de 5 | 6,4% | 1,0% | 0,07% |
+
+- Uma ausência de poucas âncoras fica dentro do acaso. Uma ausência longa aparece depois de algo como 5 a 8 âncoras.
+- O tempo real é k × `--l1-anchor-interval` × tempo de bloco L2, mais a espera de inclusão no Bitcoin.
+- Na O1 e na O2, a mesma falha aparece já na 1ª âncora.
+
+#### 17.15.5 Recomendação (D40)
+
+1. **O3 no Bridge (muda a §17.5).**
+   - O Bridge pede a todos os assinantes. Ele espera até todos responderem, ou até `--l1-anchor-signer-grace-ms` (padrão 2.000) depois da m-ésima resposta válida, dentro do timeout da rodada.
+   - Ele confere **todas** as assinaturas recebidas.
+   - Ele sorteia (RNG do sistema) um subconjunto de m entre os assinantes válidos. O sorteio não precisa ser reproduzível, porque não é regra de consenso.
+   - Efeito colateral bom: toda rodada testa cada assinante de verdade, e a saúde de todos é medida **fora da cadeia**. Some o problema da reserva que nunca é exercitada.
+2. **O8 (muda a §17.10).**
+   - O `/health` aberto mostra só `anchoring: ok|degraded`, sem contagem nem identidade dos assinantes.
+   - O detalhe por assinante vai para o `/metrics` (Bearer), para o log e para o gRPC autenticado.
+   - O `/health` do `anchor-signer` responde só em loopback, ou com token.
+   - Sem isso, a O3 não adianta nada: a disponibilidade estaria publicada em tempo real.
+3. **O7 como orientação de produção: 3 de 5.**
+   - Não esconde nada, mas tira o valor do vazamento: com um assinante fora, ainda falta derrubar dois para parar as âncoras, e o alerta chega antes.
+   - Custa cerca de 34 vB a mais por âncora em relação ao 2 de 3. O teto `n ≤ 5` da D33 já permite.
+   - O 2 de 3 continua aceito para redes menores.
+4. **Fica de fora:** O4, O5 e O6. Esconder o subconjunto por completo só é possível com agregação, que custa o estado de nonce. Se um dia for preciso, o caminho é a O5 como fase opcional, sem mudar o índice.
+
+**Testes (R8b):**
+- com todos no ar, o subconjunto escolhido varia, e em muitas rodadas cada subconjunto aparece perto de 1/C(n,m) das vezes;
+- com um assinante fora, o Bridge ancora sem ele e a métrica autenticada registra a falha;
+- o `/health` aberto não expõe contagem nem identidade dos assinantes;
+- assinantes lentos, mas dentro da janela de coleta, entram no sorteio.
+
+### 17.16 R8a implementada
+
+A R8a entrega a propriedade "uma chave vazada sozinha não ancora" com as chaves ainda no Bridge (D39). Os assinantes remotos ficam para a R8b.
+
+- **Domínio (`domain/anchor_recovery.rs`, `domain/anchor.rs`):**
+  - `SignerPolicy { keys, threshold }` é o script de limiar dos dois papéis. Ele gera a folha `multi_a`, o `TaprootSpendInfo` com internal key NUMS, a output key e o `script_pubkey`. O formato de texto é `m:<x-only>,<x-only>,...`.
+  - `QuorumFault` (contagem, chave inválida, chave repetida, limiar) é a validação comum: 1 ≤ m ≤ n ≤ 5 (`MAX_QUORUM_KEYS`).
+  - `anchoring.signers` substitui `anchoring.keys`. Uma chave não pode ser assinante e chave de recuperação ao mesmo tempo. O `address` no `genesis.json` é conferido no carregamento, como o do script de recuperação.
+  - Recuperações e emendas instalam até 3 políticas (`MAX_ANCHOR_POLICIES`). O hash da emenda cobre cada política (contagem, chaves e limiar), então trocar só o limiar muda o hash.
+  - `AnchoringRules::known_policies()` lista a política da gênese e as das emendas, sem repetir.
+  - O índice não mudou: continua conferindo `spends_output_key` e o `OP_RETURN` v2.
+- **Gasto (`adapters/threshold_spend.rs`):** sighash da folha (`SIGHASH_DEFAULT`), assinatura Schnorr com aux rand, witness `[sig_n … sig_1, script, controle]` com vazio para quem não assina, e `verify_input`, que confere o prevout, o formato da witness, o compromisso do bloco de controle e exatamente m assinaturas válidas. O pacote de recuperação usa o mesmo módulo.
+- **Transação de âncora (`bitcoin_taproot.rs`):** o funding é sempre o script da política, o troco volta a ele e a saída de compromisso usa internal key NUMS. O mesmo vale para o modo P2MR.
+- **Bridge (`l1_settlement.rs`):**
+  - `--l1-anchor-sk` é a lista de chaves locais. As políticas vêm das regras (gênese e emendas) e de `--l1-anchor-policy` (as instaladas por recuperação; `;` separa políticas).
+  - A cada âncora, `signing_plan()` escolhe uma política vigente da qual o Bridge tem pelo menos m chaves e sorteia quais m assinam (Fisher-Yates parcial com `getrandom`). É a O3 da D40 aplicada às chaves locais.
+  - Sem política conhecida, a mensagem diz qual flag falta.
+  - Rede sem regras de ancoragem: 1 de 1 implícito com a primeira chave.
+- **Observabilidade:** `GET /anchoring` e o gRPC `GetAnchoring` (`SignerPolicyMsg`) trazem `signers`, ou seja, as políticas conhecidas por trás das output keys vigentes. Uma política instalada por recuperação aparece só como output key em `anchor_keys`. O `/health` aberto não ganhou nenhum campo de assinante.
+- **CLI:**
+  - `genesis init --anchor-key` (repetível) `--anchor-threshold`;
+  - `anchoring address --policy` imprime o endereço a financiar;
+  - `recover build --new-anchor-signers` e `recover sign --expect-new-anchor-signers` comparam a política inteira (chaves, ordem e limiar). O pacote passou para a versão 2;
+  - `checkpoints amend --anchor-signers`;
+  - `anchoring publish-raw --policy` (o `anchoring drill` da §17.12) monta a witness mesmo com menos de m chaves, para o exercício de rejeição no Bitcoin.
+- **Testnet:**
+  - `gen-keys.sh` gera os assinantes A1–A3 (2 de 3) e as políticas 1 de 1 das recuperações e da emenda (B, C, D).
+  - `l1-miner.sh` confere cada endereço com o `deriveaddresses` do Bitcoin Core para `tr(NUMS,multi_a(...))`.
+  - A fase 2 do `smoke-l1.sh` confere que as âncoras gastam o script 2 de 3 com exatamente 2 assinaturas e que um `publish-raw` com uma só chave é rejeitado pela validação de script do Bitcoin.
+- **Desvios do desenho:** o assinante em processo é só a lista de chaves locais, sem a interface da R8b. A fase `--threshold-anchors` da §17.12 ficou reduzida às duas conferências da fase 2, que rodam em toda execução; as conferências com assinante parado e Bridge comprometido dependem da R8b.
+- **Testes:** unitários do gasto `multi_a` (ordem da witness, exatamente m assinaturas, prevout, folha e bloco de controle estranhos, chave fora da política); gênese, emenda e pacote com políticas; Bridge 2 de 3 com sorteio cobrindo as 3 chaves; CLI `anchoring address` e `recover sign` recusando política trocada, reordenada ou mais fraca. Mutação: 27 mutantes no gasto, na validação das políticas e no plano de assinatura do Bridge, todos mortos.

@@ -497,11 +497,13 @@ pub fn build_anchor_tapscript(
 }
 
 /// Derives the tweaked BIP-341 P2TR `ScriptBuf` and [`TaprootSpendInfo`] committing to
-/// `commitment` in leaf 0 under `internal_key`.
+/// `commitment` in leaf 0, under the NUMS internal key (R8: no anchor key owns the output).
 pub fn derive_anchor_taproot_output(
-    internal_key: XOnlyPublicKey,
     commitment: &L2AnchorCommitment,
 ) -> Result<(ScriptBuf, TaprootSpendInfo), BitcoinL1Error> {
+    let internal_key =
+        XOnlyPublicKey::from_slice(&crate::domain::anchor_recovery::NUMS_INTERNAL_KEY)
+            .map_err(|e| BitcoinL1Error::InvalidKey(e.to_string()))?;
     let leaf_script = build_anchor_tapscript(commitment)?;
     let secp = Secp256k1::new();
     let spend_info = TaprootBuilder::new()
@@ -565,13 +567,14 @@ fn sign_taproot_key_spend_inputs(
     Ok(())
 }
 
-/// Builds and signs a real BIP-340/341 Taproot transaction anchoring `commitment` on Bitcoin L1:
-/// - Output 0: P2TR tweaked script committing to the 112-byte Tapscript (`ANCHOR_DUST_SATS`)
+/// Builds the unsigned anchor transaction of `commitment` spending `funding` (an output of the
+/// anchor signers' script, R8):
+/// - Output 0: the commitment output (`ANCHOR_DUST_SATS`): a P2TR under the NUMS internal key
+///   whose leaf carries the payload, or a BIP-360 P2MR in `Bip360P2mr` mode
 /// - Output 1: `OP_RETURN` carrying the 80-byte v2 anchor payload (`0` sats)
 /// - Output 2 (optional): change back to `change_script` if `>= ANCHOR_DUST_SATS`
-pub fn build_and_sign_taproot_anchor_tx(
-    signer: &TaprootKeypair,
-    signer_merkle_root: Option<TapNodeHash>,
+pub fn build_unsigned_anchor_tx(
+    mode: L1OutputMode,
     funding: &L1FundingUtxo,
     commitment: &L2AnchorCommitment,
     fee_sats: u64,
@@ -586,11 +589,10 @@ pub fn build_and_sign_taproot_anchor_tx(
             needed: required,
         });
     }
-
-    let internal_key = signer.x_only_public_key()?;
-    let (anchor_spk, _spend_info) = derive_anchor_taproot_output(internal_key, commitment)?;
-    let op_return_spk = build_anchor_op_return(commitment)?;
-
+    let anchor_spk = match mode {
+        L1OutputMode::TaprootP2tr => derive_anchor_taproot_output(commitment)?.0,
+        L1OutputMode::Bip360P2mr => derive_anchor_p2mr_output(commitment)?.0,
+    };
     let mut outputs = vec![
         BtcTxOut {
             value: Amount::from_sat(ANCHOR_DUST_SATS),
@@ -598,10 +600,9 @@ pub fn build_and_sign_taproot_anchor_tx(
         },
         BtcTxOut {
             value: Amount::ZERO,
-            script_pubkey: op_return_spk,
+            script_pubkey: build_anchor_op_return(commitment)?,
         },
     ];
-
     let change_sats = funding.value_sats - required;
     if change_sats >= ANCHOR_DUST_SATS {
         outputs.push(BtcTxOut {
@@ -609,17 +610,76 @@ pub fn build_and_sign_taproot_anchor_tx(
             script_pubkey: change_script,
         });
     }
-
-    let mut tx = BtcTransaction {
+    let tx = BtcTransaction {
         version: transaction::Version::TWO,
         lock_time: absolute::LockTime::ZERO,
         input: vec![funding.to_txin(Sequence::ENABLE_RBF_NO_LOCKTIME)],
         output: outputs,
     };
-
-    let prevouts = [funding.to_prevout()];
-    sign_taproot_key_spend_inputs(&mut tx, &prevouts, signer, signer_merkle_root)?;
     Ok((tx, anchor_spk))
+}
+
+/// Builds the anchor transaction of `commitment` and signs it through the `multi_a` script path
+/// of `policy` (R8, §17.4). `funding` must be an output of the policy's script, and the change
+/// returns to it. `signers` are used in the given order until `threshold` valid signatures are
+/// collected (the caller chooses which signers anchor, §17.15); fewer is an error.
+pub fn build_and_sign_anchor_tx(
+    mode: L1OutputMode,
+    policy: &crate::domain::anchor_recovery::SignerPolicy,
+    signers: &[&TaprootKeypair],
+    funding: &L1FundingUtxo,
+    commitment: &L2AnchorCommitment,
+    fee_sats: u64,
+) -> Result<(BtcTransaction, ScriptBuf), BitcoinL1Error> {
+    let (mut tx, anchor_spk, signatures) =
+        sign_anchor_tx(mode, policy, signers, funding, commitment, fee_sats)?;
+    crate::adapters::threshold_spend::finalize_input(
+        &mut tx,
+        0,
+        &[funding.to_prevout()],
+        policy,
+        &signatures,
+    )?;
+    Ok((tx, anchor_spk))
+}
+
+/// The unsigned anchor transaction and the signatures of every key in `signers` (all must be in
+/// `policy`). [`build_and_sign_anchor_tx`] finalizes it; drills use it to build an anchor with
+/// fewer than `threshold` signatures, which Bitcoin rejects.
+pub fn sign_anchor_tx(
+    mode: L1OutputMode,
+    policy: &crate::domain::anchor_recovery::SignerPolicy,
+    signers: &[&TaprootKeypair],
+    funding: &L1FundingUtxo,
+    commitment: &L2AnchorCommitment,
+    fee_sats: u64,
+) -> Result<
+    (
+        BtcTransaction,
+        ScriptBuf,
+        Vec<crate::adapters::threshold_spend::QuorumSignature>,
+    ),
+    BitcoinL1Error,
+> {
+    let script = policy
+        .script_pubkey()
+        .map_err(|e| BitcoinL1Error::Script(e.to_string()))?;
+    if funding.script_pubkey != script {
+        return Err(BitcoinL1Error::Verification(format!(
+            "the funding output is not locked by the anchor signers' script {policy}"
+        )));
+    }
+    let (tx, anchor_spk) = build_unsigned_anchor_tx(mode, funding, commitment, fee_sats, script)?;
+    let msg =
+        crate::adapters::threshold_spend::leaf_sighash(&tx, 0, &[funding.to_prevout()], policy)?;
+    let secp = Secp256k1::new();
+    let signatures = signers
+        .iter()
+        .map(|kp| {
+            crate::adapters::threshold_spend::sign_leaf(&msg, policy, &kp.to_secp_keypair(&secp)?)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((tx, anchor_spk, signatures))
 }
 
 /// Verifies that `tx` contains both the exact expected commitment output (`P2TR` or `P2MR`) and `OP_RETURN`.
@@ -651,14 +711,13 @@ fn verify_anchor_tx_outputs(
     Ok(())
 }
 
-/// Verifies that `tx` contains both the exact BIP-341 Taproot script-tree output and
-/// `OP_RETURN` commitment output for `(internal_key, commitment)`.
+/// Verifies that `tx` contains both the exact BIP-341 Taproot script-tree output (NUMS
+/// internal key) and the `OP_RETURN` commitment output for `commitment`.
 pub fn verify_taproot_anchor_tx(
     tx: &BtcTransaction,
-    internal_key: XOnlyPublicKey,
     commitment: &L2AnchorCommitment,
 ) -> Result<(), BitcoinL1Error> {
-    let (expected_p2tr, _) = derive_anchor_taproot_output(internal_key, commitment)?;
+    let (expected_p2tr, _) = derive_anchor_taproot_output(commitment)?;
     verify_anchor_tx_outputs(
         tx,
         &expected_p2tr,
@@ -1249,59 +1308,6 @@ pub fn derive_anchor_p2mr_output(
     let merkle_root = TapNodeHash::from_script(&leaf_script, LeafVersion::TapScript);
     let spk = p2mr_script_pubkey(merkle_root)?;
     Ok((spk, merkle_root))
-}
-
-/// Builds and signs an anchor transaction whose Output 0 is a BIP-360 `P2MR` (`OP_2 <32B>`)
-/// commitment to `commitment`, funded by `signer`'s P2TR UTXO.
-pub fn build_and_sign_p2mr_anchor_tx(
-    signer: &TaprootKeypair,
-    funding: &L1FundingUtxo,
-    commitment: &L2AnchorCommitment,
-    fee_sats: u64,
-    change_script: ScriptBuf,
-) -> Result<(BtcTransaction, ScriptBuf), BitcoinL1Error> {
-    let required = ANCHOR_DUST_SATS
-        .checked_add(fee_sats)
-        .ok_or(BitcoinL1Error::Overflow)?;
-    if funding.value_sats < required {
-        return Err(BitcoinL1Error::InsufficientFunds {
-            available: funding.value_sats,
-            needed: required,
-        });
-    }
-
-    let (anchor_spk, _merkle_root) = derive_anchor_p2mr_output(commitment)?;
-    let op_return_spk = build_anchor_op_return(commitment)?;
-
-    let mut outputs = vec![
-        BtcTxOut {
-            value: Amount::from_sat(ANCHOR_DUST_SATS),
-            script_pubkey: anchor_spk.clone(),
-        },
-        BtcTxOut {
-            value: Amount::ZERO,
-            script_pubkey: op_return_spk,
-        },
-    ];
-
-    let change_sats = funding.value_sats - required;
-    if change_sats >= ANCHOR_DUST_SATS {
-        outputs.push(BtcTxOut {
-            value: Amount::from_sat(change_sats),
-            script_pubkey: change_script,
-        });
-    }
-
-    let mut tx = BtcTransaction {
-        version: transaction::Version::TWO,
-        lock_time: absolute::LockTime::ZERO,
-        input: vec![funding.to_txin(Sequence::ENABLE_RBF_NO_LOCKTIME)],
-        output: outputs,
-    };
-
-    let prevouts = [funding.to_prevout()];
-    sign_taproot_key_spend_inputs(&mut tx, &prevouts, signer, None)?;
-    Ok((tx, anchor_spk))
 }
 
 /// Verifies that `tx` contains both the exact BIP-360 P2MR output (`OP_2 <TapLeafHash>`) and `OP_RETURN`.

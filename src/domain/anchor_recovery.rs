@@ -10,10 +10,13 @@
 //!
 //! ```text
 //! vin:        spends an output of the recovery script in force
-//! out 0..n-1: P2TR of each new anchor key (1 <= n <= 3, distinct)
+//! out 0..n-1: P2TR of each new anchor signer policy (1 <= n <= 3, distinct)
 //! out n:      P2TR of the next recovery script (the same one, or a new one)
 //! out k:      OP_RETURN "QRK1" || chain_id (BE) || version || n || revoke_from_l1 (BE u32)
 //! ```
+//!
+//! R8 (§17): anchor keys are m-of-n [`SignerPolicy`] scripts, the same `multi_a` leaf under the
+//! NUMS internal key as the recovery quorum. A single leaked signer key cannot anchor.
 
 use crate::domain::crypto::Hash256;
 use crate::domain::error::DomainError;
@@ -30,10 +33,10 @@ pub const RECOVERY_MAGIC: [u8; 4] = *b"QRK1";
 pub const RECOVERY_VERSION: u8 = 1;
 /// `MAGIC(4) || chain_id(4) || version(1) || n(1) || revoke_from_l1(4)`.
 pub const RECOVERY_OP_RETURN_LEN: usize = 14;
-/// A recovery quorum has at most this many keys.
-pub const MAX_RECOVERY_KEYS: usize = 5;
-/// A recovery names at most this many anchor keys (same bound as the genesis).
-pub const MAX_RECOVERY_NEW_KEYS: usize = crate::domain::anchor::MAX_ANCHOR_KEYS;
+/// An m-of-n quorum (anchor signers or recovery custodians) has at most this many keys.
+pub const MAX_QUORUM_KEYS: usize = 5;
+/// A recovery or an amendment installs at most this many anchor signer policies.
+pub const MAX_ANCHOR_POLICIES: usize = 3;
 /// Default `recovery.max_revoke_l1_blocks` (~4 weeks of Bitcoin blocks).
 pub const DEFAULT_MAX_REVOKE_L1_BLOCKS: u64 = 4_032;
 pub const MIN_MAX_REVOKE_L1_BLOCKS: u64 = 144;
@@ -65,11 +68,135 @@ pub fn p2tr_script(output_key: &OutputKey) -> ScriptBuf {
     ScriptBuf::from_bytes(bytes)
 }
 
-/// Output key of the key-path P2TR of an x-only anchor key (`anchor_key_script`).
-pub fn anchor_output_key(x_only: &[u8; 32]) -> Result<OutputKey, DomainError> {
-    let script = crate::domain::anchor::anchor_key_script(x_only)?;
-    p2tr_output_key(script.as_bytes())
-        .ok_or(DomainError::InvalidGenesis("anchor key script is not P2TR"))
+/// Why a set of keys and a threshold do not form a valid m-of-n quorum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuorumFault {
+    KeyCount,
+    InvalidKey,
+    DuplicateKey,
+    Threshold,
+}
+
+impl QuorumFault {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KeyCount => "must hold 1..=5 keys",
+            Self::InvalidKey => "holds an invalid x-only key",
+            Self::DuplicateKey => "holds a duplicate key",
+            Self::Threshold => "threshold must be within 1..=keys",
+        }
+    }
+}
+
+fn quorum_fault(keys: &[[u8; 32]], threshold: u8) -> Option<QuorumFault> {
+    if keys.is_empty() || keys.len() > MAX_QUORUM_KEYS {
+        return Some(QuorumFault::KeyCount);
+    }
+    for (i, key) in keys.iter().enumerate() {
+        if XOnlyPublicKey::from_slice(key).is_err() {
+            return Some(QuorumFault::InvalidKey);
+        }
+        if keys[..i].contains(key) {
+            return Some(QuorumFault::DuplicateKey);
+        }
+    }
+    if threshold == 0 || usize::from(threshold) > keys.len() {
+        return Some(QuorumFault::Threshold);
+    }
+    None
+}
+
+/// m-of-n anchor signers (R8, §17.3): one `multi_a` leaf under the NUMS internal key, spent
+/// through the script path. An anchor needs `threshold` of the `keys`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct SignerPolicy {
+    /// x-only secp256k1 keys, in script order (1..=5, distinct).
+    pub keys: Vec<[u8; 32]>,
+    /// Signatures needed (1..=keys.len()).
+    pub threshold: u8,
+}
+
+impl SignerPolicy {
+    pub fn new(keys: Vec<[u8; 32]>, threshold: u8) -> Self {
+        Self { keys, threshold }
+    }
+
+    /// `None` when valid, else what is wrong (without a field prefix).
+    pub fn fault(&self) -> Option<QuorumFault> {
+        quorum_fault(&self.keys, self.threshold)
+    }
+
+    /// The single tapscript leaf: `<k1> CHECKSIG <k2> CHECKSIGADD ... <m> NUMEQUAL`.
+    pub fn leaf_script(&self) -> Result<ScriptBuf, DomainError> {
+        multi_a_leaf_script(&self.keys, self.threshold)
+    }
+
+    /// BIP-341 spend info (NUMS internal key, one leaf).
+    pub fn spend_info(&self) -> Result<TaprootSpendInfo, DomainError> {
+        multi_a_spend_info(&self.keys, self.threshold)
+    }
+
+    /// Output key of the policy's P2TR script (what the anchor index authorizes).
+    pub fn output_key(&self) -> Result<OutputKey, DomainError> {
+        Ok(self
+            .spend_info()?
+            .output_key()
+            .to_x_only_public_key()
+            .serialize())
+    }
+
+    /// The P2TR `script_pubkey` an anchor spends and its change returns to.
+    pub fn script_pubkey(&self) -> Result<ScriptBuf, DomainError> {
+        Ok(p2tr_script(&self.output_key()?))
+    }
+
+    /// Whether any key is shared with `other` (anchor signers and recovery custodians must be
+    /// distinct people: one key in both roles joins the hot and the cold quorum).
+    pub fn shares_a_key_with(&self, other: &[[u8; 32]]) -> bool {
+        self.keys.iter().any(|k| other.contains(k))
+    }
+}
+
+/// `<threshold>:<x-only hex>,<x-only hex>,...` (the CLI form).
+impl std::fmt::Display for SignerPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:", self.threshold)?;
+        for (i, k) in self.keys.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            f.write_str(&hex::encode(k))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for SignerPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (m, keys) = s
+            .split_once(':')
+            .ok_or_else(|| format!("signer policy '{s}' must be <threshold>:<key>,<key>,..."))?;
+        let threshold: u8 = m
+            .trim()
+            .parse()
+            .map_err(|e| format!("signer policy '{s}': threshold: {e}"))?;
+        let keys = keys
+            .split(',')
+            .map(|k| {
+                hex::decode(k.trim())
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .ok_or_else(|| format!("signer policy '{s}': '{k}' is not a 32-byte hex key"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let policy = Self { keys, threshold };
+        match policy.fault() {
+            Some(why) => Err(format!("signer policy '{s}' {}", why.as_str())),
+            None => Ok(policy),
+        }
+    }
 }
 
 /// Cold m-of-n quorum that may replace the anchor keys (genesis `anchoring.recovery`).
@@ -85,27 +212,13 @@ pub struct RecoveryParams {
 
 impl RecoveryParams {
     pub fn validate(&self) -> Result<(), DomainError> {
-        if self.keys.is_empty() || self.keys.len() > MAX_RECOVERY_KEYS {
-            return Err(DomainError::InvalidGenesis(
-                "anchoring.recovery.keys must hold 1..=5 keys",
-            ));
-        }
-        for (i, key) in self.keys.iter().enumerate() {
-            if XOnlyPublicKey::from_slice(key).is_err() {
-                return Err(DomainError::InvalidGenesis(
-                    "anchoring.recovery.keys holds an invalid x-only key",
-                ));
-            }
-            if self.keys[..i].contains(key) {
-                return Err(DomainError::InvalidGenesis(
-                    "anchoring.recovery.keys holds a duplicate key",
-                ));
-            }
-        }
-        if self.threshold == 0 || usize::from(self.threshold) > self.keys.len() {
-            return Err(DomainError::InvalidGenesis(
-                "anchoring.recovery.threshold must be within 1..=keys",
-            ));
+        if let Some(why) = quorum_fault(&self.keys, self.threshold) {
+            return Err(DomainError::InvalidGenesis(match why {
+                QuorumFault::KeyCount => "anchoring.recovery.keys must hold 1..=5 keys",
+                QuorumFault::InvalidKey => "anchoring.recovery.keys holds an invalid x-only key",
+                QuorumFault::DuplicateKey => "anchoring.recovery.keys holds a duplicate key",
+                QuorumFault::Threshold => "anchoring.recovery.threshold must be within 1..=keys",
+            }));
         }
         if !(MIN_MAX_REVOKE_L1_BLOCKS..=MAX_MAX_REVOKE_L1_BLOCKS)
             .contains(&self.max_revoke_l1_blocks)
@@ -117,37 +230,38 @@ impl RecoveryParams {
         Ok(())
     }
 
+    /// The quorum as a policy (same script shape as the anchor signers).
+    pub fn policy(&self) -> SignerPolicy {
+        SignerPolicy::new(self.keys.clone(), self.threshold)
+    }
+
     /// The single tapscript leaf: `<k1> CHECKSIG <k2> CHECKSIGADD ... <m> NUMEQUAL`.
     pub fn leaf_script(&self) -> Result<ScriptBuf, DomainError> {
-        recovery_leaf_script(&self.keys, self.threshold)
+        multi_a_leaf_script(&self.keys, self.threshold)
     }
 
     /// BIP-341 spend info (NUMS internal key, one leaf).
     pub fn spend_info(&self) -> Result<TaprootSpendInfo, DomainError> {
-        recovery_spend_info(&self.keys, self.threshold)
+        multi_a_spend_info(&self.keys, self.threshold)
     }
 
     /// Output key of the recovery script.
     pub fn output_key(&self) -> Result<OutputKey, DomainError> {
-        Ok(self
-            .spend_info()?
-            .output_key()
-            .to_x_only_public_key()
-            .serialize())
+        self.policy().output_key()
     }
 }
 
-/// `multi_a` leaf of an m-of-n recovery quorum (also used for the next quorum of a recovery).
-pub fn recovery_leaf_script(keys: &[[u8; 32]], threshold: u8) -> Result<ScriptBuf, DomainError> {
+/// `multi_a` leaf of an m-of-n quorum: anchor signers and recovery custodians alike.
+pub fn multi_a_leaf_script(keys: &[[u8; 32]], threshold: u8) -> Result<ScriptBuf, DomainError> {
     if keys.is_empty() || threshold == 0 || usize::from(threshold) > keys.len() {
         return Err(DomainError::InvalidGenesis(
-            "recovery quorum needs 1 <= threshold <= keys",
+            "an m-of-n quorum needs 1 <= threshold <= keys",
         ));
     }
     let mut builder = bitcoin::blockdata::script::Builder::new();
     for (i, key) in keys.iter().enumerate() {
         let xonly = XOnlyPublicKey::from_slice(key)
-            .map_err(|_| DomainError::InvalidGenesis("recovery key is not a valid x-only key"))?;
+            .map_err(|_| DomainError::InvalidGenesis("quorum key is not a valid x-only key"))?;
         builder = builder.push_x_only_key(&xonly).push_opcode(if i == 0 {
             OP_CHECKSIG
         } else {
@@ -160,18 +274,18 @@ pub fn recovery_leaf_script(keys: &[[u8; 32]], threshold: u8) -> Result<ScriptBu
         .into_script())
 }
 
-/// Spend info of an m-of-n recovery quorum.
-pub fn recovery_spend_info(
+/// Spend info of an m-of-n quorum: NUMS internal key (no key path), one `multi_a` leaf.
+pub fn multi_a_spend_info(
     keys: &[[u8; 32]],
     threshold: u8,
 ) -> Result<TaprootSpendInfo, DomainError> {
     let nums = XOnlyPublicKey::from_slice(&NUMS_INTERNAL_KEY)
         .map_err(|_| DomainError::InvalidGenesis("invalid NUMS point"))?;
     TaprootBuilder::new()
-        .add_leaf(0, recovery_leaf_script(keys, threshold)?)
-        .map_err(|_| DomainError::InvalidGenesis("cannot build the recovery leaf"))?
+        .add_leaf(0, multi_a_leaf_script(keys, threshold)?)
+        .map_err(|_| DomainError::InvalidGenesis("cannot build the quorum leaf"))?
         .finalize(&Secp256k1::verification_only(), nums)
-        .map_err(|_| DomainError::InvalidGenesis("incomplete recovery taproot tree"))
+        .map_err(|_| DomainError::InvalidGenesis("incomplete quorum taproot tree"))
 }
 
 /// A recovery transaction read from Bitcoin (structurally valid; whether it applies depends on
@@ -249,7 +363,7 @@ pub fn parse_recovery_tx(
     }
     let n = usize::from(data[9]);
     let revoke_from_l1 = u64::from(u32::from_be_bytes(data[10..14].try_into().ok()?));
-    if n == 0 || n > MAX_RECOVERY_NEW_KEYS || output_scripts.len() <= n {
+    if n == 0 || n > MAX_ANCHOR_POLICIES || output_scripts.len() <= n {
         return None;
     }
     let mut new_anchor_keys = Vec::with_capacity(n);
@@ -282,14 +396,14 @@ pub fn parse_recovery_tx(
 /// - recovery transactions mined in `[X, Y]` are void (a stolen quorum may have installed the
 ///   attacker's keys there);
 /// - every anchor key set stops authorizing at X, and nothing counts in `[X, Y]`;
-/// - `keys` authorize from `Y + 1`;
+/// - the `signers` policies authorize from `Y + 1`;
 /// - `recovery` becomes the recovery script in force: later recoveries must spend it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AnchoringAmendment {
     pub from_l1_height: u64,
     pub revoke_from_l1: u64,
-    /// x-only anchor keys installed (1..=3, distinct).
-    pub keys: Vec<[u8; 32]>,
+    /// Anchor signer policies installed (1..=3, distinct scripts).
+    pub signers: Vec<SignerPolicy>,
     pub recovery: RecoveryParams,
     /// Informational; not part of [`AnchoringAmendment::hash`].
     #[serde(default)]
@@ -298,20 +412,28 @@ pub struct AnchoringAmendment {
 
 impl AnchoringAmendment {
     pub fn validate(&self) -> Result<(), DomainError> {
-        if self.keys.is_empty() || self.keys.len() > MAX_RECOVERY_NEW_KEYS {
+        if self.signers.is_empty() || self.signers.len() > MAX_ANCHOR_POLICIES {
             return Err(DomainError::InvalidAnchoringAmendment(
-                "keys must hold 1..=3 anchor keys",
+                "signers must hold 1..=3 anchor signer policies",
             ));
         }
-        for (i, key) in self.keys.iter().enumerate() {
-            if XOnlyPublicKey::from_slice(key).is_err() {
+        for (i, policy) in self.signers.iter().enumerate() {
+            if let Some(why) = policy.fault() {
+                return Err(DomainError::InvalidAnchoringAmendment(match why {
+                    QuorumFault::KeyCount => "a signer policy must hold 1..=5 keys",
+                    QuorumFault::InvalidKey => "a signer policy holds an invalid x-only key",
+                    QuorumFault::DuplicateKey => "a signer policy holds a duplicate key",
+                    QuorumFault::Threshold => "a signer policy threshold must be within 1..=keys",
+                }));
+            }
+            if self.signers[..i].contains(policy) {
                 return Err(DomainError::InvalidAnchoringAmendment(
-                    "keys holds an invalid x-only key",
+                    "signers holds a duplicate policy",
                 ));
             }
-            if self.keys[..i].contains(key) {
+            if policy.shares_a_key_with(&self.recovery.keys) {
                 return Err(DomainError::InvalidAnchoringAmendment(
-                    "keys holds a duplicate key",
+                    "a key cannot be both an anchor signer and a recovery key",
                 ));
             }
         }
@@ -332,12 +454,17 @@ impl AnchoringAmendment {
     /// Identity of the amendment (everything but `reason`): operators compare it to check they
     /// run the same release.
     pub fn hash(&self) -> Hash256 {
-        let mut m = Vec::with_capacity(32 + 33 * (self.keys.len() + self.recovery.keys.len()));
+        let signer_keys: usize = self.signers.iter().map(|p| p.keys.len()).sum();
+        let mut m = Vec::with_capacity(32 + 33 * (signer_keys + self.recovery.keys.len()));
         m.extend_from_slice(&self.from_l1_height.to_be_bytes());
         m.extend_from_slice(&self.revoke_from_l1.to_be_bytes());
-        m.push(self.keys.len() as u8);
-        for k in &self.keys {
-            m.extend_from_slice(k);
+        m.push(self.signers.len() as u8);
+        for p in &self.signers {
+            m.push(p.keys.len() as u8);
+            for k in &p.keys {
+                m.extend_from_slice(k);
+            }
+            m.push(p.threshold);
         }
         m.push(self.recovery.keys.len() as u8);
         for k in &self.recovery.keys {
@@ -380,9 +507,9 @@ impl AppliedAmendment {
             from_l1_height: a.from_l1_height,
             revoke_from_l1: a.revoke_from_l1,
             keys: a
-                .keys
+                .signers
                 .iter()
-                .map(anchor_output_key)
+                .map(SignerPolicy::output_key)
                 .collect::<Result<_, _>>()?,
             recovery_key: a.recovery.output_key()?,
             max_revoke_l1_blocks: a.recovery.max_revoke_l1_blocks,
@@ -432,7 +559,7 @@ pub struct KeyEpochs {
     recovery_keys: Vec<OutputKey>,
     applied: Vec<RecoveryRecord>,
     max_revoke_l1_blocks: u64,
-    /// `None`: every signer counts (networks without `anchoring.keys`, pre-filtered sources).
+    /// `None`: every signer counts (networks without `anchoring.signers`, pre-filtered sources).
     rules: Option<EpochRules>,
 }
 
@@ -466,24 +593,20 @@ impl KeyEpochs {
         params: &crate::domain::anchor::AnchoringParams,
         amendments: &[AnchoringAmendment],
     ) -> Result<Self, DomainError> {
-        if !params.enforced() {
+        let Some(signers) = &params.signers else {
             if !amendments.is_empty() {
                 return Err(DomainError::InvalidAnchoringAmendment(
-                    "a network without anchoring.keys takes no amendment",
+                    "a network without anchoring.signers takes no amendment",
                 ));
             }
             return Ok(Self::unrestricted());
-        }
+        };
         validate_amendments(amendments)?;
         let recovery = params.recovery.as_ref().ok_or(DomainError::InvalidGenesis(
-            "anchoring.recovery is required with anchoring.keys",
+            "anchoring.recovery is required with anchoring.signers",
         ))?;
         let rules = EpochRules {
-            genesis_keys: params
-                .keys
-                .iter()
-                .map(anchor_output_key)
-                .collect::<Result<Vec<_>, _>>()?,
+            genesis_keys: vec![signers.output_key()?],
             genesis_recovery_key: recovery.output_key()?,
             genesis_max_revoke: recovery.max_revoke_l1_blocks,
             amendments: amendments
@@ -652,9 +775,16 @@ mod tests {
         crate::domain::vault::x_only_public_key(&[seed; 32]).unwrap()
     }
 
+    /// Output key of the 1-of-1 signer policy of `seed`.
+    fn signer(seed: u8) -> OutputKey {
+        SignerPolicy::new(vec![xonly(seed)], 1)
+            .output_key()
+            .unwrap()
+    }
+
     fn params() -> AnchoringParams {
         AnchoringParams {
-            keys: vec![xonly(1)],
+            signers: Some(SignerPolicy::new(vec![xonly(1)], 1)),
             max_gap_blocks: 4096,
             recovery: Some(RecoveryParams {
                 keys: vec![xonly(10), xonly(11), xonly(12)],
@@ -714,7 +844,7 @@ mod tests {
 
     #[test]
     fn parses_only_well_formed_recoveries_of_this_chain() {
-        let k = |s: u8| anchor_output_key(&xonly(s)).unwrap();
+        let k = signer;
         let p2tr = |s: u8| p2tr_script(&k(s)).into_bytes();
         let op = |payload: &[u8]| {
             let mut v = vec![0x6a, payload.len() as u8];
@@ -784,7 +914,7 @@ mod tests {
     #[test]
     fn epochs_follow_the_recovery_chain_with_a_hard_cut() {
         let p = params();
-        let a = anchor_output_key(&xonly(1)).unwrap();
+        let a = signer(1);
         let (b, c) = ([0xbb; 32], [0xcc; 32]);
         let r0 = p.recovery.as_ref().unwrap().output_key().unwrap();
         let r1 = [0x11; 32];
@@ -865,7 +995,7 @@ mod tests {
         AnchoringAmendment {
             from_l1_height: y,
             revoke_from_l1: x,
-            keys: vec![xonly(key)],
+            signers: vec![SignerPolicy::new(vec![xonly(key)], 1)],
             recovery: RecoveryParams {
                 keys: vec![xonly(rec_seed), xonly(rec_seed + 1)],
                 threshold: 2,
@@ -878,8 +1008,8 @@ mod tests {
     #[test]
     fn amendment_voids_recoveries_in_its_window_and_replaces_the_quorum() {
         let p = params();
-        let a = anchor_output_key(&xonly(1)).unwrap();
-        let d = anchor_output_key(&xonly(40)).unwrap();
+        let a = signer(1);
+        let d = signer(40);
         let (b, c, e) = ([0xbb; 32], [0xcc; 32], [0xee; 32]);
         let r0 = p.recovery.as_ref().unwrap().output_key().unwrap();
         let am = amendment(300, 150, 40, 50);
@@ -945,9 +1075,9 @@ mod tests {
     #[test]
     fn a_later_amendment_can_revoke_back_into_an_earlier_one() {
         let p = params();
-        let a = anchor_output_key(&xonly(1)).unwrap();
-        let d = anchor_output_key(&xonly(40)).unwrap();
-        let f = anchor_output_key(&xonly(41)).unwrap();
+        let a = signer(1);
+        let d = signer(40);
+        let f = signer(41);
         let first = amendment(300, 150, 40, 50);
         let second = amendment(600, 120, 41, 60);
         let e = KeyEpochs::from_rules(&p, &[first.clone(), second.clone()]).unwrap();
@@ -981,14 +1111,28 @@ mod tests {
         bad.revoke_from_l1 = 301;
         assert!(bad.validate().is_err(), "X > Y");
         let mut bad = ok.clone();
-        bad.keys = vec![];
-        assert!(bad.validate().is_err(), "no key");
+        bad.signers = vec![];
+        assert!(bad.validate().is_err(), "no policy");
         let mut bad = ok.clone();
-        bad.keys = vec![xonly(40), xonly(40)];
+        bad.signers = vec![SignerPolicy::new(vec![xonly(40), xonly(40)], 1)];
         assert!(bad.validate().is_err(), "duplicate key");
         let mut bad = ok.clone();
-        bad.keys = vec![[0u8; 32]];
+        bad.signers = vec![SignerPolicy::new(vec![[0u8; 32]], 1)];
         assert!(bad.validate().is_err(), "invalid key");
+        let mut bad = ok.clone();
+        bad.signers = vec![SignerPolicy::new(vec![xonly(40)], 2)];
+        assert!(bad.validate().is_err(), "2 of 1");
+        let mut bad = ok.clone();
+        bad.signers.push(bad.signers[0].clone());
+        assert!(bad.validate().is_err(), "duplicate policy");
+        let mut bad = ok.clone();
+        bad.signers = (40..44)
+            .map(|k| SignerPolicy::new(vec![xonly(k)], 1))
+            .collect();
+        assert!(bad.validate().is_err(), "4 policies");
+        let mut bad = ok.clone();
+        bad.signers = vec![SignerPolicy::new(vec![xonly(40), xonly(50)], 1)];
+        assert!(bad.validate().is_err(), "signer key is also a recovery key");
         let mut bad = ok.clone();
         bad.recovery.threshold = 3;
         assert!(bad.validate().is_err(), "bad quorum");
@@ -1017,5 +1161,14 @@ mod tests {
         let mut moved = ok.clone();
         moved.from_l1_height = 301;
         assert_ne!(moved.hash(), ok.hash());
+        let mut threshold = ok.clone();
+        threshold.signers = vec![SignerPolicy::new(vec![xonly(40), xonly(41)], 1)];
+        let mut threshold2 = threshold.clone();
+        threshold2.signers[0].threshold = 2;
+        assert_ne!(
+            threshold.hash(),
+            threshold2.hash(),
+            "the threshold is hashed"
+        );
     }
 }

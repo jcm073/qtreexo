@@ -10,16 +10,19 @@ use bitcoin::{
     Amount, BlockHash, Sequence, Transaction as BtcTransaction, TxOut as BtcTxOut, Txid,
     locktime::absolute, transaction,
 };
+use blockchain::adapters::bitcoin_taproot::L1OutputMode;
 use blockchain::adapters::bitcoin_taproot::{
     ANCHOR_DUST_SATS, BitcoinNetwork, L1FundingUtxo, TaprootKeypair, TaprootVault,
-    build_and_sign_cooperative_pegout_tx, build_and_sign_forced_exit_tx,
-    build_and_sign_taproot_anchor_tx, build_pegin_op_return_script, parse_bitcoin_address_script,
-    verify_taproot_anchor_tx, verify_taproot_forced_exit_spend, verify_taproot_key_spend,
+    build_and_sign_anchor_tx, build_and_sign_cooperative_pegout_tx, build_and_sign_forced_exit_tx,
+    build_pegin_op_return_script, parse_bitcoin_address_script, verify_taproot_anchor_tx,
+    verify_taproot_forced_exit_spend, verify_taproot_key_spend,
 };
 use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, spawn_node_actor};
 use blockchain::adapters::peer_identity::Libp2pPeerVerifier;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
+use blockchain::adapters::threshold_spend::verify_input as verify_threshold_spend;
+use blockchain::domain::anchor::SignerPolicy;
 use blockchain::domain::crypto::{MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::error::DomainError;
 use blockchain::domain::l1::{L1AnchorRecord, L2AnchorCommitment, PegOutBurnProof, PegOutReceipt};
@@ -551,30 +554,69 @@ fn taproot_anchor_cooperative_pegout_and_forced_exit_bip340_crypto() {
         pegout_merkle_root: [0xcc; 32],
         zk_anchor: None,
     };
+    // R8: the anchor spends a 2-of-3 signer policy through its multi_a script path.
+    let signer_kps: Vec<TaprootKeypair> = (0..3)
+        .map(|_| TaprootKeypair::generate().expect("signer kp"))
+        .collect();
+    let signers = SignerPolicy::new(
+        signer_kps
+            .iter()
+            .map(|k| k.x_only_public_key().unwrap().serialize())
+            .collect(),
+        2,
+    );
     let anchor_funding = L1FundingUtxo {
         txid: Txid::from_byte_array([0x12; 32]),
         vout: 0,
         value_sats: 20_000,
-        script_pubkey: fed_kp.p2tr_script_pubkey().expect("spk"),
+        script_pubkey: signers.script_pubkey().expect("spk"),
     };
-    let (anchor_tx, _anchor_spk) = build_and_sign_taproot_anchor_tx(
-        &fed_kp,
-        None,
+    let (anchor_tx, _anchor_spk) = build_and_sign_anchor_tx(
+        L1OutputMode::TaprootP2tr,
+        &signers,
+        &[&signer_kps[2], &signer_kps[0]],
         &anchor_funding,
         &commitment,
         1_000,
-        anchor_funding.script_pubkey.clone(),
     )
     .expect("build anchor tx");
+    assert!(
+        build_and_sign_anchor_tx(
+            L1OutputMode::TaprootP2tr,
+            &signers,
+            &[&signer_kps[1]],
+            &anchor_funding,
+            &commitment,
+            1_000,
+        )
+        .is_err(),
+        "one signer key alone cannot anchor"
+    );
+    assert!(
+        build_and_sign_anchor_tx(
+            L1OutputMode::TaprootP2tr,
+            &signers,
+            &[&signer_kps[0], &fed_kp],
+            &anchor_funding,
+            &commitment,
+            1_000,
+        )
+        .is_err(),
+        "a key outside the policy does not sign"
+    );
 
-    let fed_xonly = fed_kp.x_only_public_key().expect("fed xonly");
-    verify_taproot_anchor_tx(&anchor_tx, fed_xonly, &commitment).expect("verify anchor outputs");
-    verify_taproot_key_spend(&anchor_tx, 0, &[anchor_funding.to_prevout()])
-        .expect("verify anchor key-path schnorr");
+    verify_taproot_anchor_tx(&anchor_tx, &commitment).expect("verify anchor outputs");
+    verify_threshold_spend(&anchor_tx, 0, &[anchor_funding.to_prevout()], &signers)
+        .expect("verify anchor multi_a script path");
+    assert_eq!(
+        anchor_tx.output[2].script_pubkey, anchor_funding.script_pubkey,
+        "the change returns to the signers' script"
+    );
 
     let mut wrong_commitment = commitment;
     wrong_commitment.utreexo_root_hash[0] ^= 0x01;
-    assert!(verify_taproot_anchor_tx(&anchor_tx, fed_xonly, &wrong_commitment).is_err());
+    assert!(verify_taproot_anchor_tx(&anchor_tx, &wrong_commitment).is_err());
+    let fed_xonly = fed_kp.x_only_public_key().expect("fed xonly");
 
     // 2. TaprootVault (key-path federated + CSV script-path recovery).
     let rec_xonly = recovery_kp.x_only_public_key().expect("rec xonly");
@@ -723,9 +765,14 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
     );
 
     let anchor_kp = TaprootKeypair::generate().expect("anchor kp");
-    let anchor_addr = anchor_kp
-        .p2tr_address(BitcoinNetwork::Signet)
-        .expect("anchor addr");
+    // No anchoring rules on this network: the Bridge's key alone is the policy (1 of 1).
+    let anchor_policy =
+        SignerPolicy::new(vec![anchor_kp.x_only_public_key().unwrap().serialize()], 1);
+    let anchor_addr = bitcoin::Address::from_script(
+        &anchor_policy.script_pubkey().unwrap(),
+        bitcoin::Network::Signet,
+    )
+    .expect("anchor addr");
 
     // Construct real bitcoin::Transaction for the Peg-In deposit (vault output + QPI1 OP_RETURN).
     let op_return_spk =
@@ -907,18 +954,14 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
         anchor_rec.bitcoin_txid_display
     );
 
-    verify_taproot_anchor_tx(
-        &btc_anchor_tx,
-        anchor_kp.x_only_public_key().expect("anchor xonly"),
-        &anchor_rec.commitment,
-    )
-    .expect("verify broadcasted taproot anchor outputs");
+    verify_taproot_anchor_tx(&btc_anchor_tx, &anchor_rec.commitment)
+        .expect("verify broadcasted taproot anchor outputs");
     let anchor_prevout = BtcTxOut {
         value: Amount::from_sat(50_000),
-        script_pubkey: anchor_kp.p2tr_script_pubkey().expect("anchor spk"),
+        script_pubkey: anchor_policy.script_pubkey().expect("anchor spk"),
     };
-    verify_taproot_key_spend(&btc_anchor_tx, 0, &[anchor_prevout])
-        .expect("verify broadcasted anchor key-path schnorr");
+    verify_threshold_spend(&btc_anchor_tx, 0, &[anchor_prevout], &anchor_policy)
+        .expect("verify broadcasted anchor script path");
 
     let (status, anchors_list_body) =
         http_request(rpc.local_addr, "GET", "/l1/anchors", None).await;

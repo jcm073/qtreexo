@@ -15,9 +15,8 @@ use blockchain::adapters::node_actor::{NodeConfig, NodeError, NodeHandle, spawn_
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::anchor::{
     AnchorIndex, AnchorRecord, AnchorSource, AnchoringAmendment, AnchoringParams, RecoveryParams,
-    anchor_key_script, verify_anchor_target,
+    SignerPolicy, verify_anchor_target,
 };
-use blockchain::domain::anchor_recovery::anchor_output_key;
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::error::DomainError;
 use blockchain::domain::genesis::Genesis;
@@ -85,7 +84,10 @@ fn net(anchored: bool) -> Net {
         vault_rotation: Default::default(),
         anchoring: if anchored {
             AnchoringParams {
-                keys: vec![anchor_key.x_only_public_key().unwrap().serialize()],
+                signers: Some(SignerPolicy::new(
+                    vec![anchor_key.x_only_public_key().unwrap().serialize()],
+                    1,
+                )),
                 max_gap_blocks: 64,
                 recovery: Some(RecoveryParams {
                     keys: vec![
@@ -167,14 +169,21 @@ fn anchor_keypair() -> TaprootKeypair {
     TaprootKeypair::from_bytes(&[0x11; 32]).unwrap()
 }
 
+/// The genesis anchor signers: the anchor key alone, 1 of 1.
+fn anchor_policy() -> SignerPolicy {
+    SignerPolicy::new(
+        vec![anchor_keypair().x_only_public_key().unwrap().serialize()],
+        1,
+    )
+}
+
 fn anchor(pkg: &BlockPackage, l1_height: u64, txid: u8) -> AnchorRecord {
     AnchorRecord {
         l2_height: pkg.block.header.height,
         l2_block_hash: pkg.block.hash(),
         l1_height,
         l1_txid: [txid; 32],
-        signer: anchor_output_key(&anchor_keypair().x_only_public_key().unwrap().serialize())
-            .unwrap(),
+        signer: anchor_policy().output_key().unwrap(),
     }
 }
 
@@ -501,11 +510,19 @@ async fn rest_answers_202_until_the_anchor_matures() {
     assert_eq!(status, 200, "{body}");
     let anchoring: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(anchoring["enforced"], true);
-    let signer =
-        anchor_output_key(&anchor_keypair().x_only_public_key().unwrap().serialize()).unwrap();
+    let signer = anchor_policy().output_key().unwrap();
     assert_eq!(
         anchoring["anchor_keys"],
         serde_json::json!([hex::encode(signer)])
+    );
+    // The genesis names the policy behind the script in force (R8).
+    assert_eq!(
+        anchoring["signers"],
+        serde_json::json!([{
+            "output_key": hex::encode(signer),
+            "threshold": 1,
+            "keys": [hex::encode(anchor_policy().keys[0])],
+        }])
     );
     assert_eq!(anchoring["max_revoke_l1_blocks"], 144);
     assert!(anchoring["recovery_key"].is_string());
@@ -605,7 +622,14 @@ async fn cli_verifies_the_anchor_link_via_esplora_or_checkpoint() {
     .unwrap();
 
     // Mock Esplora: the anchor key's history holds the honest anchor of height 4.
-    let key_spk = anchor_key_script(&n.genesis.anchoring.keys[0]).unwrap();
+    let key_spk = n
+        .genesis
+        .anchoring
+        .signers
+        .as_ref()
+        .unwrap()
+        .script_pubkey()
+        .unwrap();
     let honest = anchor_tx(&key_spk, 0x44, 4, pkgs[3].block.hash(), 900);
     let state = Arc::new(Mutex::new(Mock {
         tip: 1000,
@@ -705,14 +729,19 @@ async fn cli_verifies_the_anchor_link_via_esplora_or_checkpoint() {
         .x_only_public_key()
         .unwrap()
         .serialize();
+    let e_key = TaprootKeypair::from_bytes(&[0x0e; 32])
+        .unwrap()
+        .x_only_public_key()
+        .unwrap()
+        .serialize();
     let release = ReleaseFile {
         checkpoints: BTreeMap::from([(1, pkgs[0].block.hash())]),
         amendments: vec![AnchoringAmendment {
             from_l1_height: 950,
             revoke_from_l1: 850,
-            keys: vec![d_key],
+            signers: vec![SignerPolicy::new(vec![d_key], 1)],
             recovery: RecoveryParams {
-                keys: vec![d_key],
+                keys: vec![e_key],
                 threshold: 1,
                 max_revoke_l1_blocks: 144,
             },
@@ -738,7 +767,7 @@ async fn cli_verifies_the_anchor_link_via_esplora_or_checkpoint() {
     assert!(!out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("INVALID"), "{}", text(&out));
 
-    let d_spk = anchor_key_script(&d_key).unwrap();
+    let d_spk = SignerPolicy::new(vec![d_key], 1).script_pubkey().unwrap();
     state.lock().unwrap().confirmed = vec![
         honest,
         anchor_tx(&d_spk, 0x46, 4, pkgs[3].block.hash(), 960),
@@ -834,7 +863,14 @@ async fn cli_exports_checkpoints_confirmed_by_bitcoin_and_the_node_then_amends_t
     let rpc_url = format!("http://{}", rpc.local_addr);
 
     // Bitcoin anchors heights 2, 3 and 4; the anchor of 5 is still immature.
-    let key_spk = anchor_key_script(&n.genesis.anchoring.keys[0]).unwrap();
+    let key_spk = n
+        .genesis
+        .anchoring
+        .signers
+        .as_ref()
+        .unwrap()
+        .script_pubkey()
+        .unwrap();
     let a = |txid: u8, h: usize, l1: u32| {
         anchor_tx(&key_spk, txid, h as u64, pkgs[h - 1].block.hash(), l1)
     };
@@ -948,6 +984,13 @@ async fn cli_exports_checkpoints_confirmed_by_bitcoin_and_the_node_then_amends_t
             .unwrap()
             .serialize(),
     );
+    let e_key = hex::encode(
+        TaprootKeypair::from_bytes(&[0x0e; 32])
+            .unwrap()
+            .x_only_public_key()
+            .unwrap()
+            .serialize(),
+    );
     let amend = |file: &std::path::Path, x: &str, y: &str| -> Vec<String> {
         [
             "checkpoints",
@@ -960,10 +1003,10 @@ async fn cli_exports_checkpoints_confirmed_by_bitcoin_and_the_node_then_amends_t
             y,
             "--revoke-from-l1",
             x,
-            "--anchor-key",
-            &d_key,
+            "--anchor-signers",
+            &format!("1:{d_key}"),
             "--recovery-key",
-            &d_key,
+            &e_key,
             "--recovery-threshold",
             "1",
             "--max-revoke-l1-blocks",

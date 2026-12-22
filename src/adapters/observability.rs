@@ -328,13 +328,13 @@ impl QtreexoMetrics {
             l1_anchor_recoveries_total: meter
                 .u64_counter("qtreexo.l1.anchor.recoveries")
                 .with_description(
-                    "Bitcoin recovery transactions that replaced the anchor keys (R7)",
+                    "Bitcoin recovery transactions that replaced the anchor signers (R7)",
                 )
                 .build(),
             l1_anchor_ahead_of_tip: meter
                 .u64_gauge("qtreexo.l1.anchor.ahead_of_tip")
                 .with_description(
-                    "Quarantined anchors above the tip: an anchor key was misused (R7)",
+                    "Quarantined anchors above the tip: anchor signer keys were misused (R7)",
                 )
                 .build(),
             l1_anchors_indexed: meter

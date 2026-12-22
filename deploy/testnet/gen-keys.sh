@@ -117,11 +117,16 @@ echo "bridge:      peer_id=$bridge_peer_id"
 # The Peg-In vault is a descriptor (internal key + Forced Exit recovery key); a second one
 # is generated for `smoke-l1.sh --vault-rotate` (on-chain vault replacement).
 json_field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" <<<"$2"; }
+# R8: the genesis anchor signers A are a 2-of-3 policy (A1, A2, A3, multi_a script path); the
+# Bridge holds all three and draws two per anchor. One key alone cannot anchor.
 anchor="$(run l1-keygen --btc-network regtest)"
-# R7: two spare anchor keys (B, C) the recovery quorum can install, and a 2-of-3 quorum.
+signer2="$(run l1-keygen --btc-network regtest)"
+signer3="$(run l1-keygen --btc-network regtest)"
+# R7: two spare anchor policies (B, C: 1 of 1, so the drills model "m keys leaked") the
+# recovery quorum can install, and a 2-of-3 quorum.
 anchor2="$(run l1-keygen --btc-network regtest)"
 anchor3="$(run l1-keygen --btc-network regtest)"
-# R7b: anchor key D and a new recovery quorum, installed by a release amendment (hard fork)
+# R7b: anchor policy D (1 of 1) and a new recovery quorum, installed by a release amendment (hard fork)
 # when the recovery quorum itself is lost (`smoke-l1.sh --anchor-amendment`).
 anchor4="$(run l1-keygen --btc-network regtest)"
 rec4="$(run l1-keygen --btc-network regtest)"
@@ -133,7 +138,7 @@ v1i="$(run l1-keygen --btc-network regtest)"
 v1r="$(run l1-keygen --btc-network regtest)"
 v2i="$(run l1-keygen --btc-network regtest)"
 v2r="$(run l1-keygen --btc-network regtest)"
-for k in "$anchor" "$anchor2" "$anchor3" "$anchor4" "$rec4" "$rec5" "$rec1" "$rec2" "$rec3" "$v1i" "$v1r" "$v2i" "$v2r"; do
+for k in "$anchor" "$signer2" "$signer3" "$anchor2" "$anchor3" "$anchor4" "$rec4" "$rec5" "$rec1" "$rec2" "$rec3" "$v1i" "$v1r" "$v2i" "$v2r"; do
   for f in secret_key_hex x_only_pubkey_hex p2tr_address; do
     if [[ -z "$(json_field "$f" "$k")" ]]; then
       echo "error: could not parse l1-keygen output ($f)" >&2
@@ -141,19 +146,44 @@ for k in "$anchor" "$anchor2" "$anchor3" "$anchor4" "$rec4" "$rec5" "$rec1" "$re
     fi
   done
 done
+# Address of an anchor signer policy (`<threshold>:<x-only>,...`, NUMS + multi_a leaf);
+# l1-miner cross-checks each one against Bitcoin Core's `tr(NUMS,multi_a(...))` descriptor.
+policy_address() { # <policy> <variable>
+  local a
+  a="$(run anchoring address --policy "$1" --btc-network regtest)"
+  if [[ ! "$a" =~ ^bcrt1p[a-z0-9]+$ ]]; then
+    echo "error: could not derive the address of policy $1" >&2
+    exit 1
+  fi
+  printf -v "$2" '%s' "$a"
+}
+x() { json_field x_only_pubkey_hex "$1"; }
+signers_policy="2:$(x "$anchor"),$(x "$signer2"),$(x "$signer3")"
+policy_address "$signers_policy" signers_address
+policy_address "1:$(x "$anchor2")" anchor2_address
+policy_address "1:$(x "$anchor3")" anchor3_address
+policy_address "1:$(x "$anchor4")" anchor4_address
 {
   echo "L1_ANCHOR_SK=$(json_field secret_key_hex "$anchor")"
-  echo "L1_ANCHOR_XONLY=$(json_field x_only_pubkey_hex "$anchor")"
-  echo "L1_ANCHOR_ADDRESS=$(json_field p2tr_address "$anchor")"
+  echo "L1_ANCHOR_XONLY=$(x "$anchor")"
+  echo "L1_SIGNER2_SK=$(json_field secret_key_hex "$signer2")"
+  echo "L1_SIGNER2_XONLY=$(x "$signer2")"
+  echo "L1_SIGNER3_SK=$(json_field secret_key_hex "$signer3")"
+  echo "L1_SIGNER3_XONLY=$(x "$signer3")"
+  echo "L1_ANCHOR_POLICY=$signers_policy"
+  echo "L1_ANCHOR_ADDRESS=$signers_address"
   echo "L1_ANCHOR2_SK=$(json_field secret_key_hex "$anchor2")"
-  echo "L1_ANCHOR2_XONLY=$(json_field x_only_pubkey_hex "$anchor2")"
-  echo "L1_ANCHOR2_ADDRESS=$(json_field p2tr_address "$anchor2")"
+  echo "L1_ANCHOR2_XONLY=$(x "$anchor2")"
+  echo "L1_ANCHOR2_POLICY=1:$(x "$anchor2")"
+  echo "L1_ANCHOR2_ADDRESS=$anchor2_address"
   echo "L1_ANCHOR3_SK=$(json_field secret_key_hex "$anchor3")"
-  echo "L1_ANCHOR3_XONLY=$(json_field x_only_pubkey_hex "$anchor3")"
-  echo "L1_ANCHOR3_ADDRESS=$(json_field p2tr_address "$anchor3")"
+  echo "L1_ANCHOR3_XONLY=$(x "$anchor3")"
+  echo "L1_ANCHOR3_POLICY=1:$(x "$anchor3")"
+  echo "L1_ANCHOR3_ADDRESS=$anchor3_address"
   echo "L1_ANCHOR4_SK=$(json_field secret_key_hex "$anchor4")"
-  echo "L1_ANCHOR4_XONLY=$(json_field x_only_pubkey_hex "$anchor4")"
-  echo "L1_ANCHOR4_ADDRESS=$(json_field p2tr_address "$anchor4")"
+  echo "L1_ANCHOR4_XONLY=$(x "$anchor4")"
+  echo "L1_ANCHOR4_POLICY=1:$(x "$anchor4")"
+  echo "L1_ANCHOR4_ADDRESS=$anchor4_address"
   echo "L1_RECOVERY4_XONLY=$(json_field x_only_pubkey_hex "$rec4")"
   echo "L1_RECOVERY5_XONLY=$(json_field x_only_pubkey_hex "$rec5")"
   echo "L1_RECOVERY1_SK=$(json_field secret_key_hex "$rec1")"
@@ -168,11 +198,12 @@ done
   echo "L1_VAULT2_RECOVERY_SK=$(json_field secret_key_hex "$v2r")"
   echo "L1_VAULT2_RECOVERY_XONLY=$(json_field x_only_pubkey_hex "$v2r")"
 } >> "$ENV_FILE.tmp"
-echo "l1 anchor: $(json_field p2tr_address "$anchor")"
+echo "l1 anchor signers: $signers_address (2-of-3)"
 
 # Network genesis: the committee (validator index = position in this list) and, for the L1
 # overlay, the first Peg-In vault (descriptor; the address is derived and written to the
-# file) and the Bridge's anchor key (only its L1 anchors order competing histories, R6). Short vault windows (in L1 blocks) keep `smoke-l1.sh --vault-rotate` fast.
+# file) and the anchor signers (only anchors spending their 2-of-3 script order competing
+# histories, R6/R8). Short vault windows (in L1 blocks) keep `smoke-l1.sh --vault-rotate` fast.
 # Nodes refuse a database created under another genesis.
 VAULT_GRACE_L1_BLOCKS="${VAULT_GRACE_L1_BLOCKS:-24}"
 rm -f "$KEYS/genesis.json" "$KEYS/genesis-l1.json"
@@ -184,7 +215,8 @@ run --chain-id "$CHAIN_ID" genesis init --btc-network regtest --timestamp "$GENE
   --vault-recovery-key "$(json_field x_only_pubkey_hex "$v1r")" \
   --vault-grace-l1-blocks "$VAULT_GRACE_L1_BLOCKS" \
   --vault-emergency-delay-l1-blocks "$VAULT_GRACE_L1_BLOCKS" \
-  --anchor-key "$(json_field x_only_pubkey_hex "$anchor")" --anchor-max-gap-blocks 32 \
+  --anchor-key "$(x "$anchor")" --anchor-key "$(x "$signer2")" --anchor-key "$(x "$signer3")" \
+  --anchor-threshold 2 --anchor-max-gap-blocks 32 \
   --recovery-key "$(json_field x_only_pubkey_hex "$rec1")" \
   --recovery-key "$(json_field x_only_pubkey_hex "$rec2")" \
   --recovery-key "$(json_field x_only_pubkey_hex "$rec3")" \
@@ -197,6 +229,12 @@ if [[ -z "$recovery_address" ]]; then
   exit 1
 fi
 echo "L1_RECOVERY_ADDRESS=$recovery_address" >> "$ENV_FILE.tmp"
+# The genesis writes the signers' address too: it must be the one derived above.
+genesis_signers="$(tr -d ' \n' < "$KEYS/genesis-l1.json" | sed -n 's/.*"signers":{[^}]*"address":"\([^"]*\)".*/\1/p')"
+if [[ "$genesis_signers" != "$signers_address" ]]; then
+  echo "error: genesis-l1.json signers address $genesis_signers != $signers_address" >&2
+  exit 1
+fi
 echo "l1 recovery: $recovery_address (2-of-3)"
 echo "l1 vault:  $(sed -n 's/.*"address": "\([^"]*\)".*/\1/p' "$KEYS/genesis-l1.json")"
 # Not secret, but the keys directory is private (umask 077); containers run as this user.

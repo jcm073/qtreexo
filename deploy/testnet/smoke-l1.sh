@@ -5,7 +5,9 @@
 #   2. the Bridge publishes anchors at every L1_ANCHOR_INTERVAL blocks: a plain `QTRX`
 #      anchor and, at a ZK epoch boundary, a `QTRZ` anchor embedding the epoch proof;
 #      each anchor tx must be confirmed on L1 and pay the recorded Taproot output, and every
-#      node must index the authorized anchors (R6) with no anchor conflict,
+#      node must index the authorized anchors (R6) with no anchor conflict; the anchors
+#      spend the genesis 2-of-3 signer script with exactly 2 signatures and one signer
+#      alone is rejected by Bitcoin (R8),
 #   3. (--pegin) a `QPI1` Peg-In deposit to the vault is minted on L2 after 6 confirmations,
 #   4. (--vault-rotate) on-chain vault replacement (normal path: committee quorum + consent of
 #      the current vault key + possession of the new keys): deposits to the new vault and to
@@ -15,15 +17,15 @@
 #      202 until the burn's L1 anchor is mature, then a proof linked to it, which a validator
 #      verifies with `verify-peg-out-proof --esplora-url` (R6b); a proof without its link
 #      or with a tampered link is refused,
-#   6. (--anchor-recovery, R7) the 2-of-3 recovery quorum rotates the anchor key A -> B on
-#      Bitcoin (planned); a leaked B then anchors a future L2 height: the live nodes
+#   6. (--anchor-recovery, R7) the 2-of-3 recovery quorum replaces the genesis anchor
+#      signers A (2 of 3) with the 1-of-1 policy B on Bitcoin (planned); a leaked B then anchors a future L2 height: the live nodes
 #      quarantine it and keep going, while a node joining afterwards (late-node) stops at
 #      that height; a recovery B -> C revoking from the leak unblocks it, and the Bridge
 #      anchors with C (runs before 5, so the Peg-Out proof crosses the recovery chain),
-#   7. (--anchor-amendment, R7b; implies --anchor-recovery) the anchor key in force (C) leaks
+#   7. (--anchor-amendment, R7b; implies --anchor-recovery) the anchor signer in force (C) leaks
 #      and the recovery quorum is lost: the live nodes quarantine the poisoned anchor, a node
 #      syncing from scratch stops; the operators build a release (`checkpoints export` from
-#      Bitcoin + the Bridge, `checkpoints amend` installing anchor key D and a new quorum,
+#      Bitcoin + the Bridge, `checkpoints amend` installing the signer policy D and a new quorum,
 #      revoking from the leak) and roll it out node by node (docker-compose.release.yml):
 #      every node reports the same amendment hash, the stuck node syncs, the Bridge anchors
 #      with D and the chain state (blocks, vaults) is preserved; runs before 5, whose proof
@@ -164,6 +166,33 @@ check_anchor() {
 }
 check_anchor "$INTERVAL" QTRX
 check_anchor "$EPOCH" QTRZ
+
+# R8: the genesis anchor signers are a 2-of-3 `multi_a` script under the NUMS key. Every
+# Bridge anchor spends it through the script path: witness = [sig3, sig2, sig1, script,
+# control] with exactly 2 signatures; one signer alone cannot anchor.
+for h in "$INTERVAL" "$EPOCH"; do
+  txid="$(jq -r --argjson h "$h" 'map(select(.commitment.l2_height == $h)) | last | .bitcoin_txid_display' <<<"$anchors")"
+  esplora "/tx/$txid" | jq -e --arg a "$(env_val L1_ANCHOR_ADDRESS)" '.vin[0]
+      | .prevout.scriptpubkey_address == $a and (.witness | length) == 5
+        and ([.witness[0:3][] | select(length == 128)] | length) == 2
+        and ([.witness[0:3][] | select(length == 0)] | length) == 1' >/dev/null \
+    || { echo "FAIL: anchor tx $txid does not spend the 2-of-3 signer script with 2 signatures" >&2; exit 1; }
+done
+echo "  anchors spend the 2-of-3 signer script ($(env_val L1_ANCHOR_ADDRESS)) with 2 of 3 signatures"
+lone=""
+for _ in 1 2 3 4 5; do
+  if lone="$(dc exec -T -e QTREEXO_L1_ANCHOR_SK="$(env_val L1_ANCHOR_SK)" validator-0 \
+      qtreexo anchoring publish-raw --genesis /genesis/genesis-l1.json \
+      --esplora-url http://172.28.0.21:3002 --l2-height 999999 \
+      --l2-block-hash "$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')" 2>&1)"; then
+    echo "FAIL: one signer of the 2-of-3 policy published an anchor: $lone" >&2; exit 1
+  fi
+  # A conflict with the Bridge spending the same output is not the rejection under test.
+  grep -q 'drill: 1 of 2 signatures' <<<"$lone" && grep -qi 'script' <<<"$lone" && break
+  lone=""; sleep 3
+done
+[[ -n "$lone" ]] || { echo "FAIL: the lone-signer anchor was not rejected by script validation" >&2; exit 1; }
+echo "  one signer alone is rejected by Bitcoin script validation (1 of 2 signatures)"
 
 zk_hash="$(jq -r --argjson h "$EPOCH" 'map(select(.commitment.l2_height == $h)) | last
   | .commitment.zk_anchor.zk_proof_hash | map(. as $b | "0123456789abcdef"[($b / 16 | floor):($b / 16 | floor) + 1] + "0123456789abcdef"[($b % 16):($b % 16) + 1]) | join("")' <<<"$anchors")"
@@ -342,9 +371,9 @@ fi # VAULT_ROTATE
 
 # ---------------------------------------------------------------------------------------
 if ! $ANCHOR_RECOVERY; then
-  echo "[5/8] anchor-key recovery skipped (pass --anchor-recovery to run it)"
+  echo "[5/8] anchor signer recovery skipped (pass --anchor-recovery to run it)"
 else
-echo "[5/8] anchor-key recovery on Bitcoin: planned rotation, leaked key, revocation (R7)"
+echo "[5/8] anchor signer recovery on Bitcoin: planned rotation, leaked key, revocation (R7)"
 LATE="${LATE:-http://127.0.0.1:8086}"
 if curl -fsS --max-time 3 "$LATE/health" >/dev/null 2>&1; then
   echo "FAIL: --anchor-recovery needs the late node not started yet" >&2; exit 1
@@ -357,7 +386,7 @@ height_of() { health "$1" | jq -r '.height // 0'; }
 # recover <new anchor x-only> <revoke_from_l1>: build -> 2 of 3 signatures -> broadcast.
 recover() {
   dc exec -T validator-0 qtreexo anchoring recover build --genesis "$GENESIS_IN" \
-      --esplora-url "$ESPLORA_IN" --new-anchor-key "$1" --revoke-from-l1 "$2" \
+      --esplora-url "$ESPLORA_IN" --new-anchor-signers "1:$1" --revoke-from-l1 "$2" \
     | dc exec -T -e QTREEXO_RECOVERY_SK="$(env_val L1_RECOVERY1_SK)" validator-0 \
       qtreexo anchoring recover sign --package - \
     | dc exec -T -e QTREEXO_RECOVERY_SK="$(env_val L1_RECOVERY3_SK)" validator-0 \
@@ -400,7 +429,7 @@ anchored_past() {
 # (a) Planned rotation A -> B (nothing revoked).
 rec1="$(recover "$(env_val L1_ANCHOR2_XONLY)" 0)"
 echo "  planned recovery A -> B broadcast: $rec1"
-wait_for "every node enforces anchor key B" key_installed "$rec1" "$(env_val L1_ANCHOR2_ADDRESS)" 1
+wait_for "every node enforces the anchor policy B" key_installed "$rec1" "$(env_val L1_ANCHOR2_ADDRESS)" 1
 echo
 h_rot="$(height_of "$BRIDGE")"
 wait_for "the Bridge anchoring with B (anchored past L2 $h_rot)" anchored_past "$h_rot"
@@ -413,7 +442,7 @@ poisoned=""
 for _ in 1 2 3 4 5; do
   if poisoned="$(dc exec -T -e QTREEXO_L1_ANCHOR_SK="$(env_val L1_ANCHOR2_SK)" validator-0 \
       qtreexo anchoring publish-raw --genesis "$GENESIS_IN" --esplora-url "$ESPLORA_IN" \
-      --l2-height "$P" --l2-block-hash "$fake" 2>&1)"; then break; fi
+      --policy "$(env_val L1_ANCHOR2_POLICY)" --l2-height "$P" --l2-block-hash "$fake" 2>&1)"; then break; fi
   poisoned=""; sleep 3 # the Bridge may have spent the same B output: retry
 done
 [[ -n "$poisoned" ]] || { echo "FAIL: could not publish the poisoned anchor" >&2; exit 1; }
@@ -452,7 +481,7 @@ echo "  late node refuses L2 $P (anchored by the leaked key); the live network w
 # (d) Recovery B -> C revoking B's anchors from the leak on.
 rec2="$(recover "$(env_val L1_ANCHOR3_XONLY)" "$X")"
 echo "  recovery B -> C (revoke_from_l1 $X) broadcast: $rec2"
-wait_for "every node enforces anchor key C" key_installed "$rec2" "$(env_val L1_ANCHOR3_ADDRESS)" 2
+wait_for "every node enforces the anchor policy C" key_installed "$rec2" "$(env_val L1_ANCHOR3_ADDRESS)" 2
 echo
 late_recovered() {
   local b l c
@@ -477,7 +506,7 @@ fi # ANCHOR_RECOVERY
 if ! $ANCHOR_AMENDMENT; then
   echo "[6/8] release amendment skipped (pass --anchor-amendment to run it)"
 else
-echo "[6/8] release amendment: leaked anchor key + lost recovery quorum, hard fork (R7b)"
+echo "[6/8] release amendment: leaked anchor signer + lost recovery quorum, hard fork (R7b)"
 url_of() { # <service> -> REST base URL on the host
   case "$1" in
     bridge) echo "http://127.0.0.1:8080" ;;
@@ -498,7 +527,7 @@ poisoned=""
 for _ in 1 2 3 4 5; do
   if poisoned="$(dc exec -T -e QTREEXO_L1_ANCHOR_SK="$(env_val L1_ANCHOR3_SK)" validator-0 \
       qtreexo anchoring publish-raw --genesis "$GENESIS_IN" --esplora-url "$ESPLORA_IN" \
-      --l2-height "$P2" --l2-block-hash "$fake" 2>&1)"; then break; fi
+      --policy "$(env_val L1_ANCHOR3_POLICY)" --l2-height "$P2" --l2-block-hash "$fake" 2>&1)"; then break; fi
   poisoned=""; sleep 3
 done
 [[ -n "$poisoned" ]] || { echo "FAIL: could not publish the poisoned anchor" >&2; exit 1; }
@@ -519,7 +548,7 @@ dc exec -T validator-0 qtreexo checkpoints export --rpc-url http://172.28.0.10:8
   --genesis "$GENESIS_IN" --esplora-url "$ESPLORA_IN" --every 8 > "$release.tmp"
 Y="$(esplora /blocks/tip/height)"
 dc exec -T validator-0 qtreexo checkpoints amend --file - --genesis "$GENESIS_IN" \
-  --from-l1-height "$Y" --revoke-from-l1 "$X2" --anchor-key "$(env_val L1_ANCHOR4_XONLY)" \
+  --from-l1-height "$Y" --revoke-from-l1 "$X2" --anchor-signers "$(env_val L1_ANCHOR4_POLICY)" \
   --recovery-key "$(env_val L1_RECOVERY4_XONLY)" --recovery-key "$(env_val L1_RECOVERY5_XONLY)" \
   --recovery-threshold 2 --max-revoke-l1-blocks 144 \
   --reason "smoke: anchor key C leaked and recovery quorum lost" \

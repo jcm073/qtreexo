@@ -54,11 +54,11 @@ use proto::{
     GetMempoolResponse, GetPegOutProofRequest, GetPegOutProofResponse, GetStatusRequest,
     GetStatusResponse, L1AnchorRecordMsg, ListL1AnchorsRequest, ListL1AnchorsResponse,
     ListPegOutsRequest, ListPegOutsResponse, PegOutReceiptMsg, PublishL1AnchorRequest,
-    SubmitSealedTransactionRequest, SubmitTransactionRequest, SubmitTransactionResponse,
-    SubmitTransactionStreamResponse, SubmitTxItemResult, SubscribeBlocksRequest,
-    SubscribePegOutsRequest, SubscribeTransactionsRequest, TransactionEvent, UtxoItem,
-    VerifyBlockZkProofRequest, VerifyBlockZkProofResponse, VerifyEpochZkProofRequest,
-    VerifyEpochZkProofResponse,
+    SignerPolicyMsg, SubmitSealedTransactionRequest, SubmitTransactionRequest,
+    SubmitTransactionResponse, SubmitTransactionStreamResponse, SubmitTxItemResult,
+    SubscribeBlocksRequest, SubscribePegOutsRequest, SubscribeTransactionsRequest,
+    TransactionEvent, UtxoItem, VerifyBlockZkProofRequest, VerifyBlockZkProofResponse,
+    VerifyEpochZkProofRequest, VerifyEpochZkProofResponse,
 };
 
 #[derive(Clone)]
@@ -331,6 +331,15 @@ pub fn anchoring_status_to_proto(s: AnchoringStatus) -> AnchoringStatusMsg {
     AnchoringStatusMsg {
         enforced: s.enforced,
         anchor_keys: s.anchor_keys,
+        signers: s
+            .signers
+            .into_iter()
+            .map(|p| SignerPolicyMsg {
+                output_key: p.output_key,
+                threshold: u32::from(p.threshold),
+                keys: p.keys,
+            })
+            .collect(),
         recovery_key: s.recovery_key,
         max_revoke_l1_blocks: s.max_revoke_l1_blocks,
         amendments: s

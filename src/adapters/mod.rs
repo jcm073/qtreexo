@@ -19,4 +19,5 @@ pub mod plonky3_prover;
 pub mod poseidon2_accumulator;
 pub mod redb_store;
 pub mod rest_api;
+pub mod threshold_spend;
 pub mod vault_file;

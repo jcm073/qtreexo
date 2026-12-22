@@ -7,16 +7,13 @@
 //! threshold is reached.
 
 use crate::adapters::bitcoin_taproot::{BitcoinL1Error, L1FundingUtxo};
+use crate::adapters::threshold_spend;
 use crate::domain::anchor_recovery::{
-    RecoveryParams, anchor_output_key, encode_recovery_payload, p2tr_script, parse_recovery_tx,
-    recovery_leaf_script, recovery_spend_info,
+    MAX_ANCHOR_POLICIES, RecoveryParams, SignerPolicy, encode_recovery_payload, p2tr_script,
+    parse_recovery_tx,
 };
-use bitcoin::hashes::Hash;
-use bitcoin::key::Secp256k1;
 use bitcoin::opcodes::all::OP_RETURN;
-use bitcoin::secp256k1::{Keypair, Message, SecretKey, XOnlyPublicKey, schnorr};
-use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
-use bitcoin::taproot::{LeafVersion, TapLeafHash};
+use bitcoin::secp256k1::{Message, XOnlyPublicKey};
 use bitcoin::{
     Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness, absolute,
     transaction,
@@ -27,7 +24,8 @@ use std::str::FromStr;
 
 /// Smallest value of the outputs a recovery creates (P2TR dust limit).
 pub const MIN_RECOVERY_OUTPUT_SATS: u64 = 330;
-pub const RECOVERY_PACKAGE_VERSION: u8 = 1;
+/// Version 2 (R8): the package installs anchor signer policies, not single keys.
+pub const RECOVERY_PACKAGE_VERSION: u8 = 2;
 
 /// The output a recovery spends.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,8 +49,8 @@ pub struct RecoveryPackage {
     /// x-only keys (hex) and threshold of the recovery script being spent.
     pub recovery_keys: Vec<String>,
     pub recovery_threshold: u8,
-    /// x-only anchor keys (hex) the recovery installs.
-    pub new_anchor_keys: Vec<String>,
+    /// Anchor signer policies the recovery installs (one output each, in order).
+    pub new_anchor_signers: Vec<PackagePolicy>,
     /// x-only keys (hex) and threshold of the next recovery script.
     pub next_recovery_keys: Vec<String>,
     pub next_recovery_threshold: u8,
@@ -63,14 +61,40 @@ pub struct RecoveryPackage {
     pub signatures: BTreeMap<String, String>,
 }
 
+/// An m-of-n policy as written in a package (x-only keys in hex, script order).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackagePolicy {
+    pub keys: Vec<String>,
+    pub threshold: u8,
+}
+
+impl PackagePolicy {
+    pub fn from_policy(p: &SignerPolicy) -> Self {
+        Self {
+            keys: x_only_hex_list(&p.keys),
+            threshold: p.threshold,
+        }
+    }
+
+    pub fn to_policy(&self) -> Result<SignerPolicy, BitcoinL1Error> {
+        let policy = SignerPolicy::new(parse_x_only_list(&self.keys)?, self.threshold);
+        match policy.fault() {
+            Some(why) => Err(err(format!("anchor signer policy {}", why.as_str()))),
+            None => Ok(policy),
+        }
+    }
+}
+
 /// A recovery key (x-only) and its valid BIP-340 signature.
-pub type RecoverySignature = ([u8; 32], [u8; 64]);
+pub type RecoverySignature = threshold_spend::QuorumSignature;
 
 /// An output of a recovery, as shown to a custodian.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SummaryOutput {
-    /// x-only anchor key (hex), or `m of n` for the next recovery script.
-    pub key: String,
+    /// `m of n` of the quorum the output is locked to.
+    pub quorum: String,
+    /// Its x-only keys (hex), in script order.
+    pub keys: Vec<String>,
     pub address: String,
     pub value_sats: u64,
 }
@@ -86,7 +110,6 @@ pub struct RecoverySummary {
     pub spent_quorum: String,
     pub new_anchor_outputs: Vec<SummaryOutput>,
     pub next_recovery: SummaryOutput,
-    pub next_recovery_keys: Vec<String>,
     pub revoke_from_l1: Option<u64>,
     pub fee_sats: u64,
     pub signed_by: Vec<String>,
@@ -108,17 +131,20 @@ impl std::fmt::Display for RecoverySummary {
         for o in &self.new_anchor_outputs {
             writeln!(
                 f,
-                "  anchor key    {} -> {} ({} sats)",
-                o.key, o.address, o.value_sats
+                "  anchor signers {} -> {} ({} sats)",
+                o.quorum, o.address, o.value_sats
             )?;
+            for k in &o.keys {
+                writeln!(f, "                 key {k}")?;
+            }
         }
         writeln!(
             f,
             "  next recovery {} -> {} ({} sats, change)",
-            self.next_recovery.key, self.next_recovery.address, self.next_recovery.value_sats
+            self.next_recovery.quorum, self.next_recovery.address, self.next_recovery.value_sats
         )?;
-        for k in &self.next_recovery_keys {
-            writeln!(f, "                key {k}")?;
+        for k in &self.next_recovery.keys {
+            writeln!(f, "                 key {k}")?;
         }
         match self.revoke_from_l1 {
             Some(x) => writeln!(
@@ -148,8 +174,8 @@ pub struct RecoveryPlan<'a> {
     pub btc_network: String,
     pub current: &'a RecoveryParams,
     pub utxo: L1FundingUtxo,
-    pub new_anchor_keys: &'a [[u8; 32]],
-    /// Value of each new anchor key output (funds its first anchors).
+    pub new_anchor_signers: &'a [SignerPolicy],
+    /// Value of each new anchor signer output (funds its first anchors).
     pub anchor_output_sats: u64,
     pub next_keys: &'a [[u8; 32]],
     pub next_threshold: u8,
@@ -187,20 +213,16 @@ pub fn build_recovery_package(plan: &RecoveryPlan<'_>) -> Result<RecoveryPackage
             "the output to spend is not locked by the recovery script in force",
         ));
     }
-    let n = plan.new_anchor_keys.len();
-    if n == 0 || n > crate::domain::anchor_recovery::MAX_RECOVERY_NEW_KEYS {
-        return Err(err("a recovery installs 1..=3 anchor keys"));
+    let n = plan.new_anchor_signers.len();
+    if n == 0 || n > MAX_ANCHOR_POLICIES {
+        return Err(err("a recovery installs 1..=3 anchor signer policies"));
     }
     if plan.anchor_output_sats < MIN_RECOVERY_OUTPUT_SATS {
-        return Err(err("anchor key outputs must hold at least 330 sats"));
+        return Err(err("anchor signer outputs must hold at least 330 sats"));
     }
-    let next_spk = p2tr_script(
-        &recovery_spend_info(plan.next_keys, plan.next_threshold)
-            .map_err(|e| err(e.to_string()))?
-            .output_key()
-            .to_x_only_public_key()
-            .serialize(),
-    );
+    let next_spk = SignerPolicy::new(plan.next_keys.to_vec(), plan.next_threshold)
+        .script_pubkey()
+        .map_err(|e| err(e.to_string()))?;
     let spent = (n as u64)
         .checked_mul(plan.anchor_output_sats)
         .and_then(|v| v.checked_add(plan.fee_sats))
@@ -216,10 +238,18 @@ pub fn build_recovery_package(plan: &RecoveryPlan<'_>) -> Result<RecoveryPackage
         })?;
 
     let mut output = Vec::with_capacity(n + 2);
-    for key in plan.new_anchor_keys {
+    for policy in plan.new_anchor_signers {
+        if let Some(why) = policy.fault() {
+            return Err(err(format!("anchor signer policy {}", why.as_str())));
+        }
+        if policy.shares_a_key_with(plan.next_keys) {
+            return Err(err(
+                "a key cannot be both an anchor signer and a recovery key",
+            ));
+        }
         output.push(TxOut {
             value: Amount::from_sat(plan.anchor_output_sats),
-            script_pubkey: p2tr_script(&anchor_output_key(key).map_err(|e| err(e.to_string()))?),
+            script_pubkey: policy.script_pubkey().map_err(|e| err(e.to_string()))?,
         });
     }
     output.push(TxOut {
@@ -261,7 +291,11 @@ pub fn build_recovery_package(plan: &RecoveryPlan<'_>) -> Result<RecoveryPackage
         },
         recovery_keys: x_only_hex_list(&plan.current.keys),
         recovery_threshold: plan.current.threshold,
-        new_anchor_keys: x_only_hex_list(plan.new_anchor_keys),
+        new_anchor_signers: plan
+            .new_anchor_signers
+            .iter()
+            .map(PackagePolicy::from_policy)
+            .collect(),
         next_recovery_keys: x_only_hex_list(plan.next_keys),
         next_recovery_threshold: plan.next_threshold,
         revoke_from_l1: plan.revoke_from_l1,
@@ -291,9 +325,12 @@ impl RecoveryPackage {
         parse_x_only_list(&self.recovery_keys)
     }
 
-    fn leaf_script(&self) -> Result<ScriptBuf, BitcoinL1Error> {
-        recovery_leaf_script(&self.recovery_keys()?, self.recovery_threshold)
-            .map_err(|e| err(e.to_string()))
+    /// The recovery quorum being spent, as a policy.
+    pub fn recovery_policy(&self) -> Result<SignerPolicy, BitcoinL1Error> {
+        Ok(SignerPolicy::new(
+            self.recovery_keys()?,
+            self.recovery_threshold,
+        ))
     }
 
     /// Consistency of the package: the transaction spends the stated output, which is locked
@@ -311,10 +348,10 @@ impl RecoveryPackage {
         if input.previous_output != (OutPoint::new(txid, self.prevout.vout)) {
             return Err(err("the transaction does not spend the stated output"));
         }
-        let keys = self.recovery_keys()?;
-        let spend_info =
-            recovery_spend_info(&keys, self.recovery_threshold).map_err(|e| err(e.to_string()))?;
-        let expected = p2tr_script(&spend_info.output_key().to_x_only_public_key().serialize());
+        let expected = self
+            .recovery_policy()?
+            .script_pubkey()
+            .map_err(|e| err(e.to_string()))?;
         if prevout.script_pubkey != expected {
             return Err(err(
                 "the spent output is not locked by the stated recovery script",
@@ -333,19 +370,16 @@ impl RecoveryPackage {
             [0; 32],
         )
         .ok_or_else(|| err("the transaction is not a recovery of this chain"))?;
-        let new_keys: Vec<_> = parse_x_only_list(&self.new_anchor_keys)?
+        let new_keys: Vec<_> = self
+            .new_anchor_signers()?
             .iter()
-            .map(anchor_output_key)
+            .map(SignerPolicy::output_key)
             .collect::<Result<_, _>>()
             .map_err(|e| err(e.to_string()))?;
-        let next = recovery_spend_info(
-            &parse_x_only_list(&self.next_recovery_keys)?,
-            self.next_recovery_threshold,
-        )
-        .map_err(|e| err(e.to_string()))?
-        .output_key()
-        .to_x_only_public_key()
-        .serialize();
+        let next = self
+            .next_recovery_policy()?
+            .output_key()
+            .map_err(|e| err(e.to_string()))?;
         if rec.new_anchor_keys != new_keys
             || rec.next_recovery_key != next
             || rec.revoke_from_l1 != u64::from(self.revoke_from_l1)
@@ -356,42 +390,32 @@ impl RecoveryPackage {
     }
 
     fn sighash(&self) -> Result<Message, BitcoinL1Error> {
-        let tx = self.unsigned_tx()?;
-        let prevouts = [self.prevout_txout()?];
-        let leaf = TapLeafHash::from_script(&self.leaf_script()?, LeafVersion::TapScript);
-        let hash = SighashCache::new(&tx)
-            .taproot_script_spend_signature_hash(
-                0,
-                &Prevouts::All(&prevouts),
-                leaf,
-                TapSighashType::Default,
-            )
-            .map_err(|e| BitcoinL1Error::Sighash(e.to_string()))?;
-        Ok(Message::from_digest(hash.to_byte_array()))
+        threshold_spend::leaf_sighash(
+            &self.unsigned_tx()?,
+            0,
+            &[self.prevout_txout()?],
+            &self.recovery_policy()?,
+        )
     }
 
     /// Adds the signature of recovery key `secret` (must be one of the quorum).
     pub fn sign(&mut self, secret: &[u8; 32]) -> Result<String, BitcoinL1Error> {
         self.check()?;
-        let secp = Secp256k1::new();
-        let sk = SecretKey::from_slice(secret).map_err(|_| err("invalid secret key"))?;
-        let kp = Keypair::from_secret_key(&secp, &sk);
-        let x_only = kp.x_only_public_key().0.serialize();
-        if !self.recovery_keys()?.contains(&x_only) {
-            return Err(err("this key is not one of the recovery quorum"));
-        }
-        let mut aux = [0u8; 32];
-        getrandom::fill(&mut aux).map_err(|e| err(format!("no randomness: {e}")))?;
-        let sig = secp.sign_schnorr_with_aux_rand(&self.sighash()?, &kp, &aux);
+        let policy = self.recovery_policy()?;
+        let kp = bitcoin::secp256k1::Keypair::from_seckey_slice(
+            &bitcoin::key::Secp256k1::signing_only(),
+            secret,
+        )
+        .map_err(|_| err("invalid secret key"))?;
+        let (x_only, sig) = threshold_spend::sign_leaf(&self.sighash()?, &policy, &kp)
+            .map_err(|_| err("this key is not one of the recovery quorum"))?;
         let key_hex = hex::encode(x_only);
-        self.signatures
-            .insert(key_hex.clone(), hex::encode(sig.serialize()));
+        self.signatures.insert(key_hex.clone(), hex::encode(sig));
         Ok(key_hex)
     }
 
     /// Recovery keys (in script order) with a valid signature in the package.
     pub fn valid_signers(&self) -> Result<Vec<RecoverySignature>, BitcoinL1Error> {
-        let secp = Secp256k1::verification_only();
         let msg = self.sighash()?;
         let mut out = Vec::new();
         for key in self.recovery_keys()? {
@@ -402,18 +426,28 @@ impl RecoveryPackage {
                 .ok()
                 .and_then(|r| r.try_into().ok())
                 .ok_or_else(|| err("signature must be 64 bytes of hex"))?;
-            let sig = schnorr::Signature::from_slice(&raw).map_err(|_| err("bad signature"))?;
-            let pk = XOnlyPublicKey::from_slice(&key).map_err(|_| err("bad key"))?;
-            secp.verify_schnorr(&sig, &msg, &pk)
-                .map_err(|_| err(format!("invalid signature of {}", hex::encode(key))))?;
+            if !threshold_spend::verify_leaf_signature(&msg, &key, &raw) {
+                return Err(err(format!("invalid signature of {}", hex::encode(key))));
+            }
             out.push((key, raw));
         }
         Ok(out)
     }
 
-    /// x-only anchor keys the package installs.
-    pub fn new_anchor_keys(&self) -> Result<Vec<[u8; 32]>, BitcoinL1Error> {
-        parse_x_only_list(&self.new_anchor_keys)
+    /// Anchor signer policies the package installs.
+    pub fn new_anchor_signers(&self) -> Result<Vec<SignerPolicy>, BitcoinL1Error> {
+        self.new_anchor_signers
+            .iter()
+            .map(PackagePolicy::to_policy)
+            .collect()
+    }
+
+    /// The next recovery quorum, as a policy.
+    pub fn next_recovery_policy(&self) -> Result<SignerPolicy, BitcoinL1Error> {
+        Ok(SignerPolicy::new(
+            parse_x_only_list(&self.next_recovery_keys)?,
+            self.next_recovery_threshold,
+        ))
     }
 
     /// What the package does, read from the transaction itself (after [`Self::check`]): what
@@ -430,12 +464,13 @@ impl RecoveryPackage {
         };
         let tx = self.unsigned_tx()?;
         let prevout = self.prevout_txout()?;
-        let new_keys = self.new_anchor_keys()?;
-        let n = new_keys.len();
+        let new_signers = self.new_anchor_signers()?;
+        let n = new_signers.len();
         let mut new_anchor_outputs = Vec::with_capacity(n);
-        for (key, out) in new_keys.iter().zip(&tx.output) {
+        for (policy, out) in new_signers.iter().zip(&tx.output) {
             new_anchor_outputs.push(SummaryOutput {
-                key: hex::encode(key),
+                quorum: format!("{} of {}", policy.threshold, policy.keys.len()),
+                keys: x_only_hex_list(&policy.keys),
                 address: address(&out.script_pubkey)?,
                 value_sats: out.value.to_sat(),
             });
@@ -464,15 +499,15 @@ impl RecoveryPackage {
             ),
             new_anchor_outputs,
             next_recovery: SummaryOutput {
-                key: format!(
+                quorum: format!(
                     "{} of {}",
                     self.next_recovery_threshold,
                     self.next_recovery_keys.len()
                 ),
+                keys: self.next_recovery_keys.clone(),
                 address: address(&next.script_pubkey)?,
                 value_sats: next.value.to_sat(),
             },
-            next_recovery_keys: self.next_recovery_keys.clone(),
             revoke_from_l1: (self.revoke_from_l1 != 0).then_some(u64::from(self.revoke_from_l1)),
             fee_sats: self
                 .prevout
@@ -488,37 +523,22 @@ impl RecoveryPackage {
     /// order; `NUMEQUAL` needs the exact count), empty pushes for the other keys.
     pub fn finalize(&self) -> Result<Transaction, BitcoinL1Error> {
         self.check()?;
-        let keys = self.recovery_keys()?;
         let threshold = usize::from(self.recovery_threshold);
-        let signers: Vec<_> = self.valid_signers()?.into_iter().take(threshold).collect();
+        let signers = self.valid_signers()?;
         if signers.len() < threshold {
             return Err(err(format!(
                 "{} of {threshold} recovery signatures",
                 signers.len()
             )));
         }
-        let script = self.leaf_script()?;
-        let spend_info =
-            recovery_spend_info(&keys, self.recovery_threshold).map_err(|e| err(e.to_string()))?;
-        let control = spend_info
-            .control_block(&(script.clone(), LeafVersion::TapScript))
-            .ok_or_else(|| err("no control block for the recovery leaf"))?;
-        // `<k1> CHECKSIG` consumes the top of the stack: the signature of the first key goes
-        // last (closest to the script).
-        let mut items: Vec<Vec<u8>> = keys
-            .iter()
-            .rev()
-            .map(|k| {
-                signers
-                    .iter()
-                    .find(|(s, _)| s == k)
-                    .map_or_else(Vec::new, |(_, sig)| sig.to_vec())
-            })
-            .collect();
-        items.push(script.into_bytes());
-        items.push(control.serialize());
         let mut tx = self.unsigned_tx()?;
-        tx.input[0].witness = Witness::from_slice(&items);
+        threshold_spend::finalize_input(
+            &mut tx,
+            0,
+            &[self.prevout_txout()?],
+            &self.recovery_policy()?,
+            &signers,
+        )?;
         Ok(tx)
     }
 }
@@ -527,6 +547,7 @@ impl RecoveryPackage {
 mod tests {
     use super::*;
     use crate::adapters::bitcoin_taproot::TaprootKeypair;
+    use bitcoin::hashes::Hash;
 
     fn x_only(seed: u8) -> [u8; 32] {
         TaprootKeypair::from_bytes(&[seed; 32])
@@ -553,7 +574,7 @@ mod tests {
             btc_network: "regtest".into(),
             current: &current,
             utxo,
-            new_anchor_keys: &[x_only(9)],
+            new_anchor_signers: &[SignerPolicy::new(vec![x_only(9), x_only(8), x_only(7)], 2)],
             anchor_output_sats: 10_000,
             next_keys: &[x_only(4), x_only(5)],
             next_threshold: 1,
@@ -569,11 +590,12 @@ mod tests {
         let (mut pkg, _) = plan_package(500);
         let s = pkg.summary().unwrap();
         assert_eq!(s.new_anchor_outputs.len(), 1);
-        assert_eq!(s.new_anchor_outputs[0].key, hex::encode(x_only(9)));
+        assert_eq!(s.new_anchor_outputs[0].quorum, "2 of 3");
+        assert_eq!(s.new_anchor_outputs[0].keys[0], hex::encode(x_only(9)));
         assert_eq!(s.new_anchor_outputs[0].value_sats, 10_000);
         assert!(s.new_anchor_outputs[0].address.starts_with("bcrt1p"));
         assert_eq!(s.next_recovery.value_sats, 100_000 - 10_000 - 1_000);
-        assert_eq!(s.next_recovery.key, "1 of 2");
+        assert_eq!(s.next_recovery.quorum, "1 of 2");
         assert_eq!(s.fee_sats, 1_000);
         assert_eq!(s.revoke_from_l1, Some(500));
         assert_eq!(s.spent_quorum, "2 of 3");
@@ -582,8 +604,8 @@ mod tests {
         let s = pkg.summary().unwrap();
         assert_eq!(s.signed_by, vec![hex::encode(x_only(2))]);
         assert!(s.to_string().contains("signatures    1 of 2"));
-        // A package whose stated keys disagree with its transaction has no summary.
-        pkg.new_anchor_keys = vec![hex::encode(x_only(8))];
+        // A package whose stated policy disagrees with its transaction has no summary.
+        pkg.new_anchor_signers[0].threshold = 1;
         assert!(pkg.summary().is_err());
     }
 
@@ -628,8 +650,8 @@ mod tests {
         bad.revoke_from_l1 = 7;
         assert!(bad.check().is_err());
         let mut bad = pkg.clone();
-        bad.new_anchor_keys = vec![hex::encode(x_only(8))];
-        assert!(bad.check().is_err());
+        bad.new_anchor_signers[0].keys.swap(0, 1);
+        assert!(bad.check().is_err(), "another key order is another script");
         let mut bad = pkg.clone();
         bad.recovery_threshold = 1;
         assert!(bad.check().is_err(), "another script");

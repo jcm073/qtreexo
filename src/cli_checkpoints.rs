@@ -12,7 +12,7 @@ use blockchain::adapters::genesis_file::load_genesis_file;
 use blockchain::adapters::l1_settlement::scan_authorized_anchors;
 use blockchain::adapters::node_actor::{AnchoringStatus, NodeStatus};
 use blockchain::adapters::rest_api::BlockResponse;
-use blockchain::domain::anchor::{AnchorIndex, AnchoringAmendment, RecoveryParams};
+use blockchain::domain::anchor::{AnchorIndex, AnchoringAmendment, RecoveryParams, SignerPolicy};
 use blockchain::domain::anchor_recovery::DEFAULT_MAX_REVOKE_L1_BLOCKS;
 use blockchain::domain::crypto::Hash256;
 use blockchain::domain::genesis::Genesis;
@@ -48,7 +48,7 @@ pub enum CheckpointsCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Append a release amendment of the anchoring rules (new anchor keys and recovery
+    /// Append a release amendment of the anchoring rules (new anchor signers and recovery
     /// quorum, revoking from a Bitcoin height): the last resort when the recovery quorum is
     /// lost or compromised. Every node must restart with the resulting file (hard fork)
     Amend {
@@ -58,15 +58,16 @@ pub enum CheckpointsCommand {
         file: PathBuf,
         #[arg(long)]
         genesis: PathBuf,
-        /// Bitcoin height Y of the amendment: the new keys authorize anchors from Y + 1
+        /// Bitcoin height Y of the amendment: the new signers authorize anchors from Y + 1
         #[arg(long)]
         from_l1_height: u64,
         /// Bitcoin height X from which every anchor and recovery (up to Y) is void
         #[arg(long)]
         revoke_from_l1: u64,
-        /// x-only anchor key (hex) installed (repeatable, 1..=3)
-        #[arg(long = "anchor-key", required = true)]
-        anchor_keys: Vec<String>,
+        /// Anchor signer policy `<threshold>:<x-only>,<x-only>,...` installed (repeatable,
+        /// 1..=3)
+        #[arg(long = "anchor-signers", required = true)]
+        anchor_signers: Vec<String>,
         /// x-only key (hex) of the new recovery quorum (repeatable, 1..=5, in script order)
         #[arg(long = "recovery-key", required = true)]
         recovery_keys: Vec<String>,
@@ -142,7 +143,7 @@ fn anchor_index(
     let mut rules = anchoring_rules(genesis, None)?;
     rules.amendments = release.amendments.clone();
     if !rules.enforced() {
-        return Err("this network has no anchoring.keys: nothing is anchored".into());
+        return Err("this network has no anchoring.signers: nothing is anchored".into());
     }
     let (network, url) = esplora(genesis, esplora_url)?;
     let history = scan_authorized_anchors(&url, network, genesis.chain_id, &rules)?;
@@ -244,7 +245,7 @@ pub fn run_checkpoints_command(cmd: CheckpointsCommand) -> CliResult<()> {
             genesis,
             from_l1_height,
             revoke_from_l1,
-            anchor_keys,
+            anchor_signers,
             recovery_keys,
             recovery_threshold,
             max_revoke_l1_blocks,
@@ -272,7 +273,11 @@ pub fn run_checkpoints_command(cmd: CheckpointsCommand) -> CliResult<()> {
             let amendment = AnchoringAmendment {
                 from_l1_height,
                 revoke_from_l1,
-                keys: parse_x_only(&anchor_keys, "--anchor-key")?,
+                signers: anchor_signers
+                    .iter()
+                    .map(|p| p.parse::<SignerPolicy>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("--anchor-signers: {e}"))?,
                 recovery: RecoveryParams {
                     keys: parse_x_only(&recovery_keys, "--recovery-key")?,
                     threshold: recovery_threshold,
@@ -307,7 +312,7 @@ pub fn run_checkpoints_command(cmd: CheckpointsCommand) -> CliResult<()> {
             let target = out.as_ref().or((!from_stdin).then_some(&file));
             write_out(&checkpoints_to_json(&genesis_hash, &release)?, target)?;
             eprintln!(
-                "amendment {} appended: anchor keys from Bitcoin {}, everything in [{}, {}] \
+                "amendment {} appended: anchor signers from Bitcoin {}, everything in [{}, {}] \
                  void; restart every node with this file",
                 hex::encode(amendment.hash()),
                 from_l1_height + 1,

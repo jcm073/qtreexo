@@ -6,7 +6,7 @@ use blockchain::adapters::genesis_file::{
 };
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, spawn_node_actor};
 use blockchain::adapters::p2p_network::{P2pConfig, identify_protocol_version, spawn_p2p};
-use blockchain::domain::anchor::{AnchoringParams, RecoveryParams};
+use blockchain::domain::anchor::{AnchoringParams, RecoveryParams, SignerPolicy};
 use blockchain::domain::bft::{BftVote, VoteKind};
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::error::DomainError;
@@ -88,13 +88,18 @@ fn genesis(seeds: &[MlDsaSecretSeed]) -> Genesis {
         rotation: RotationParams::default(),
         vault_rotation: VaultRotationParams::default(),
         anchoring: AnchoringParams {
-            keys: vec![
-                TaprootKeypair::generate()
-                    .unwrap()
-                    .x_only_public_key()
-                    .unwrap()
-                    .serialize(),
-            ],
+            signers: Some(SignerPolicy::new(
+                (0..3)
+                    .map(|_| {
+                        TaprootKeypair::generate()
+                            .unwrap()
+                            .x_only_public_key()
+                            .unwrap()
+                            .serialize()
+                    })
+                    .collect(),
+                2,
+            )),
             max_gap_blocks: 32,
             recovery: Some(RecoveryParams {
                 keys: vec![
@@ -259,20 +264,58 @@ fn invalid_genesis_files_are_rejected() {
         },
         "two genesis vaults",
     );
+    // The signers' address is derived and checked; the mutations below drop it so the
+    // policy rule itself is what rejects them.
+    let signers = |v: &mut serde_json::Value| {
+        v["anchoring"]["signers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("address");
+    };
     reject(
         &|v| {
-            let k = v["anchoring"]["keys"][0].clone();
-            v["anchoring"]["keys"].as_array_mut().unwrap().push(k);
+            signers(v);
+            let k = v["anchoring"]["signers"]["keys"][0].clone();
+            v["anchoring"]["signers"]["keys"][1] = k;
         },
-        "a duplicated anchor key",
+        "a duplicated anchor signer key",
     );
     reject(
-        &|v| v["anchoring"]["keys"][0] = "00".repeat(32).into(),
-        "an anchor key that is not a valid x-only key",
+        &|v| {
+            signers(v);
+            v["anchoring"]["signers"]["keys"][0] = "00".repeat(32).into();
+        },
+        "an anchor signer key that is not a valid x-only key",
     );
     reject(
-        &|v| v["anchoring"]["keys"][0] = "abcd".into(),
-        "a short anchor key",
+        &|v| v["anchoring"]["signers"]["keys"][0] = "abcd".into(),
+        "a short anchor signer key",
+    );
+    reject(
+        &|v| {
+            signers(v);
+            v["anchoring"]["signers"]["threshold"] = 4.into();
+        },
+        "a signer threshold above the number of keys",
+    );
+    reject(
+        &|v| {
+            let other = v["anchoring"]["recovery"]["address"].clone();
+            v["anchoring"]["signers"]["address"] = other;
+        },
+        "a signers address that does not match the keys",
+    );
+    reject(
+        &|v| {
+            signers(v);
+            let k = v["anchoring"]["recovery"]["keys"][0].clone();
+            v["anchoring"]["signers"]["keys"][2] = k;
+        },
+        "a key that is both an anchor signer and a recovery key",
+    );
+    reject(
+        &|v| v["anchoring"]["keys"] = serde_json::json!(["ab".repeat(32)]),
+        "the pre-R8 anchoring.keys field",
     );
     reject(
         &|v| v["anchoring"]["max_gap_blocks"] = 0.into(),

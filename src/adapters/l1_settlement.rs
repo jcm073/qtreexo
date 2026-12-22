@@ -1,11 +1,11 @@
 use crate::adapters::bitcoin_taproot::{
     ANCHOR_DUST_SATS, BitcoinNetwork, L1FundingUtxo, L1OutputMode, TaprootKeypair,
-    build_and_sign_p2mr_anchor_tx, build_and_sign_taproot_anchor_tx, parse_anchor_op_return_script,
-    parse_pegin_op_return_script, script_address,
+    build_and_sign_anchor_tx, parse_anchor_op_return_script, parse_pegin_op_return_script,
+    script_address,
 };
 use crate::domain::anchor::{AnchorRecord, AnchoringRules};
 use crate::domain::anchor_recovery::{
-    KeyEpochs, OutputKey, RecoveryRecord, anchor_output_key, p2tr_output_key, p2tr_script,
+    KeyEpochs, OutputKey, RecoveryRecord, SignerPolicy, p2tr_output_key, p2tr_script,
     parse_recovery_tx,
 };
 use crate::domain::crypto::Hash256;
@@ -20,6 +20,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+/// `k` items of `items` drawn uniformly at random (all of them, in order, if `k >= len`).
+fn random_subset<T>(mut items: Vec<T>, k: usize) -> Vec<T> {
+    if k >= items.len() {
+        return items;
+    }
+    // Partial Fisher-Yates: the first `k` slots end up a uniform sample.
+    for i in 0..k {
+        let mut b = [0u8; 8];
+        let r = getrandom::fill(&mut b).map_or(0, |()| u64::from_le_bytes(b));
+        let j = i + (r % (items.len() - i) as u64) as usize;
+        items.swap(i, j);
+    }
+    items.truncate(k);
+    items
+}
 
 /// Whether a deposit confirmed at `block_height` matures inside the L2 Peg-In window
 /// `(prev_l1_anchor, current_l1_height]` (`prev_l1_anchor == 0`: everything matured so far).
@@ -361,8 +377,11 @@ pub struct EsploraConfig {
     pub network: BitcoinNetwork,
     pub output_mode: L1OutputMode,
     pub chain_id: u32,
-    /// Anchor signing keys (R7: several, the one in the set in force signs).
+    /// Anchor signer keys held by this Bridge (R8: a threshold of the policy in force signs).
     pub anchor_keypairs: Vec<TaprootKeypair>,
+    /// Signer policies beyond those of the genesis and the release amendments: the ones
+    /// installed by recovery transactions, which appear on Bitcoin only as output keys.
+    pub anchor_policies: Vec<SignerPolicy>,
     pub anchor_fee_sats: u64,
     pub timeout_secs: u64,
     pub initial_l1_height: u64,
@@ -376,6 +395,7 @@ impl EsploraConfig {
             output_mode: L1OutputMode::TaprootP2tr,
             chain_id,
             anchor_keypairs: Vec::new(),
+            anchor_policies: Vec::new(),
             anchor_fee_sats: 1_000,
             timeout_secs: 10,
             initial_l1_height: 0,
@@ -400,6 +420,8 @@ pub struct BitcoinEsploraSettlement {
     /// Vault scripts to scan (set by the node from the chain's vault schedule).
     watched_vaults: RwLock<Vec<(Vec<u8>, Address)>>,
     anchor_keypairs: Vec<TaprootKeypair>,
+    /// Configured signer policies plus those named by the anchoring rules (`set_anchoring`).
+    anchor_policies: RwLock<Vec<SignerPolicy>>,
     anchor_fee_sats: u64,
     cached_tip_height: AtomicU64,
     latest_anchor_txid: RwLock<Hash256>,
@@ -441,6 +463,7 @@ impl BitcoinEsploraSettlement {
             chain_id: config.chain_id,
             watched_vaults: RwLock::new(Vec::new()),
             anchor_keypairs: config.anchor_keypairs,
+            anchor_policies: RwLock::new(config.anchor_policies),
             anchor_fee_sats: config.anchor_fee_sats,
             cached_tip_height: AtomicU64::new(config.initial_l1_height),
             latest_anchor_txid: RwLock::new([0u8; 32]),
@@ -609,37 +632,69 @@ impl BitcoinEsploraSettlement {
         Ok(())
     }
 
-    /// The configured anchor key in the anchor set in force (counting recoveries with a single
-    /// confirmation); any configured key on networks that do not enforce anchors.
-    pub fn signing_keypair(&self) -> Result<&TaprootKeypair, SettlementError> {
+    /// The signer policy this Bridge anchors with and the `threshold` keys that sign (R8):
+    /// a known policy whose script is in the anchor set in force (counting recoveries with a
+    /// single confirmation) and of which it holds at least `threshold` keys. When it holds
+    /// more, the signers are drawn at random so the witness does not reveal a fixed subset
+    /// (§17.15). On a network without anchoring rules and no configured policy, the first key
+    /// alone (1 of 1).
+    pub fn signing_plan(&self) -> Result<(SignerPolicy, Vec<&TaprootKeypair>), SettlementError> {
         if self.anchor_keypairs.is_empty() {
             return Err(SettlementError::NotConfigured(
-                "Bitcoin L1 anchor keypair (--l1-anchor-sk) is not configured".into(),
+                "Bitcoin L1 anchor signer keys (--l1-anchor-sk) are not configured".into(),
             ));
         }
+        let held: Vec<([u8; 32], &TaprootKeypair)> = self
+            .anchor_keypairs
+            .iter()
+            .filter_map(|kp| kp.x_only_public_key().ok().map(|x| (x.serialize(), kp)))
+            .collect();
         let current: Option<Vec<OutputKey>> = self
             .anchor_scan
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|s| s.signing_epochs.current_keys().to_vec()));
-        let Some(current) = current else {
-            return Ok(&self.anchor_keypairs[0]);
-        };
-        self.anchor_keypairs
-            .iter()
-            .find(|kp| {
-                kp.x_only_public_key()
-                    .ok()
-                    .and_then(|x| anchor_output_key(&x.serialize()).ok())
-                    .is_some_and(|k| current.contains(&k))
-            })
-            .ok_or_else(|| {
-                SettlementError::NotConfigured(
-                    "none of the configured anchor keys (--l1-anchor-sk) is in the anchor set \
-                     in force"
-                        .into(),
-                )
-            })
+        let mut policies = self
+            .anchor_policies
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+        if policies.is_empty() && current.is_none() {
+            policies.push(SignerPolicy::new(vec![held[0].0], 1));
+        }
+        let mut best_short: Option<(SignerPolicy, usize)> = None;
+        for policy in policies {
+            if let Some(current) = &current {
+                let in_force = policy.output_key().is_ok_and(|k| current.contains(&k));
+                if !in_force {
+                    continue;
+                }
+            }
+            let mine: Vec<&TaprootKeypair> = held
+                .iter()
+                .filter(|(x, _)| policy.keys.contains(x))
+                .map(|(_, kp)| *kp)
+                .collect();
+            if mine.len() >= usize::from(policy.threshold) {
+                let signers = random_subset(mine, usize::from(policy.threshold));
+                return Ok((policy, signers));
+            }
+            if best_short.as_ref().is_none_or(|(_, n)| mine.len() > *n) {
+                best_short = Some((policy, mine.len()));
+            }
+        }
+        Err(SettlementError::NotConfigured(match best_short {
+            Some((policy, n)) => format!(
+                "the anchor signer policy in force ({} of {}) needs {} signatures and this \
+                 Bridge holds {n} of its keys (--l1-anchor-sk)",
+                policy.threshold,
+                policy.keys.len(),
+                policy.threshold
+            ),
+            None => "no known anchor signer policy is in the anchor set in force: pass the one \
+                     a recovery installed with --l1-anchor-policy"
+                .into(),
+        }))
     }
 
     /// Queries the Esplora `/blocks/tip/height` endpoint and updates the atomic cache.
@@ -961,6 +1016,13 @@ impl L1Settlement for BitcoinEsploraSettlement {
     }
 
     fn set_anchoring(&self, rules: &AnchoringRules) {
+        if let Ok(mut policies) = self.anchor_policies.write() {
+            for p in rules.known_policies() {
+                if !policies.contains(&p) {
+                    policies.push(p);
+                }
+            }
+        }
         let genesis = match rules.key_epochs() {
             Ok(e) => e,
             Err(e) => {
@@ -1041,13 +1103,12 @@ impl L1Settlement for BitcoinEsploraSettlement {
         &self,
         commitment: &L2AnchorCommitment,
     ) -> Result<L1AnchorRecord, SettlementError> {
-        let kp = self.signing_keypair()?;
+        let (policy, signers) = self.signing_plan()?;
 
-        let signer_addr = kp
-            .p2tr_address(self.network)
+        let signer_spk = policy
+            .script_pubkey()
             .map_err(|e| SettlementError::Taproot(e.to_string()))?;
-        let signer_spk = kp
-            .p2tr_script_pubkey()
+        let signer_addr = Address::from_script(&signer_spk, self.network.to_bitcoin_network())
             .map_err(|e| SettlementError::Taproot(e.to_string()))?;
 
         let utxos = self
@@ -1072,23 +1133,14 @@ impl L1Settlement for BitcoinEsploraSettlement {
             script_pubkey: signer_spk.clone(),
         };
 
-        let (tx, anchor_spk) = match self.output_mode {
-            L1OutputMode::TaprootP2tr => build_and_sign_taproot_anchor_tx(
-                kp,
-                None,
-                &funding,
-                commitment,
-                self.anchor_fee_sats,
-                signer_spk,
-            ),
-            L1OutputMode::Bip360P2mr => build_and_sign_p2mr_anchor_tx(
-                kp,
-                &funding,
-                commitment,
-                self.anchor_fee_sats,
-                signer_spk,
-            ),
-        }
+        let (tx, anchor_spk) = build_and_sign_anchor_tx(
+            self.output_mode,
+            &policy,
+            &signers,
+            &funding,
+            commitment,
+            self.anchor_fee_sats,
+        )
         .map_err(|e| SettlementError::Taproot(e.to_string()))?;
 
         let txid = self

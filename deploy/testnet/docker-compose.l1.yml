@@ -78,7 +78,8 @@ services:
       testnet:
         ipv4_address: 172.28.0.21
 
-  # Creates the regtest wallet, matures coinbase, funds the anchor keys (A, B, C, D) with several
+  # Creates the regtest wallet, matures coinbase, checks the anchor signer addresses against
+  # Bitcoin Core, funds the anchor policies (A, B, C, D) with several
   # confirmed UTXOs and the recovery script with one, then mines one block every L1_BLOCK_SECS (healthy once funded).
   l1-miner:
     <<: *bitcoin-image
@@ -88,9 +89,14 @@ services:
     environment:
       L1_ANCHOR_ADDRESS: ${L1_ANCHOR_ADDRESS:?run ./gen-keys.sh first}
       L1_ANCHOR_XONLY: ${L1_ANCHOR_XONLY:?run ./gen-keys.sh first}
+      L1_SIGNER2_XONLY: ${L1_SIGNER2_XONLY:?run ./gen-keys.sh first}
+      L1_SIGNER3_XONLY: ${L1_SIGNER3_XONLY:?run ./gen-keys.sh first}
       L1_ANCHOR2_ADDRESS: ${L1_ANCHOR2_ADDRESS:?run ./gen-keys.sh first}
+      L1_ANCHOR2_XONLY: ${L1_ANCHOR2_XONLY:?run ./gen-keys.sh first}
       L1_ANCHOR3_ADDRESS: ${L1_ANCHOR3_ADDRESS:?run ./gen-keys.sh first}
+      L1_ANCHOR3_XONLY: ${L1_ANCHOR3_XONLY:?run ./gen-keys.sh first}
       L1_ANCHOR4_ADDRESS: ${L1_ANCHOR4_ADDRESS:?run ./gen-keys.sh first}
+      L1_ANCHOR4_XONLY: ${L1_ANCHOR4_XONLY:?run ./gen-keys.sh first}
       L1_RECOVERY_ADDRESS: ${L1_RECOVERY_ADDRESS:?run ./gen-keys.sh first}
       L1_BLOCK_SECS: ${L1_BLOCK_SECS:-5}
     depends_on:
@@ -117,9 +123,12 @@ services:
         condition: service_healthy
     environment:
       <<: *l1-env
-      # Anchor keys A (genesis), B, C (R7 recoveries) and D (R7b release amendment): the
-      # Bridge signs with the one in force.
-      QTREEXO_L1_ANCHOR_SK: ${L1_ANCHOR_SK:?run ./gen-keys.sh first},${L1_ANCHOR2_SK:?run ./gen-keys.sh first},${L1_ANCHOR3_SK:?run ./gen-keys.sh first},${L1_ANCHOR4_SK:?run ./gen-keys.sh first}
+      # Anchor signer keys: A1..A3 (genesis 2-of-3, R8), B, C (R7 recoveries) and D (R7b
+      # release amendment). The Bridge signs with a threshold of the policy in force; B and C
+      # come from recoveries, so their policies are passed (the genesis and the amendment
+      # name theirs).
+      QTREEXO_L1_ANCHOR_SK: ${L1_ANCHOR_SK:?run ./gen-keys.sh first},${L1_SIGNER2_SK:?run ./gen-keys.sh first},${L1_SIGNER3_SK:?run ./gen-keys.sh first},${L1_ANCHOR2_SK:?run ./gen-keys.sh first},${L1_ANCHOR3_SK:?run ./gen-keys.sh first},${L1_ANCHOR4_SK:?run ./gen-keys.sh first}
+      QTREEXO_L1_ANCHOR_POLICY: ${L1_ANCHOR2_POLICY:?run ./gen-keys.sh first};${L1_ANCHOR3_POLICY:?run ./gen-keys.sh first}
       QTREEXO_L1_ANCHOR_INTERVAL: ${L1_ANCHOR_INTERVAL:-4}
       QTREEXO_ZK_PROVER: "true"
       QTREEXO_ZK_EPOCH_BLOCKS: ${ZK_EPOCH_BLOCKS:-8}

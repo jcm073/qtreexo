@@ -432,7 +432,7 @@ pub enum SyncRequest {
         block_hash: Hash256,
         missing_indices: Vec<u32>,
     },
-    /// Optional 25-byte W3C trace context wrapper for `/qtreexo/sync/1.0.0` (opaque non-recursive payload).
+    /// Optional 25-byte W3C trace context wrapper for `/qtreexo/<chain_id>/sync/1.0.0` (opaque non-recursive payload).
     Traced {
         ctx: WireTraceContext,
         payload: Vec<u8>,

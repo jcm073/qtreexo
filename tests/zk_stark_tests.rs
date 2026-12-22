@@ -1,8 +1,8 @@
 use bitcoin::Txid;
 use bitcoin::hashes::Hash as _;
 use blockchain::adapters::bitcoin_taproot::{
-    L1FundingUtxo, TaprootKeypair, build_and_sign_p2mr_anchor_tx, build_and_sign_taproot_anchor_tx,
-    verify_p2mr_anchor_tx, verify_taproot_anchor_tx, verify_taproot_key_spend,
+    L1FundingUtxo, L1OutputMode, TaprootKeypair, build_and_sign_anchor_tx, verify_p2mr_anchor_tx,
+    verify_taproot_anchor_tx,
 };
 use blockchain::adapters::grpc_api::proto::qtreexo_node_client::QtreexoNodeClient;
 use blockchain::adapters::grpc_api::proto::{
@@ -11,6 +11,8 @@ use blockchain::adapters::grpc_api::proto::{
 };
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::l1_settlement::StaticL1Settlement;
+use blockchain::adapters::threshold_spend::verify_input as verify_threshold_spend;
+use blockchain::domain::anchor::SignerPolicy;
 
 fn test_vault() -> blockchain::domain::vault::VaultDescriptor {
     use blockchain::domain::vault::{VaultDescriptor, x_only_public_key};
@@ -1064,36 +1066,33 @@ async fn epoch_proving_worker_rest_grpc_l1_qtrz_anchor_and_rollback() {
 
     // Sign and verify real BIP-341 Taproot P2TR & BIP-360 P2MR Bitcoin L1 anchor transactions with QTRZ!
     let fed_kp = TaprootKeypair::generate().expect("fed kp");
+    let signers = SignerPolicy::new(vec![fed_kp.x_only_public_key().unwrap().serialize()], 1);
     let funding = L1FundingUtxo {
         txid: Txid::from_byte_array([0x44; 32]),
         vout: 0,
         value_sats: 25_000,
-        script_pubkey: fed_kp.p2tr_script_pubkey().expect("fed spk"),
+        script_pubkey: signers.script_pubkey().expect("signers spk"),
     };
-    let (p2tr_tx, _) = build_and_sign_taproot_anchor_tx(
-        &fed_kp,
-        None,
+    let (p2tr_tx, _) = build_and_sign_anchor_tx(
+        L1OutputMode::TaprootP2tr,
+        &signers,
+        &[&fed_kp],
         &funding,
         &commitment,
         1_000,
-        funding.script_pubkey.clone(),
     )
     .expect("build QTRZ P2TR tx");
-    verify_taproot_anchor_tx(
-        &p2tr_tx,
-        fed_kp.x_only_public_key().expect("xonly"),
-        &commitment,
-    )
-    .expect("verify QTRZ P2TR outputs");
-    verify_taproot_key_spend(&p2tr_tx, 0, &[funding.to_prevout()])
-        .expect("verify QTRZ P2TR Schnorr signature");
+    verify_taproot_anchor_tx(&p2tr_tx, &commitment).expect("verify QTRZ P2TR outputs");
+    verify_threshold_spend(&p2tr_tx, 0, &[funding.to_prevout()], &signers)
+        .expect("verify QTRZ P2TR script-path signature");
 
-    let (p2mr_tx, _) = build_and_sign_p2mr_anchor_tx(
-        &fed_kp,
+    let (p2mr_tx, _) = build_and_sign_anchor_tx(
+        L1OutputMode::Bip360P2mr,
+        &signers,
+        &[&fed_kp],
         &funding,
         &commitment,
         1_000,
-        funding.script_pubkey.clone(),
     )
     .expect("build QTRZ P2MR tx");
     verify_p2mr_anchor_tx(&p2mr_tx, &commitment).expect("verify QTRZ BIP-360 P2MR outputs");

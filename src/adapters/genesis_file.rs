@@ -5,7 +5,9 @@
 //! whitespace or key order in the file never matters.
 
 use crate::adapters::bitcoin_taproot::{BitcoinNetwork, vault_address};
-use crate::domain::anchor::{AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS, RecoveryParams};
+use crate::domain::anchor::{
+    AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS, RecoveryParams, SignerPolicy,
+};
 use crate::domain::anchor_recovery::DEFAULT_MAX_REVOKE_L1_BLOCKS;
 use crate::domain::crypto::MlDsaPublicKey;
 use crate::domain::genesis::Genesis;
@@ -135,19 +137,33 @@ impl Default for GenesisVaultRotationJson {
     }
 }
 
-/// L1 anchoring authority (`anchoring` section; optional: no keys = anchors not enforced).
+/// L1 anchoring authority (`anchoring` section; optional: no signers = anchors not enforced).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GenesisAnchoringJson {
-    /// x-only secp256k1 keys (hex) whose P2TR key-path spends authorize an anchor (at most 3).
-    #[serde(default)]
-    pub keys: Vec<String>,
+    /// m-of-n anchor signers (R8): an anchor spends an output of their `multi_a` script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signers: Option<GenesisSignersJson>,
     /// Warn when the newest anchored height lags the tip by more than this (monitoring only).
     #[serde(default = "default_max_gap")]
     pub max_gap_blocks: u64,
-    /// Cold m-of-n quorum that replaces the anchor keys on Bitcoin (R7; required with keys).
+    /// Cold m-of-n quorum that replaces the anchor signers on Bitcoin (R7; required with them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<GenesisRecoveryJson>,
+}
+
+/// `anchoring.signers` section.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisSignersJson {
+    /// x-only secp256k1 keys (hex) of the anchor signers, in script order (1..=5).
+    pub keys: Vec<String>,
+    /// Signatures an anchor needs (1..=keys).
+    pub threshold: u8,
+    /// Derived P2TR address of the signers' script on `btc_network` (fund it so the Bridge
+    /// can anchor). Informational: written by `genesis init`; must match when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 /// `anchoring.recovery` section.
@@ -167,17 +183,34 @@ pub struct GenesisRecoveryJson {
     pub address: Option<String>,
 }
 
-fn recovery_address(
-    r: &RecoveryParams,
+/// P2TR address of an m-of-n quorum script (anchor signers or recovery custodians).
+fn policy_address(p: &SignerPolicy, network: BitcoinNetwork) -> Result<String, GenesisFileError> {
+    let script = p.script_pubkey().map_err(|e| invalid(e.to_string()))?;
+    bitcoin::Address::from_script(&script, network.to_bitcoin_network())
+        .map(|a| a.to_string())
+        .map_err(|e| invalid(e.to_string()))
+}
+
+/// Checks an informational `address` field against the quorum it must belong to.
+fn check_address(
+    field: &str,
+    stated: Option<&String>,
+    policy: &SignerPolicy,
     network: BitcoinNetwork,
-) -> Result<String, GenesisFileError> {
-    let key = r.output_key().map_err(|e| invalid(e.to_string()))?;
-    bitcoin::Address::from_script(
-        &crate::domain::anchor_recovery::p2tr_script(&key),
-        network.to_bitcoin_network(),
-    )
-    .map(|a| a.to_string())
-    .map_err(|e| invalid(e.to_string()))
+) -> Result<(), GenesisFileError> {
+    let Some(addr) = stated else {
+        return Ok(());
+    };
+    if let Some(why) = policy.fault() {
+        return Err(invalid(format!("{field}: the quorum {}", why.as_str())));
+    }
+    let derived = policy_address(policy, network)?;
+    if addr.trim() != derived {
+        return Err(invalid(format!(
+            "{field} {addr} does not match the keys (derived {derived})"
+        )));
+    }
+    Ok(())
 }
 
 fn default_max_gap() -> u64 {
@@ -203,7 +236,7 @@ fn parse_x_only_list(keys: &[String], field: &str) -> Result<Vec<[u8; 32]>, Gene
 impl Default for GenesisAnchoringJson {
     fn default() -> Self {
         Self {
-            keys: Vec::new(),
+            signers: None,
             max_gap_blocks: DEFAULT_ANCHOR_MAX_GAP_BLOCKS,
             recovery: None,
         }
@@ -287,7 +320,22 @@ impl GenesisJson {
                     .map_err(|e| invalid(format!("vaults[{i}]: {e}")))?,
             );
         }
-        let anchor_keys = parse_x_only_list(&self.anchoring.keys, "anchoring.keys")?;
+        let signers = match &self.anchoring.signers {
+            Some(s) => {
+                let policy = SignerPolicy::new(
+                    parse_x_only_list(&s.keys, "anchoring.signers.keys")?,
+                    s.threshold,
+                );
+                check_address(
+                    "anchoring.signers.address",
+                    s.address.as_ref(),
+                    &policy,
+                    network,
+                )?;
+                Some(policy)
+            }
+            None => None,
+        };
         let recovery = match &self.anchoring.recovery {
             Some(r) => {
                 let params = RecoveryParams {
@@ -295,16 +343,12 @@ impl GenesisJson {
                     threshold: r.threshold,
                     max_revoke_l1_blocks: r.max_revoke_l1_blocks,
                 };
-                if let Some(addr) = &r.address {
-                    params.validate().map_err(|e| invalid(e.to_string()))?;
-                    let derived = recovery_address(&params, network)?;
-                    if addr.trim() != derived {
-                        return Err(invalid(format!(
-                            "anchoring.recovery.address {addr} does not match the keys \
-                             (derived {derived})"
-                        )));
-                    }
-                }
+                check_address(
+                    "anchoring.recovery.address",
+                    r.address.as_ref(),
+                    &params.policy(),
+                    network,
+                )?;
                 Some(params)
             }
             None => None,
@@ -324,7 +368,7 @@ impl GenesisJson {
                 emergency_delay_l1_blocks: self.vault_rotation.emergency_delay_l1_blocks,
             },
             anchoring: AnchoringParams {
-                keys: anchor_keys,
+                signers,
                 max_gap_blocks: self.anchoring.max_gap_blocks,
                 recovery,
             },
@@ -368,7 +412,18 @@ impl GenesisJson {
                 emergency_delay_l1_blocks: genesis.vault_rotation.emergency_delay_l1_blocks,
             },
             anchoring: GenesisAnchoringJson {
-                keys: genesis.anchoring.keys.iter().map(hex::encode).collect(),
+                signers: genesis
+                    .anchoring
+                    .signers
+                    .as_ref()
+                    .map(|p| {
+                        Ok::<_, GenesisFileError>(GenesisSignersJson {
+                            keys: p.keys.iter().map(hex::encode).collect(),
+                            threshold: p.threshold,
+                            address: Some(policy_address(p, network)?),
+                        })
+                    })
+                    .transpose()?,
                 max_gap_blocks: genesis.anchoring.max_gap_blocks,
                 recovery: genesis
                     .anchoring
@@ -379,7 +434,7 @@ impl GenesisJson {
                             keys: r.keys.iter().map(hex::encode).collect(),
                             threshold: r.threshold,
                             max_revoke_l1_blocks: r.max_revoke_l1_blocks,
-                            address: Some(recovery_address(r, network)?),
+                            address: Some(policy_address(&r.policy(), network)?),
                         })
                     })
                     .transpose()?,

@@ -1,21 +1,22 @@
-//! `qtreexo anchoring ...`: anchoring status, anchor-key recovery (R7) and anchor drills.
+//! `qtreexo anchoring ...`: anchoring status, anchor signer recovery (R7, R8) and anchor drills.
 
 use crate::{RpcTarget, http_call, read_text, secret32};
+use bitcoin::hashes::Hash;
 use blockchain::adapters::anchor_recovery_tx::{
     RecoveryPackage, RecoveryPlan, build_recovery_package,
 };
-use blockchain::adapters::bitcoin_taproot::{BitcoinNetwork, L1FundingUtxo, TaprootKeypair};
+use blockchain::adapters::bitcoin_taproot::{
+    BitcoinNetwork, L1FundingUtxo, L1OutputMode, TaprootKeypair, sign_anchor_tx,
+};
 use blockchain::adapters::checkpoint_file::load_checkpoints_file;
 use blockchain::adapters::genesis_file::load_genesis_file;
-use blockchain::adapters::l1_settlement::{
-    BitcoinEsploraSettlement, EsploraConfig, scan_authorized_anchors,
-};
+use blockchain::adapters::l1_settlement::scan_authorized_anchors;
 use blockchain::adapters::node_actor::AnchoringStatus;
-use blockchain::domain::anchor::{AnchoringRules, RecoveryParams};
+use blockchain::adapters::threshold_spend::multi_a_witness;
+use blockchain::domain::anchor::{AnchoringRules, RecoveryParams, SignerPolicy};
 use blockchain::domain::anchor_recovery::p2tr_script;
 use blockchain::domain::genesis::Genesis;
-use blockchain::domain::l1::L2AnchorCommitment;
-use blockchain::ports::settlement::L1Settlement;
+use blockchain::domain::l1::{L1AnchorRecord, L2AnchorCommitment};
 use clap::Subcommand;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -24,28 +25,52 @@ type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Subcommand)]
 pub enum AnchoringCommand {
-    /// Print the anchoring rules a node enforces: anchor and recovery keys, applied
-    /// recoveries, quarantined anchors and an anchor above the tip (a misused anchor key)
+    /// Print the anchoring rules a node enforces: anchor signer policies and recovery script,
+    /// applied recoveries, quarantined anchors and an anchor above the tip (misused keys)
     Status {
         #[command(flatten)]
         rpc: RpcTarget,
     },
-    /// Replace the anchor keys through a recovery transaction on Bitcoin (m-of-n quorum)
+    /// Print the P2TR address of a signer policy (`multi_a` script under the NUMS key): the
+    /// output the anchor signers fund and every anchor spends
+    Address {
+        /// Signer policy `<threshold>:<x-only>,...`
+        #[arg(long)]
+        policy: SignerPolicy,
+        /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
+        #[arg(long, default_value = "signet")]
+        btc_network: String,
+    },
+    /// Replace the anchor signers through a recovery transaction on Bitcoin (m-of-n quorum)
     Recover {
         #[command(subcommand)]
         command: RecoverCommand,
     },
-    /// Drill: publish an anchor for an arbitrary (height, hash) with the given anchor key. On
-    /// a test network this simulates a leaked anchor key; never use it on a real network
+    /// Drill: publish an anchor for an arbitrary (height, hash) signed by the given signer
+    /// keys. On a test network this simulates leaked signer keys; with fewer keys than the
+    /// threshold the transaction is built anyway and Bitcoin rejects it. Never use it on a real
+    /// network
     PublishRaw {
         #[arg(long)]
         genesis: PathBuf,
         /// Esplora HTTP API URL (defaults to the genesis network's public Esplora)
         #[arg(long)]
         esplora_url: Option<String>,
-        /// Anchor key (hex secret) that signs the anchor
-        #[arg(long, env = "QTREEXO_L1_ANCHOR_SK", hide_env_values = true)]
-        l1_anchor_sk: String,
+        /// Signer keys (hex secrets) that sign the anchor (repeatable or comma-separated)
+        #[arg(
+            long,
+            env = "QTREEXO_L1_ANCHOR_SK",
+            hide_env_values = true,
+            value_delimiter = ',',
+            required = true
+        )]
+        l1_anchor_sk: Vec<String>,
+        /// Signer policy `<threshold>:<x-only>,...` whose output the anchor spends (default:
+        /// the genesis one)
+        #[arg(long)]
+        policy: Option<String>,
+        #[arg(long, default_value_t = 1_000)]
+        fee_sats: u64,
         #[arg(long)]
         l2_height: u64,
         /// Block hash (hex) the anchor commits to
@@ -74,19 +99,20 @@ pub enum RecoverCommand {
         recovery_keys: Vec<String>,
         #[arg(long)]
         recovery_threshold: Option<u8>,
-        /// x-only anchor key (hex) to install. Repeatable (1..=3)
-        #[arg(long = "new-anchor-key", required = true)]
-        new_anchor_keys: Vec<String>,
+        /// Anchor signer policy `<threshold>:<x-only>,<x-only>,...` to install. Repeatable
+        /// (1..=3); each one gets an output funding its first anchors
+        #[arg(long = "new-anchor-signers", required = true)]
+        new_anchor_signers: Vec<String>,
         /// x-only keys (hex) of the next recovery script (default: the same quorum)
         #[arg(long = "next-recovery-key")]
         next_recovery_keys: Vec<String>,
         #[arg(long)]
         next_recovery_threshold: Option<u8>,
-        /// Void the anchors of the replaced keys from this Bitcoin height on (`0`: planned
+        /// Void the anchors of the replaced signers from this Bitcoin height on (`0`: planned
         /// rotation, nothing revoked). At most `max_revoke_l1_blocks` below the recovery
         #[arg(long, default_value_t = 0)]
         revoke_from_l1: u32,
-        /// Value of each new anchor key output (funds its first anchors)
+        /// Value of each new anchor signer output (funds its first anchors)
         #[arg(long, default_value_t = 20_000)]
         anchor_output_sats: u64,
         #[arg(long, default_value_t = 2_000)]
@@ -94,7 +120,7 @@ pub enum RecoverCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Review a package offline: what it spends, which anchor keys and next quorum it
+    /// Review a package offline: what it spends, which anchor signers and next quorum it
     /// installs, what it revokes, the fee and the signatures so far
     Show {
         /// Package file (`-` = stdin)
@@ -123,10 +149,11 @@ pub enum RecoverCommand {
         /// Secret key (hex) of one recovery key
         #[arg(long, env = "QTREEXO_RECOVERY_SK", hide_env_values = true)]
         recovery_sk: String,
-        /// Refuse to sign unless the package installs exactly these x-only anchor keys
-        /// (repeatable): protects against a coordinator swapping the new key
-        #[arg(long = "expect-new-anchor-key")]
-        expect_new_anchor_keys: Vec<String>,
+        /// Refuse to sign unless the package installs exactly these anchor signer policies
+        /// `<threshold>:<x-only>,...` (repeatable): protects against a coordinator swapping a
+        /// key, the key order or the threshold
+        #[arg(long = "expect-new-anchor-signers")]
+        expect_new_anchor_signers: Vec<String>,
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -152,6 +179,16 @@ fn parse_x_only(values: &[String], flag: &str) -> CliResult<Vec<[u8; 32]>> {
             bitcoin::secp256k1::XOnlyPublicKey::from_slice(&key)
                 .map_err(|_| format!("{flag}: invalid x-only key"))?;
             Ok(key)
+        })
+        .collect()
+}
+
+fn parse_policies(values: &[String], flag: &str) -> CliResult<Vec<SignerPolicy>> {
+    values
+        .iter()
+        .map(|v| {
+            v.parse::<SignerPolicy>()
+                .map_err(|e| format!("{flag}: {e}").into())
         })
         .collect()
 }
@@ -203,34 +240,98 @@ pub fn run_anchoring_command(cmd: AnchoringCommand) -> CliResult<()> {
             if let Some(a) = &status.anchor_ahead_of_tip {
                 eprintln!(
                     "WARNING: authorized anchor of L2 height {} (Bitcoin {} at {}) is above the \
-                     tip: an anchor key was misused. Recover the anchor keys with \
+                     tip: anchor signer keys were misused. Recover the anchor signers with \
                      --revoke-from-l1 <= {}",
                     a.l2_height, a.l1_txid, a.l1_height, a.l1_height
                 );
             }
+        }
+        AnchoringCommand::Address {
+            policy,
+            btc_network,
+        } => {
+            let network = BitcoinNetwork::from_str(&btc_network)?;
+            let address = bitcoin::Address::from_script(
+                &policy.script_pubkey()?,
+                network.to_bitcoin_network(),
+            )?;
+            println!("{address}");
         }
         AnchoringCommand::Recover { command } => run_recover_command(command)?,
         AnchoringCommand::PublishRaw {
             genesis,
             esplora_url: url,
             l1_anchor_sk,
+            policy,
+            fee_sats,
             l2_height,
             l2_block_hash,
         } => {
             let genesis = load_genesis_file(&genesis)?;
             let (network, url) = esplora_url(&genesis, url)?;
-            let mut cfg = EsploraConfig::new(url, network, genesis.chain_id);
-            cfg.anchor_keypairs = vec![TaprootKeypair::from_hex(l1_anchor_sk.trim())?];
-            // No anchoring rules set: the given key signs, whatever the set in force.
-            let settlement = BitcoinEsploraSettlement::new(cfg)?;
-            let record = settlement.publish_anchor_commitment(&L2AnchorCommitment {
+            let policy = match policy {
+                Some(p) => p
+                    .parse::<SignerPolicy>()
+                    .map_err(|e| format!("--policy: {e}"))?,
+                None => genesis
+                    .anchoring
+                    .signers
+                    .clone()
+                    .ok_or("this genesis has no anchor signers: pass --policy")?,
+            };
+            let keypairs = l1_anchor_sk
+                .iter()
+                .map(|k| TaprootKeypair::from_hex(k.trim()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let signers: Vec<&TaprootKeypair> = keypairs.iter().collect();
+            let commitment = L2AnchorCommitment {
                 chain_id: genesis.chain_id,
                 l2_height,
                 l2_block_hash: crate::parse_hash32(&l2_block_hash, "--l2-block-hash")?,
                 utreexo_root_hash: [0; 32],
                 pegout_merkle_root: [0; 32],
                 zk_anchor: None,
-            })?;
+            };
+            let script = policy.script_pubkey()?;
+            let address = bitcoin::Address::from_script(&script, network.to_bitcoin_network())?;
+            let client = esplora_client::Builder::new(&url).build_blocking();
+            let utxo = client
+                .get_address_utxos(&address)?
+                .into_iter()
+                .filter(|u| u.status.confirmed)
+                .max_by_key(|u| u.value)
+                .ok_or_else(|| format!("no confirmed output at the signers' address {address}"))?;
+            let funding = L1FundingUtxo {
+                txid: utxo.txid,
+                vout: utxo.vout,
+                value_sats: utxo.value.to_sat(),
+                script_pubkey: script,
+            };
+            let (mut tx, anchor_spk, signatures) = sign_anchor_tx(
+                L1OutputMode::TaprootP2tr,
+                &policy,
+                &signers,
+                &funding,
+                &commitment,
+                fee_sats,
+            )?;
+            let used = &signatures[..signatures.len().min(usize::from(policy.threshold))];
+            if used.len() < usize::from(policy.threshold) {
+                eprintln!(
+                    "drill: {} of {} signatures; Bitcoin must reject this anchor",
+                    used.len(),
+                    policy.threshold
+                );
+            }
+            tx.input[0].witness = multi_a_witness(&policy, used)?;
+            let txid = client.broadcast(&tx)?;
+            let record = L1AnchorRecord {
+                commitment,
+                bitcoin_txid: txid.to_byte_array(),
+                bitcoin_txid_display: txid.to_string(),
+                taproot_script_pubkey_hex: hex::encode(anchor_spk.as_bytes()),
+                broadcast: true,
+            };
             println!("{}", serde_json::to_string_pretty(&record)?);
         }
     }
@@ -245,7 +346,7 @@ fn run_recover_command(cmd: RecoverCommand) -> CliResult<()> {
             esplora_url: url,
             recovery_keys,
             recovery_threshold,
-            new_anchor_keys,
+            new_anchor_signers,
             next_recovery_keys,
             next_recovery_threshold,
             revoke_from_l1,
@@ -287,7 +388,7 @@ fn run_recover_command(cmd: RecoverCommand) -> CliResult<()> {
                 max_revoke_l1_blocks: base.max_revoke_l1_blocks,
             }
             .validate()?;
-            let new_anchor_keys = parse_x_only(&new_anchor_keys, "--new-anchor-key")?;
+            let new_anchor_signers = parse_policies(&new_anchor_signers, "--new-anchor-signers")?;
 
             // The recovery script in force must be the one being spent (a stale quorum
             // would build a transaction nobody honours).
@@ -346,7 +447,7 @@ fn run_recover_command(cmd: RecoverCommand) -> CliResult<()> {
                     value_sats: utxo.value.to_sat(),
                     script_pubkey: script,
                 },
-                new_anchor_keys: &new_anchor_keys,
+                new_anchor_signers: &new_anchor_signers,
                 anchor_output_sats,
                 next_keys: &next_keys,
                 next_threshold,
@@ -398,30 +499,27 @@ fn run_recover_command(cmd: RecoverCommand) -> CliResult<()> {
         RecoverCommand::Sign {
             package,
             recovery_sk,
-            expect_new_anchor_keys,
+            expect_new_anchor_signers,
             out,
         } => {
             let mut pkg = read_package(&package)?;
             eprintln!("{}", pkg.summary()?);
-            if !expect_new_anchor_keys.is_empty() {
-                let mut expected =
-                    parse_x_only(&expect_new_anchor_keys, "--expect-new-anchor-key")?;
-                let mut actual = pkg.new_anchor_keys()?;
-                expected.sort_unstable();
-                actual.sort_unstable();
+            if !expect_new_anchor_signers.is_empty() {
+                let as_text = |v: &[SignerPolicy]| {
+                    let mut t: Vec<String> = v.iter().map(ToString::to_string).collect();
+                    t.sort_unstable();
+                    t
+                };
+                let expected = as_text(&parse_policies(
+                    &expect_new_anchor_signers,
+                    "--expect-new-anchor-signers",
+                )?);
+                let actual = as_text(&pkg.new_anchor_signers()?);
                 if expected != actual {
                     return Err(format!(
-                        "REFUSED: the package installs anchor keys [{}], not the expected [{}]",
-                        actual
-                            .iter()
-                            .map(hex::encode)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        expected
-                            .iter()
-                            .map(hex::encode)
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        "REFUSED: the package installs anchor signers [{}], not the expected [{}]",
+                        actual.join("; "),
+                        expected.join("; ")
                     )
                     .into());
                 }

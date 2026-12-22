@@ -244,7 +244,7 @@ pub struct NodeStatus {
     /// its chain (no automatic revert) and stops serving sync from that height.
     pub anchor_conflict: Option<AnchorConflictInfo>,
     /// Lowest quarantined anchor above the tip: it appeared before its block could exist, so
-    /// an anchor key was misused (R7). Trigger for a recovery transaction.
+    /// anchor signer keys were misused (R7). Trigger for a recovery transaction.
     pub anchor_ahead_of_tip: Option<AnchorAheadInfo>,
 }
 
@@ -261,8 +261,11 @@ pub struct AnchorAheadInfo {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AnchoringStatus {
     pub enforced: bool,
-    /// P2TR output keys (hex) of the anchor keys in force.
+    /// P2TR output keys (hex) of the anchor scripts in force.
     pub anchor_keys: Vec<String>,
+    /// m-of-n signer policies (R8) behind the anchor scripts in force, when the genesis or a
+    /// release amendment names them; a policy installed by a recovery is only an output key.
+    pub signers: Vec<SignerPolicyInfo>,
     /// P2TR output key (hex) of the recovery script in force.
     pub recovery_key: Option<String>,
     pub max_revoke_l1_blocks: Option<u64>,
@@ -273,6 +276,16 @@ pub struct AnchoringStatus {
     pub anchor_ahead_of_tip: Option<AnchorAheadInfo>,
 }
 
+/// An m-of-n anchor signer policy and the output key of its script.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignerPolicyInfo {
+    /// P2TR output key (hex) of the policy's script.
+    pub output_key: String,
+    pub threshold: u8,
+    /// x-only keys (hex), in script order.
+    pub keys: Vec<String>,
+}
+
 /// A release amendment of the anchoring rules.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AmendmentInfo {
@@ -280,7 +293,7 @@ pub struct AmendmentInfo {
     pub hash: String,
     pub from_l1_height: u64,
     pub revoke_from_l1: u64,
-    /// P2TR output keys (hex) of the anchor keys it installs.
+    /// P2TR output keys (hex) of the anchor scripts it installs.
     pub anchor_keys: Vec<String>,
     /// P2TR output key (hex) of the recovery script it installs.
     pub recovery_key: String,
@@ -2746,8 +2759,8 @@ impl NodeActor {
             tip = self.tip.height,
             l1_height = rec.l1_height,
             l1_txid = %display_txid(&rec.l1_txid),
-            "authorized L1 anchor appeared above the tip: an anchor key was misused; \
-             quarantined (not enforced). Recover the anchor keys with a recovery transaction \
+            "authorized L1 anchor appeared above the tip: anchor signer keys were misused; \
+             quarantined (not enforced). Recover the anchor signers with a recovery transaction \
              revoking from before this anchor"
         );
         self.anchors.quarantine(rec.l1_txid);
@@ -2823,9 +2836,23 @@ impl NodeActor {
 
     fn anchoring_status(&self) -> AnchoringStatus {
         let epochs = self.anchors.epochs();
+        let current = epochs.current_keys();
         AnchoringStatus {
             enforced: self.anchoring.enforced(),
-            anchor_keys: epochs.current_keys().iter().map(hex::encode).collect(),
+            anchor_keys: current.iter().map(hex::encode).collect(),
+            signers: self
+                .anchoring
+                .known_policies()
+                .into_iter()
+                .filter_map(|p| {
+                    let key = p.output_key().ok()?;
+                    current.contains(&key).then(|| SignerPolicyInfo {
+                        output_key: hex::encode(key),
+                        threshold: p.threshold,
+                        keys: p.keys.iter().map(hex::encode).collect(),
+                    })
+                })
+                .collect(),
             recovery_key: epochs.current_recovery_key().map(hex::encode),
             max_revoke_l1_blocks: epochs.max_revoke_l1_blocks(),
             amendments: epochs

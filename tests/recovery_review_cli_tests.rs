@@ -1,5 +1,5 @@
 //! R7b: custodians review a recovery package before signing it (`anchoring recover show` and
-//! `anchoring recover sign --expect-new-anchor-key`).
+//! `anchoring recover sign --expect-new-anchor-signers`).
 
 use bitcoin::Txid;
 use bitcoin::hashes::Hash;
@@ -8,7 +8,7 @@ use blockchain::adapters::anchor_recovery_tx::{
 };
 use blockchain::adapters::bitcoin_taproot::{L1FundingUtxo, TaprootKeypair};
 use blockchain::adapters::genesis_file::genesis_to_json;
-use blockchain::domain::anchor::{AnchoringParams, RecoveryParams};
+use blockchain::domain::anchor::{AnchoringParams, RecoveryParams, SignerPolicy};
 use blockchain::domain::anchor_recovery::p2tr_script;
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::genesis::Genesis;
@@ -52,14 +52,19 @@ fn genesis() -> Genesis {
         rotation: Default::default(),
         vault_rotation: Default::default(),
         anchoring: AnchoringParams {
-            keys: vec![x_only(0x0a)],
+            signers: Some(SignerPolicy::new(vec![x_only(0x0a)], 1)),
             max_gap_blocks: 64,
             recovery: Some(quorum()),
         },
     }
 }
 
-fn package(spending: &RecoveryParams, new_key: u8) -> RecoveryPackage {
+/// The 2-of-3 anchor signers the recovery installs.
+fn new_signers() -> SignerPolicy {
+    SignerPolicy::new(vec![x_only(0x0d), x_only(0x0e), x_only(0x0f)], 2)
+}
+
+fn package(spending: &RecoveryParams, new_signers: &SignerPolicy) -> RecoveryPackage {
     build_recovery_package(&RecoveryPlan {
         chain_id: CHAIN,
         btc_network: "regtest".into(),
@@ -70,7 +75,7 @@ fn package(spending: &RecoveryParams, new_key: u8) -> RecoveryPackage {
             value_sats: 50_000,
             script_pubkey: p2tr_script(&spending.output_key().unwrap()),
         },
-        new_anchor_keys: &[x_only(new_key)],
+        new_anchor_signers: std::slice::from_ref(new_signers),
         anchor_output_sats: 10_000,
         next_keys: &spending.keys,
         next_threshold: spending.threshold,
@@ -125,10 +130,10 @@ fn path(p: &Path) -> &str {
 }
 
 #[test]
-fn custodians_review_the_package_and_refuse_a_swapped_anchor_key() {
+fn custodians_review_the_package_and_refuse_swapped_anchor_signers() {
     let dir = Dir::new("pkg");
     let g = dir.write("genesis.json", &genesis_to_json(&genesis()).unwrap());
-    let pkg = package(&quorum(), 0x0d);
+    let pkg = package(&quorum(), &new_signers());
     let p = dir.write("rec.json", &serde_json::to_string_pretty(&pkg).unwrap());
 
     let out = cli(&[
@@ -143,14 +148,15 @@ fn custodians_review_the_package_and_refuse_a_swapped_anchor_key() {
     assert!(out.status.success(), "{}", text(&out));
     let shown = text(&out);
     assert!(shown.contains(&hex::encode(x_only(0x0d))), "{shown}");
+    assert!(shown.contains("anchor signers 2 of 3"), "{shown}");
     assert!(shown.contains("bcrt1p"), "{shown}");
     assert!(shown.contains("Bitcoin height 777"), "{shown}");
     assert!(shown.contains("fee           1500 sats"), "{shown}");
     assert!(shown.contains("the genesis recovery quorum"), "{shown}");
 
-    // A package whose stated keys disagree with its transaction is refused.
+    // A package whose stated policy disagrees with its transaction is refused.
     let mut tampered = pkg.clone();
-    tampered.new_anchor_keys = vec![hex::encode(x_only(0x0e))];
+    tampered.new_anchor_signers[0].threshold = 1;
     let t = dir.write("tampered.json", &serde_json::to_string(&tampered).unwrap());
     let out = cli(&[
         "anchoring",
@@ -171,7 +177,7 @@ fn custodians_review_the_package_and_refuse_a_swapped_anchor_key() {
     };
     let s = dir.write(
         "stranger.json",
-        &serde_json::to_string(&package(&stranger, 0x0d)).unwrap(),
+        &serde_json::to_string(&package(&stranger, &new_signers())).unwrap(),
     );
     let out = cli(&[
         "anchoring",
@@ -201,27 +207,33 @@ fn custodians_review_the_package_and_refuse_a_swapped_anchor_key() {
     ]);
     assert!(out.status.success(), "{}", text(&out));
 
-    // `sign --expect-new-anchor-key` refuses a package installing another key.
+    // `sign --expect-new-anchor-signers` refuses a package installing another key, another
+    // key order (another script) or another threshold.
     let sk = hex::encode([0x21u8; 32]);
-    let other = hex::encode(x_only(0x0e));
-    let out = cli(&[
-        "anchoring",
-        "recover",
-        "sign",
-        "--package",
-        path(&p),
-        "--recovery-sk",
-        &sk,
-        "--expect-new-anchor-key",
-        &other,
-    ]);
-    assert!(!out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("REFUSED"), "{}", text(&out));
+    let p_keys = new_signers().keys;
+    let swapped_key = SignerPolicy::new(vec![p_keys[0], p_keys[1], x_only(0x10)], 2);
+    let swapped_order = SignerPolicy::new(vec![p_keys[1], p_keys[0], p_keys[2]], 2);
+    let weaker = SignerPolicy::new(p_keys.clone(), 1);
+    for other in [swapped_key, swapped_order, weaker] {
+        let out = cli(&[
+            "anchoring",
+            "recover",
+            "sign",
+            "--package",
+            path(&p),
+            "--recovery-sk",
+            &sk,
+            "--expect-new-anchor-signers",
+            &other.to_string(),
+        ]);
+        assert!(!out.status.success(), "{other}: {}", text(&out));
+        assert!(text(&out).contains("REFUSED"), "{}", text(&out));
+    }
     let unchanged: RecoveryPackage =
         serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
     assert!(unchanged.signatures.is_empty());
 
-    let expected = hex::encode(x_only(0x0d));
+    let expected = new_signers().to_string();
     let out = cli(&[
         "anchoring",
         "recover",
@@ -230,7 +242,7 @@ fn custodians_review_the_package_and_refuse_a_swapped_anchor_key() {
         path(&p),
         "--recovery-sk",
         &sk,
-        "--expect-new-anchor-key",
+        "--expect-new-anchor-signers",
         &expected,
     ]);
     assert!(out.status.success(), "{}", text(&out));
@@ -241,4 +253,53 @@ fn custodians_review_the_package_and_refuse_a_swapped_anchor_key() {
     let signed: RecoveryPackage =
         serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
     assert_eq!(signed.signatures.len(), 1);
+}
+
+#[test]
+fn anchoring_address_prints_the_policy_p2tr_address() {
+    let policy = new_signers();
+    let expected =
+        bitcoin::Address::from_script(&policy.script_pubkey().unwrap(), bitcoin::Network::Regtest)
+            .unwrap()
+            .to_string();
+    let o = cli(&[
+        "anchoring",
+        "address",
+        "--policy",
+        &policy.to_string(),
+        "--btc-network",
+        "regtest",
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), expected);
+
+    // The threshold is part of the script: 1-of-3 pays a different address.
+    let weaker = SignerPolicy::new(policy.keys.clone(), 1);
+    let o = cli(&[
+        "anchoring",
+        "address",
+        "--policy",
+        &weaker.to_string(),
+        "--btc-network",
+        "regtest",
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_ne!(String::from_utf8_lossy(&o.stdout).trim(), expected);
+
+    let o = cli(&[
+        "anchoring",
+        "address",
+        "--policy",
+        &format!(
+            "4:{}",
+            policy
+                .keys
+                .iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    ]);
+    assert!(!o.status.success());
+    assert!(text(&o).contains("threshold"), "{}", text(&o));
 }

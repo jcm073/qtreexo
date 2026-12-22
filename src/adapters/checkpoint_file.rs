@@ -7,14 +7,17 @@
 //!   "genesis_hash": "<hex>",
 //!   "checkpoints": [ { "height": 4096, "block_hash": "<hex>" } ],
 //!   "anchoring_amendments": [ {
-//!     "from_l1_height": 912345, "revoke_from_l1": 912000, "keys": ["<x-only>"],
+//!     "from_l1_height": 912345, "revoke_from_l1": 912000,
+//!     "signers": [ { "keys": ["<x-only>", "<x-only>", "<x-only>"], "threshold": 2 } ],
 //!     "recovery": { "keys": ["<x-only>"], "threshold": 1, "max_revoke_l1_blocks": 4032 },
 //!     "reason": "..."
 //!   } ]
 //! }
 //! ```
 
-use crate::domain::anchor::{AnchorIndex, AnchoringAmendment, RecoveryParams, parse_checkpoint};
+use crate::domain::anchor::{
+    AnchorIndex, AnchoringAmendment, RecoveryParams, SignerPolicy, parse_checkpoint,
+};
 use crate::domain::anchor_recovery::validate_amendments;
 use crate::domain::crypto::Hash256;
 use serde::{Deserialize, Serialize};
@@ -40,13 +43,21 @@ pub struct AmendmentRecoveryJson {
     pub max_revoke_l1_blocks: u64,
 }
 
+/// `anchoring_amendments[].signers[]`: an m-of-n anchor signer policy.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AmendmentSignersJson {
+    pub keys: Vec<String>,
+    pub threshold: u8,
+}
+
 /// One release amendment of the anchoring rules.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AmendmentJson {
     pub from_l1_height: u64,
     pub revoke_from_l1: u64,
-    pub keys: Vec<String>,
+    pub signers: Vec<AmendmentSignersJson>,
     pub recovery: AmendmentRecoveryJson,
     #[serde(default)]
     pub reason: String,
@@ -97,7 +108,16 @@ impl AmendmentJson {
         Ok(AnchoringAmendment {
             from_l1_height: self.from_l1_height,
             revoke_from_l1: self.revoke_from_l1,
-            keys: keys(&self.keys, "anchoring_amendments[].keys")?,
+            signers: self
+                .signers
+                .iter()
+                .map(|p| {
+                    Ok::<_, String>(SignerPolicy::new(
+                        keys(&p.keys, "anchoring_amendments[].signers[].keys")?,
+                        p.threshold,
+                    ))
+                })
+                .collect::<Result<_, _>>()?,
             recovery: RecoveryParams {
                 keys: keys(&self.recovery.keys, "anchoring_amendments[].recovery.keys")?,
                 threshold: self.recovery.threshold,
@@ -111,7 +131,14 @@ impl AmendmentJson {
         Self {
             from_l1_height: a.from_l1_height,
             revoke_from_l1: a.revoke_from_l1,
-            keys: a.keys.iter().map(hex::encode).collect(),
+            signers: a
+                .signers
+                .iter()
+                .map(|p| AmendmentSignersJson {
+                    keys: p.keys.iter().map(hex::encode).collect(),
+                    threshold: p.threshold,
+                })
+                .collect(),
             recovery: AmendmentRecoveryJson {
                 keys: a.recovery.keys.iter().map(hex::encode).collect(),
                 threshold: a.recovery.threshold,
@@ -340,7 +367,7 @@ mod tests {
         AnchoringAmendment {
             from_l1_height: 900,
             revoke_from_l1: 850,
-            keys: vec![xonly(4)],
+            signers: vec![SignerPolicy::new(vec![xonly(4), xonly(7), xonly(8)], 2)],
             recovery: RecoveryParams {
                 keys: vec![xonly(5), xonly(6)],
                 threshold: 1,

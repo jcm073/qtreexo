@@ -195,6 +195,14 @@ message AnchoringStatusMsg {
   repeated AppliedRecoveryMsg recoveries = 6;
   repeated AnchorAheadMsg quarantined = 7;
   optional AnchorAheadMsg anchor_ahead_of_tip = 8;
+  // m-of-n signer policies (R8) behind the anchor scripts in force, when known.
+  repeated SignerPolicyMsg signers = 9;
+}
+
+message SignerPolicyMsg {
+  string output_key = 1;
+  uint32 threshold = 2;
+  repeated string keys = 3;
 }
 
 // Release amendment of the anchoring rules (checkpoints.json, R7b).

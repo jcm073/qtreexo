@@ -35,7 +35,7 @@ use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::adapters::vault_file::{VaultProposal, VaultUpdateJson, VaultsJson};
 use blockchain::domain::anchor::{
     AnchorIndex, AnchorSource, AnchoringParams, AnchoringRules, DEFAULT_ANCHOR_MAX_GAP_BLOCKS,
-    RecoveryParams, parse_checkpoint, verify_anchor_target,
+    RecoveryParams, SignerPolicy, parse_checkpoint, verify_anchor_target,
 };
 use blockchain::domain::anchor_recovery::DEFAULT_MAX_REVOKE_L1_BLOCKS;
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
@@ -159,10 +159,11 @@ struct StartArgs {
     /// with `--genesis` the genesis network is used and a conflicting value is an error
     #[arg(long, env = "QTREEXO_BTC_NETWORK")]
     btc_network: Option<String>,
-    /// 32-byte hex secp256k1 keys that may sign Bitcoin L1 anchor txs (repeatable, or
-    /// comma-separated in the environment variable); the one in the anchor set in force signs
-    /// and the node switches when a recovery transaction is mined (R7). Prefer the environment
-    /// variable: command lines are visible to other local users
+    /// 32-byte hex secp256k1 anchor signer keys this Bridge holds (repeatable, or
+    /// comma-separated in the environment variable). An anchor spends the m-of-n signer policy
+    /// in force through its script path with `threshold` of them (R8); the node switches policy
+    /// when a recovery transaction is mined (R7). Prefer the environment variable: command
+    /// lines are visible to other local users
     #[arg(
         long,
         env = "QTREEXO_L1_ANCHOR_SK",
@@ -170,6 +171,12 @@ struct StartArgs {
         value_delimiter = ','
     )]
     l1_anchor_sk: Vec<String>,
+    /// Anchor signer policy `<threshold>:<x-only>,<x-only>,...` installed by a recovery
+    /// transaction (repeatable, or `;`-separated in the environment variable). The policies of
+    /// the genesis and of the release amendments are known already; on Bitcoin a recovery
+    /// shows only the policy's output key
+    #[arg(long, env = "QTREEXO_L1_ANCHOR_POLICY", value_delimiter = ';')]
+    l1_anchor_policy: Vec<String>,
     /// Automatically publish an L1 Taproot anchor every N committed L2 blocks (0 = disabled)
     #[arg(long, env = "QTREEXO_L1_ANCHOR_INTERVAL", default_value_t = 0)]
     l1_anchor_interval: u64,
@@ -315,16 +322,19 @@ enum GenesisCommand {
         /// the safety floor (continuing members >= new quorum); omit for the floor only
         #[arg(long)]
         max_member_changes_per_update: Option<u32>,
-        /// x-only key (hex) authorized to anchor the chain on Bitcoin L1 (repeatable, at most
-        /// 3). Only anchors spending one of these keys order competing histories (R6); none:
-        /// anchors are not enforced
+        /// x-only key (hex) of an anchor signer (repeatable, 1..=5, in script order). Only
+        /// anchors spending the m-of-n `multi_a` script of these keys order competing histories
+        /// (R6, R8); none: anchors are not enforced
         #[arg(long = "anchor-key")]
         anchor_keys: Vec<String>,
+        /// Signatures an anchor needs (default: 1 with a single --anchor-key, else required)
+        #[arg(long)]
+        anchor_threshold: Option<u8>,
         /// Warn when the newest anchored height lags the tip by more than this many blocks
         #[arg(long, default_value_t = DEFAULT_ANCHOR_MAX_GAP_BLOCKS)]
         anchor_max_gap_blocks: u64,
         /// x-only key (hex) of a cold recovery custodian (repeatable, 1..=5; required with
-        /// --anchor-key): an m-of-n quorum of them replaces the anchor keys on Bitcoin (R7)
+        /// --anchor-key): an m-of-n quorum of them replaces the anchor signers on Bitcoin (R7)
         #[arg(long = "recovery-key")]
         recovery_keys: Vec<String>,
         /// Recovery signatures required (default: 1 with a single key, else required)
@@ -519,7 +529,8 @@ enum VaultCommand {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// L1 anchoring: status, anchor-key recovery on Bitcoin (R7) and drills
+    /// L1 anchoring: status, signer policy addresses, recovery of the anchor signers on Bitcoin
+    /// (R7, R8) and drills
     Anchoring {
         #[command(subcommand)]
         command: cli_anchoring::AnchoringCommand,
@@ -562,8 +573,10 @@ enum Commands {
         #[arg(long)]
         key: PathBuf,
     },
-    /// Generate a secp256k1 Bitcoin L1 key (for `--l1-anchor-sk` or a vault) and print it with
-    /// its BIP-341 key-path P2TR address as JSON
+    /// Generate a secp256k1 Bitcoin L1 key (an anchor signer for `--l1-anchor-sk`, a vault or
+    /// recovery key, or a Peg-Out destination) and print it as JSON with its BIP-341 key-path
+    /// P2TR address. Anchors are funded at the signer policy address instead (`anchoring
+    /// address`)
     L1Keygen {
         /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
         #[arg(long, default_value = "signet")]
@@ -715,7 +728,7 @@ enum Commands {
         #[arg(long)]
         from_epoch: Option<u32>,
         /// Export without the L1 anchor link (inspection only; not acceptable for paying the
-        /// Peg-Out on a network with anchor keys)
+        /// Peg-Out on a network with anchor signers)
         #[arg(long)]
         allow_unanchored: bool,
     },
@@ -733,8 +746,8 @@ enum Commands {
         /// genesis committee; the proof's epoch chain must start there
         #[arg(long)]
         trusted_epoch: Option<PathBuf>,
-        /// Full check: rebuild the authorized anchor index of the genesis `anchoring.keys`
-        /// from this Esplora and require the proof's linked block to be the winning anchor
+        /// Full check: rebuild the authorized anchor index of the genesis `anchoring.signers`
+        /// (with the recoveries on Bitcoin and the release amendments) from this Esplora and require the proof's linked block to be the winning anchor
         #[arg(long)]
         esplora_url: Option<String>,
         /// Trusted checkpoint `<height>:<block hash hex>` the link may reach instead (repeatable)
@@ -747,7 +760,9 @@ enum Commands {
         #[arg(long)]
         allow_unanchored: bool,
     },
-    /// Build or broadcast a BIP-341 Taproot checkpoint anchor transaction onto Bitcoin L1
+    /// Build or broadcast a checkpoint anchor transaction onto Bitcoin L1 (BIP-341 P2TR or
+    /// BIP-360 P2MR commitment). Without a genesis the key signs as the 1-of-1 signer policy
+    /// `1:<x-only>`: fund `anchoring address --policy 1:<x-only>`
     AnchorL1 {
         #[arg(short, long, default_value = "./pql2_db")]
         db_path: PathBuf,
@@ -757,7 +772,7 @@ enum Commands {
         /// Bitcoin L1 network (`mainnet|testnet|testnet4|signet|regtest`)
         #[arg(long, default_value = "signet")]
         btc_network: String,
-        /// 32-byte hex secp256k1 keypair signing the Bitcoin L1 anchor transaction
+        /// 32-byte hex secp256k1 key signing the Bitcoin L1 anchor transaction (1-of-1 policy)
         #[arg(long)]
         l1_anchor_sk: Option<String>,
         /// Optional L2 block height to anchor (defaults to current chain tip)
@@ -1668,7 +1683,7 @@ async fn verify_proof_anchor(
     let mut index = AnchorIndex::new(trusted.clone());
     if let Some(url) = esplora_url {
         if !genesis.anchoring.enforced() {
-            return Err("--esplora-url: the genesis has no anchoring.keys".into());
+            return Err("--esplora-url: the genesis has no anchoring.signers".into());
         }
         let network = BitcoinNetwork::from_str(&genesis.btc_network)?;
         let (url, chain, scan_rules) = (url.to_string(), genesis.chain_id, rules.clone());
@@ -1741,6 +1756,7 @@ fn build_esplora_settlement(
     btc_network: &str,
     l1_output_mode: &str,
     anchor_sk_hex: &[String],
+    anchor_policies: Vec<SignerPolicy>,
     chain_id: u32,
 ) -> Result<Arc<BitcoinEsploraSettlement>, Box<dyn std::error::Error>> {
     let network = BitcoinNetwork::from_str(btc_network)?;
@@ -1752,6 +1768,7 @@ fn build_esplora_settlement(
         .iter()
         .map(|k| TaprootKeypair::from_hex(k))
         .collect::<Result<Vec<_>, _>>()?;
+    cfg.anchor_policies = anchor_policies;
     let settlement = Arc::new(BitcoinEsploraSettlement::new(cfg)?);
     Ok(settlement)
 }
@@ -1850,12 +1867,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 activation_delay,
                 max_member_changes_per_update,
                 anchor_keys,
+                anchor_threshold,
                 anchor_max_gap_blocks,
                 recovery_keys,
                 recovery_threshold,
                 max_revoke_l1_blocks,
                 out,
             } => {
+                let signers = if anchor_keys.is_empty() {
+                    if anchor_threshold.is_some() {
+                        return Err("--anchor-threshold needs --anchor-key".into());
+                    }
+                    None
+                } else {
+                    let threshold = match (anchor_threshold, anchor_keys.len()) {
+                        (Some(t), _) => t,
+                        (None, 1) => 1,
+                        (None, _) => {
+                            return Err("--anchor-threshold is required with several \
+                                        --anchor-key"
+                                .into());
+                        }
+                    };
+                    Some(SignerPolicy::new(
+                        anchor_keys
+                            .iter()
+                            .map(|k| parse_hash32(k, "--anchor-key"))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        threshold,
+                    ))
+                };
                 let recovery = if recovery_keys.is_empty() {
                     None
                 } else {
@@ -1909,10 +1950,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         max_member_changes_per_update,
                     },
                     anchoring: AnchoringParams {
-                        keys: anchor_keys
-                            .iter()
-                            .map(|k| parse_hash32(k, "--anchor-key"))
-                            .collect::<Result<Vec<_>, _>>()?,
+                        signers,
                         max_gap_blocks: anchor_max_gap_blocks,
                         recovery,
                     },
@@ -2034,6 +2072,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 esplora_url,
                 btc_network,
                 l1_anchor_sk,
+                l1_anchor_policy,
                 l1_anchor_interval,
                 l1_anchor_zk_wait_secs,
                 l1_poll_secs,
@@ -2231,11 +2270,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || !l1_anchor_sk.is_empty()
                 || anchoring_enforced;
             if esplora_enabled {
+                let anchor_policies = l1_anchor_policy
+                    .iter()
+                    .map(|p| p.parse::<SignerPolicy>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("--l1-anchor-policy: {e}"))?;
                 let settlement = build_esplora_settlement(
                     esplora_url.clone(),
                     &btc_network,
                     &l1_output_mode,
                     &l1_anchor_sk,
+                    anchor_policies,
                     chain_id,
                 )?;
                 let settlement_init = settlement.clone();
@@ -2292,19 +2337,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                              long-range attacks beyond the trusted checkpoints"
                         ),
                     }
-                    for sk in &l1_anchor_sk {
-                        let xonly = TaprootKeypair::from_hex(sk)?
-                            .x_only_public_key()?
-                            .serialize();
+                    let held: Vec<[u8; 32]> = l1_anchor_sk
+                        .iter()
+                        .map(|sk| {
+                            Ok::<_, Box<dyn std::error::Error>>(
+                                TaprootKeypair::from_hex(sk)?
+                                    .x_only_public_key()?
+                                    .serialize(),
+                            )
+                        })
+                        .collect::<Result<_, _>>()?;
+                    for sk in &held {
                         tracing::info!(
-                            anchor_key = %hex::encode(xonly),
-                            in_genesis = cfg.anchoring.params.keys.contains(&xonly),
-                            in_amendment = cfg
-                                .anchoring
-                                .amendments
-                                .iter()
-                                .any(|a| a.keys.contains(&xonly)),
-                            "anchor signing key loaded (signs while it is in the anchor set in force)"
+                            anchor_key = %hex::encode(sk),
+                            "anchor signer key loaded"
+                        );
+                    }
+                    let network = BitcoinNetwork::from_str(&btc_network)?;
+                    for (source, policy) in cfg
+                        .anchoring
+                        .known_policies()
+                        .into_iter()
+                        .map(|p| ("anchoring rules", p))
+                        .chain(l1_anchor_policy.iter().filter_map(|p| {
+                            p.parse::<SignerPolicy>()
+                                .ok()
+                                .map(|p| ("--l1-anchor-policy", p))
+                        }))
+                    {
+                        let held_here = policy.keys.iter().filter(|k| held.contains(k)).count();
+                        if held_here == 0 {
+                            continue;
+                        }
+                        let address = policy
+                            .script_pubkey()
+                            .ok()
+                            .and_then(|s| {
+                                bitcoin::Address::from_script(&s, network.to_bitcoin_network()).ok()
+                            })
+                            .map(|a| a.to_string())
+                            .unwrap_or_default();
+                        tracing::info!(
+                            source,
+                            policy = %format!("{} of {}", policy.threshold, policy.keys.len()),
+                            held = held_here,
+                            %address,
+                            "anchor signer policy (anchors while its script is in force and \
+                             this Bridge holds a threshold of its keys)"
                         );
                     }
                 }
@@ -2941,12 +3020,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                     L1OutputMode::TaprootP2tr => {
-                        if let Some(sk_hex) = l1_anchor_sk {
-                            let kp = TaprootKeypair::from_hex(&sk_hex)?;
-                            let (spk, _) =
-                                derive_anchor_taproot_output(kp.x_only_public_key()?, &commitment)?;
-                            println!("Taproot P2TR scriptPubKey: {}", hex::encode(spk.as_bytes()));
-                        }
+                        let (spk, _) = derive_anchor_taproot_output(&commitment)?;
+                        println!("Taproot P2TR scriptPubKey: {}", hex::encode(spk.as_bytes()));
                     }
                 }
                 handle.shutdown().await;
@@ -2958,6 +3033,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &btc_network,
                     &l1_output_mode,
                     &[sk_hex],
+                    Vec::new(),
                     chain_id,
                 )?;
                 let mut cfg = NodeConfig::validator(db_path).with_chain_id(chain_id);

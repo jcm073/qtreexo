@@ -9,7 +9,7 @@ Hoje um nó só conhece os peers que recebe via `--bootstrap-peer`. Eles são re
 - **Comitê BFT:** como é fixo e conhecido, a lista estática é o comportamento desejado.
 - **Rede pública:** cada full node ou observador fica preso à sua lista. Se todos os bootstraps caírem ou forem maliciosos, o nó fica isolado ou eclipsado, e a malha do gossipsub fica pequena e frágil.
 
-Estado do `BlockchainBehaviour` (libp2p 0.57.1), após as fases 0–3:
+Estado do `BlockchainBehaviour` (libp2p 0.57.1), após as fases 0–4 e a §9:
 
 | Componente | Presente | Observação |
 |---|---|---|
@@ -22,6 +22,8 @@ Estado do `BlockchainBehaviour` (libp2p 0.57.1), após as fases 0–3:
 | `kad` | `Toggle` (fase 3, `--kad`) | `/qtreexo/<chain_id_hex>/kad/1.0.0`; padrão `auto` no Bridge, `off` nos validadores |
 | `autonat` (v1) | `Toggle` (fase 4), ligado junto com o kad | confirma o endereço externo; `auto` só vira server se alcançável |
 | transporte `dns` | sim (fase 4) | bootstraps `/dns4`, `/dns6` e `/dnsaddr` |
+| `relay_server` | `Toggle` (§9, `--p2p-relay-server`) | Circuit Relay v2 só em nós públicos; circuitos de 2 min / 128 KiB |
+| `relay_client` + `dcutr` | sim (§9, `--p2p-relay`) | nó atrás de NAT reserva `/p2p-circuit` num relay; o DCUtR tenta a conexão direta |
 
 ### 1.1 Pressupostos que não valiam numa rede pública (resolvidos na fase 2, §5)
 

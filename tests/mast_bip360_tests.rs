@@ -3,9 +3,8 @@ use bitcoin::taproot::{LeafVersion, TaprootBuilder};
 use bitcoin::{Sequence, Txid, Witness};
 use blockchain::adapters::bitcoin_taproot::{
     BitcoinNetwork, L1FundingUtxo, L1OutputMode, P2mrControlBlock, P2mrVault, TaprootKeypair,
-    build_and_sign_p2mr_anchor_tx, build_and_sign_p2mr_cooperative_spend,
+    build_and_sign_anchor_tx, build_and_sign_p2mr_cooperative_spend,
     build_and_sign_p2mr_forced_exit, p2mr_address, verify_p2mr_anchor_tx, verify_p2mr_script_spend,
-    verify_taproot_key_spend,
 };
 use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
 use blockchain::adapters::node_actor::{NodeConfig, spawn_node_actor};
@@ -763,25 +762,35 @@ fn l1_bip360_p2mr_vault_anchor_and_mainnet_safety_guard() {
         pegout_merkle_root: [0xbe; 32],
         zk_anchor: None,
     };
+    let signers = blockchain::domain::anchor::SignerPolicy::new(
+        vec![fed_kp.x_only_public_key().unwrap().serialize()],
+        1,
+    );
     let anchor_funding = L1FundingUtxo {
         txid: Txid::from_byte_array([0x19; 32]),
         vout: 0,
         value_sats: 30_000,
-        script_pubkey: fed_kp.p2tr_script_pubkey().expect("spk"),
+        script_pubkey: signers.script_pubkey().expect("spk"),
     };
-    let (p2mr_anchor_tx, p2mr_anchor_spk) = build_and_sign_p2mr_anchor_tx(
-        &fed_kp,
+    let (p2mr_anchor_tx, p2mr_anchor_spk) = build_and_sign_anchor_tx(
+        L1OutputMode::Bip360P2mr,
+        &signers,
+        &[&fed_kp],
         &anchor_funding,
         &commitment,
         1_000,
-        anchor_funding.script_pubkey.clone(),
     )
     .expect("p2mr anchor tx");
     assert_eq!(p2mr_anchor_spk.len(), 34);
     assert_eq!(&p2mr_anchor_spk.as_bytes()[..2], &[0x52, 0x20]);
     verify_p2mr_anchor_tx(&p2mr_anchor_tx, &commitment).expect("verify p2mr anchor");
-    verify_taproot_key_spend(&p2mr_anchor_tx, 0, &[anchor_funding.to_prevout()])
-        .expect("verify funding key spend");
+    blockchain::adapters::threshold_spend::verify_input(
+        &p2mr_anchor_tx,
+        0,
+        &[anchor_funding.to_prevout()],
+        &signers,
+    )
+    .expect("verify funding script-path spend");
 
     // 5. Safety guard: BIP-360 P2MR blocked on Bitcoin Mainnet, allowed on Regtest.
     let mut mainnet_cfg = EsploraConfig::new(

@@ -145,7 +145,7 @@ jobs:
         run: docker compose down -v
 
   testnet-l1:
-    name: docker testnet e2e + Bitcoin L1 regtest (anchors, peg-in, anchor recovery, release amendment, peg-out proofs)
+    name: docker testnet e2e + Bitcoin L1 regtest (2-of-3 anchors, peg-in, anchor recovery, release amendment, peg-out proofs)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -169,7 +169,7 @@ jobs:
       - name: Start testnet + bitcoind + Esplora + L1 miner
         working-directory: deploy/testnet
         run: docker compose up -d --no-build --wait --wait-timeout 240
-      - name: Smoke test (L1 tip, QTRX/QTRZ anchors, ZK epoch proof, QPI1 peg-in, anchor-key recovery, release amendment, anchored Peg-Out proof, late node)
+      - name: Smoke test (L1 tip, 2-of-3 QTRX/QTRZ anchors, ZK epoch proof, QPI1 peg-in, anchor signer recovery, release amendment, anchored Peg-Out proof, late node)
         working-directory: deploy/testnet
         env:
           TIMEOUT_SECS: "420"
