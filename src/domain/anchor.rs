@@ -209,6 +209,23 @@ impl AnchorIndex {
     }
 }
 
+/// Trust check of a Peg-Out proof's anchor link target (R6b): the linked block must be the
+/// one the index expects at its height (a checkpoint, else the winning authorized anchor).
+/// Returns where that expectation came from.
+pub fn verify_anchor_target(
+    index: &AnchorIndex,
+    height: u64,
+    block_hash: &Hash256,
+) -> Result<AnchorSource, DomainError> {
+    let expected = index
+        .expected(height)
+        .ok_or(DomainError::InvalidPegOutProof(
+            "no authorized L1 anchor or trusted checkpoint at the linked height",
+        ))?;
+    index.check(height, block_hash)?;
+    Ok(expected.source)
+}
+
 /// Parses a `<height>:<block hash hex>` checkpoint.
 pub fn parse_checkpoint(s: &str) -> Result<(u64, Hash256), String> {
     let (h, hash) = s

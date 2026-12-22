@@ -166,5 +166,5 @@ echo "l1 vault:  $(sed -n 's/.*"address": "\([^"]*\)".*/\1/p' "$KEYS/genesis-l1.
 chmod 0644 "$KEYS/genesis.json" "$KEYS/genesis-l1.json"
 
 mv "$ENV_FILE.tmp" "$ENV_FILE"
-mkdir -p "$HERE/data"/{bridge,validator-0,validator-1,validator-2,validator-3,validator-4,bitcoind,esplora}
+mkdir -p "$HERE/data"/{bridge,validator-0,validator-1,validator-2,validator-3,validator-4,late-node,bitcoind,esplora}
 echo "wrote $ENV_FILE, $KEYS/genesis{,-l1}.json and $KEYS/validator-{0..$((VALIDATORS + SPARES - 1))}.key"

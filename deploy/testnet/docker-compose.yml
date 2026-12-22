@@ -10,6 +10,7 @@
 # Host ports (loopback only):
 #   bridge      REST 8080 · gRPC 50051 · Prometheus 9090
 #   validator-N REST 808(1+N)  (/health, /metrics, /blocks/{h}, /committee)
+#   late-node   REST 8086      (profile `late`, observer started mid-run)
 #
 # Static IPs keep the PeerId-pinned bootstrap multiaddrs stable across restarts;
 # every node lists every other node as a bootstrap peer and keeps re-dialing
@@ -253,6 +254,31 @@ services:
     networks:
       testnet:
         ipv4_address: 172.28.0.15
+
+  # Late-joining observer (no validator key): started mid-run by `smoke-l1.sh --late-node`
+  # (`docker compose --profile late up -d late-node`). It syncs from the Bridge and, on the
+  # L1 overlay, checks every anchored height against the authorized L1 anchors (R6).
+  late-node:
+    <<: *node
+    profiles: ["late"]
+    hostname: late-node
+    command:
+      - start
+      - --mode=validator
+      - --db-path=/data/qtreexo.redb
+      - --p2p-listen=/ip4/0.0.0.0/tcp/9001
+      - --bootstrap-peer=/ip4/172.28.0.10/tcp/9001
+      - --rpc-listen=0.0.0.0:8080
+      - --log-format=json
+    volumes:
+      - ./data/late-node:/data
+      - ./keys/genesis.json:/genesis/genesis.json:ro
+      - ./keys/genesis-l1.json:/genesis/genesis-l1.json:ro
+    ports:
+      - "127.0.0.1:8086:8080"
+    networks:
+      testnet:
+        ipv4_address: 172.28.0.16
 
 networks:
   testnet:

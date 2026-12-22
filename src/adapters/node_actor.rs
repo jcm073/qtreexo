@@ -16,13 +16,14 @@ use crate::domain::anchor::{AnchorIndex, AnchorSource, AnchoringParams};
 use crate::domain::crypto::{Hash256, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
 use crate::domain::l1::{
-    L1AnchorRecord, L2AnchorCommitment, PegOutBurnProof, PegOutReceipt, ZkL1AnchorExtension,
-    compute_pegout_merkle_root,
+    AnchorLink, L1AnchorRecord, L2AnchorCommitment, MAX_ANCHOR_LINK_HEADERS, PegOutBurnProof,
+    PegOutReceipt, ZkL1AnchorExtension, anchor_link_len, compute_pegout_merkle_root,
 };
 use crate::domain::model::{
     BitcoinL1Origin, Block, BlockHeader, BlockPackage, ChainTip, CommitteeConfig, CompactBlock,
-    DEFAULT_CHAIN_ID, MAX_L1_SCRIPT_PUBKEY_LEN, MAX_OUTPUTS_PER_TX, MIN_L1_SCRIPT_PUBKEY_LEN,
-    MIN_PEGOUT_SATS, OutPoint, Transaction, TxOut, UndoData, UtxoEntry, block_subsidy,
+    DEFAULT_CHAIN_ID, MAX_L1_SCRIPT_PUBKEY_LEN, MAX_OUTPUTS_PER_TX, MIN_L1_CONFIRMATIONS,
+    MIN_L1_SCRIPT_PUBKEY_LEN, MIN_PEGOUT_SATS, OutPoint, Transaction, TxOut, UndoData, UtxoEntry,
+    block_subsidy,
 };
 use crate::domain::rotation::{
     CommitteeSchedule, CommitteeTransition, CommitteeUpdate, MAX_EPOCH_CHAIN_STEPS,
@@ -90,6 +91,18 @@ pub enum NodeError {
          the unanchored blocks down to height {rewound_to}"
     )]
     AnchoredForkRewound { height: u64, rewound_to: u64 },
+    #[error("peg-out proof of the burn at height {burn_height} is pending: {reason}")]
+    PegOutProofPending {
+        burn_height: u64,
+        /// Newest L1-anchored height this node knows.
+        anchored_height: Option<u64>,
+        reason: String,
+    },
+    #[error(
+        "this node holds a block at height {height} that an L1 anchor contradicts; it does not \
+         serve proofs linked through that height"
+    )]
+    PegOutProofConflict { height: u64 },
 }
 
 /// Operating mode of a node (mirroring the hexagonal Bridge vs. Stateless Validator topology).
@@ -351,6 +364,7 @@ enum NodeCommand {
         l2_txid: Hash256,
         l2_vout: u32,
         from_epoch: Option<u32>,
+        allow_unanchored: bool,
         reply: oneshot::Sender<Result<Option<PegOutBurnProof>, NodeError>>,
     },
     BuildAnchorCommitment {
@@ -702,17 +716,22 @@ impl NodeHandle {
 
     /// Peg-Out proof whose epoch chain starts at `from_epoch` (the epoch the verifier trusts;
     /// `None` = the genesis committee).
+    /// Peg-Out burn proof. On a network with anchor keys it is linked to the first L1-anchored
+    /// block at or above the burn (R6b), or fails with `PegOutProofPending` until that anchor
+    /// is mature; `allow_unanchored` exports it without the link (inspection only).
     pub async fn get_pegout_proof(
         &self,
         l2_txid: Hash256,
         l2_vout: u32,
         from_epoch: Option<u32>,
+        allow_unanchored: bool,
     ) -> Result<Option<PegOutBurnProof>, NodeError> {
         let (reply, rx) = oneshot::channel();
         self.send_cmd(NodeCommand::GetPegOutProof {
             l2_txid,
             l2_vout,
             from_epoch,
+            allow_unanchored,
             reply,
         })
         .await?;
@@ -1456,9 +1475,16 @@ impl NodeActor {
                 l2_txid,
                 l2_vout,
                 from_epoch,
+                allow_unanchored,
                 reply,
             } => {
-                let _ = reply.send(self.get_pegout_proof(l2_txid, l2_vout, from_epoch));
+                self.refresh_anchor_index();
+                let _ = reply.send(self.get_pegout_proof(
+                    l2_txid,
+                    l2_vout,
+                    from_epoch,
+                    allow_unanchored,
+                ));
             }
             NodeCommand::BuildAnchorCommitment { height, reply } => {
                 let _ = reply.send(self.build_anchor_commitment(height));
@@ -1756,6 +1782,7 @@ impl NodeActor {
         l2_txid: Hash256,
         l2_vout: u32,
         from_epoch: Option<u32>,
+        allow_unanchored: bool,
     ) -> Result<Option<PegOutBurnProof>, NodeError> {
         let Some(receipt) = self.store.find_pegout(&l2_txid, l2_vout)? else {
             return Ok(None);
@@ -1775,10 +1802,74 @@ impl NodeActor {
         };
         let committee = self.committee_for_block(&pkg.block.header)?;
         let epoch_chain = self.epoch_chain(from_epoch.unwrap_or(0), committee.epoch().epoch)?;
-        Ok(Some(
-            PegOutBurnProof::build_from_block(&pkg.block, &committee, tx_index, l2_vout)?
-                .with_epoch_chain(epoch_chain),
-        ))
+        let proof = PegOutBurnProof::build_from_block(&pkg.block, &committee, tx_index, l2_vout)?
+            .with_epoch_chain(epoch_chain);
+        if allow_unanchored || !self.anchoring.enforced() {
+            return Ok(Some(proof));
+        }
+        Ok(Some(proof.with_anchor_link(self.anchor_link_for(
+            receipt.l2_block_height,
+            pkg.block.hash(),
+        )?)))
+    }
+
+    /// Headers from the burn block to the first L1-anchored block at or above it (R6b).
+    fn anchor_link_for(
+        &self,
+        burn_height: u64,
+        burn_hash: Hash256,
+    ) -> Result<AnchorLink, NodeError> {
+        let pending = |reason: String| NodeError::PegOutProofPending {
+            burn_height,
+            anchored_height: self.anchors.latest_anchored_height(),
+            reason,
+        };
+        let anchor = *self.anchors.first_anchor_from(burn_height).ok_or_else(|| {
+            pending(format!(
+                "no authorized L1 anchor with {MIN_L1_CONFIRMATIONS} confirmations at or above \
+                 L2 height {burn_height} yet"
+            ))
+        })?;
+        if let Some(c) = &self.anchor_conflict
+            && c.height <= anchor.l2_height
+        {
+            return Err(NodeError::PegOutProofConflict { height: c.height });
+        }
+        let Some(len) = anchor_link_len(burn_height, anchor.l2_height) else {
+            return Err(pending(format!(
+                "the next anchored height {} is {} blocks after the burn (limit \
+                 {MAX_ANCHOR_LINK_HEADERS})",
+                anchor.l2_height,
+                anchor.l2_height - burn_height
+            )));
+        };
+        if anchor.l2_height > self.tip.height {
+            return Err(pending(format!(
+                "this node has not synced up to the anchored height {}",
+                anchor.l2_height
+            )));
+        }
+        let mut headers = Vec::with_capacity(len);
+        for h in burn_height + 1..=anchor.l2_height {
+            let pkg = self.store.get_block_package(h)?.ok_or_else(|| {
+                NodeError::Repository(RepositoryError::Backend(format!(
+                    "block {h} missing below the tip"
+                )))
+            })?;
+            headers.push(pkg.block.header);
+        }
+        // With no headers the anchored block is the burn block itself.
+        let reached = headers.last().map_or(burn_hash, |h| h.hash());
+        if reached != anchor.l2_block_hash {
+            return Err(NodeError::PegOutProofConflict {
+                height: anchor.l2_height,
+            });
+        }
+        Ok(AnchorLink {
+            headers,
+            l1_txid: anchor.l1_txid,
+            l1_block_height: anchor.l1_height,
+        })
     }
 
     /// Transitions `from -> from + 1 -> ... -> to`, each with the block that included it.

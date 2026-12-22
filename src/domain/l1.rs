@@ -90,6 +90,74 @@ pub struct PegOutBurnProof {
     /// [`crate::domain::rotation::MAX_EPOCH_CHAIN_STEPS`].
     #[serde(default)]
     pub epoch_chain: Vec<CommitteeTransition>,
+    /// Hash link from the burn block to a block anchored on Bitcoin L1 (R6b). `None` on
+    /// networks without anchor keys, or when exported unanchored for inspection.
+    #[serde(default)]
+    pub anchor_link: Option<AnchorLink>,
+}
+
+/// At most this many headers between the burn block and the anchored block (bounds the
+/// proof size; requires `L1_ANCHOR_INTERVAL <= 1024`).
+pub const MAX_ANCHOR_LINK_HEADERS: usize = 1024;
+
+/// Headers needed to link a burn at `burn_height` to an anchor at `anchored_height`, or
+/// `None` when the anchor is below the burn or more than [`MAX_ANCHOR_LINK_HEADERS`] above it.
+pub fn anchor_link_len(burn_height: u64, anchored_height: u64) -> Option<usize> {
+    let distance = anchored_height.checked_sub(burn_height)?;
+    (distance <= MAX_ANCHOR_LINK_HEADERS as u64).then_some(distance as usize)
+}
+
+/// Headers linking a burn block, by `prev_block_hash`, to a block anchored on Bitcoin L1.
+/// The headers carry no signatures: the hash chain alone ties the burn to the anchored
+/// block, and the anchor (or a checkpoint) is what makes that block canonical.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnchorLink {
+    /// Headers of heights `burn + 1 ..= anchored`, in order (empty: the burn block itself is
+    /// the anchored one).
+    pub headers: Vec<BlockHeader>,
+    /// Anchor the proof builder used. Informational: a full verifier rebuilds the anchor
+    /// index from Bitcoin and never trusts these fields.
+    pub l1_txid: Hash256,
+    pub l1_block_height: u64,
+}
+
+impl AnchorLink {
+    /// Checks the hash chain from `burn_header` and returns the `(height, block hash)` it
+    /// reaches (the block that must be anchored or checkpointed).
+    pub fn target(
+        &self,
+        burn_header: &BlockHeader,
+        chain_id: u32,
+    ) -> Result<(u64, Hash256), DomainError> {
+        if self.headers.len() > MAX_ANCHOR_LINK_HEADERS {
+            return Err(DomainError::InvalidPegOutProof(
+                "anchor link exceeds MAX_ANCHOR_LINK_HEADERS",
+            ));
+        }
+        let mut prev = burn_header.hash();
+        let mut height = burn_header.height;
+        for header in &self.headers {
+            if header.chain_id != chain_id {
+                return Err(DomainError::InvalidChainId {
+                    expected: chain_id,
+                    actual: header.chain_id,
+                });
+            }
+            if Some(header.height) != height.checked_add(1) {
+                return Err(DomainError::InvalidPegOutProof(
+                    "anchor link headers are not consecutive",
+                ));
+            }
+            if header.prev_block_hash != prev {
+                return Err(DomainError::InvalidPegOutProof(
+                    "anchor link header does not extend the previous one",
+                ));
+            }
+            prev = header.hash();
+            height = header.height;
+        }
+        Ok((height, prev))
+    }
 }
 
 impl PegOutBurnProof {
@@ -149,6 +217,7 @@ impl PegOutBurnProof {
             committee: committee.epoch().clone(),
             forced_exit_timelock_blocks: FORCED_EXIT_TIMELOCK_L1_BLOCKS,
             epoch_chain: Vec::new(),
+            anchor_link: None,
         })
     }
 
@@ -156,6 +225,21 @@ impl PegOutBurnProof {
     pub fn with_epoch_chain(mut self, epoch_chain: Vec<CommitteeTransition>) -> Self {
         self.epoch_chain = epoch_chain;
         self
+    }
+
+    pub fn with_anchor_link(mut self, link: AnchorLink) -> Self {
+        self.anchor_link = Some(link);
+        self
+    }
+
+    /// The anchored `(height, block hash)` the burn block links to, if the proof carries a
+    /// link (checked hash by hash). Trusting that target is up to the verifier: it must be
+    /// the winning authorized L1 anchor at that height, or a trusted checkpoint.
+    pub fn anchor_target(&self) -> Result<Option<(u64, Hash256)>, DomainError> {
+        self.anchor_link
+            .as_ref()
+            .map(|l| l.target(&self.block_header, self.block_header.chain_id))
+            .transpose()
     }
 
     /// [`Self::verify_self_contained`] plus a check that the block was signed by `trusted` (a
@@ -415,4 +499,18 @@ pub struct L1AnchorRecord {
     pub bitcoin_txid_display: String,
     pub taproot_script_pubkey_hex: String,
     pub broadcast: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_link_len_bounds() {
+        assert_eq!(anchor_link_len(2, 2), Some(0));
+        let limit = MAX_ANCHOR_LINK_HEADERS as u64;
+        assert_eq!(anchor_link_len(2, 2 + limit), Some(MAX_ANCHOR_LINK_HEADERS));
+        assert_eq!(anchor_link_len(2, 3 + limit), None);
+        assert_eq!(anchor_link_len(5, 4), None);
+    }
 }

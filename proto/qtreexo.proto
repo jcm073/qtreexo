@@ -159,6 +159,9 @@ message GetPegOutProofRequest {
   uint32 l2_vout = 2;
   // Epoch the verifier already trusts; the proof's epoch chain starts there (default 0 = genesis).
   optional uint32 from_epoch = 3;
+  // Export without the L1 anchor link (inspection only). Otherwise, on a network with anchor
+  // keys, the call fails with FAILED_PRECONDITION until the burn's anchor is mature.
+  bool allow_unanchored = 4;
 }
 
 message GetPegOutProofResponse {
@@ -170,6 +173,10 @@ message GetPegOutProofResponse {
   uint32 committee_epoch = 5;
   // Committee transitions carried in the proof (from_epoch -> committee_epoch).
   uint32 epoch_chain_steps = 6;
+  // L2 height of the L1-anchored block the burn links to (absent: unanchored proof).
+  optional uint64 anchored_height = 7;
+  // Bitcoin txid (internal byte order) of that anchor, as used by the node (informational).
+  bytes anchor_l1_txid = 8;
 }
 
 message ListL1AnchorsRequest {}

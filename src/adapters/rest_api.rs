@@ -7,7 +7,7 @@ use crate::adapters::observability::{
 };
 use crate::adapters::vault_file::{VaultUpdateJson, VaultsJson};
 use crate::domain::crypto::{PqKem, PqKemPublicKey, PqKemSecretKey, PqSealedEnvelope};
-use crate::domain::l1::{L1AnchorRecord, PegOutBurnProof, PegOutReceipt};
+use crate::domain::l1::{L1AnchorRecord, PegOutReceipt};
 use crate::domain::model::{Block, Transaction};
 use crate::ports::settlement::SettlementError;
 use crate::ports::zk_prover::{
@@ -187,6 +187,8 @@ impl ApiError {
 impl From<NodeError> for ApiError {
     fn from(err: NodeError) -> Self {
         let status = match &err {
+            NodeError::PegOutProofPending { .. } => StatusCode::ACCEPTED,
+            NodeError::PegOutProofConflict { .. } => StatusCode::CONFLICT,
             NodeError::Mempool(_) | NodeError::Domain(_) | NodeError::InvalidPegOut(_) => {
                 StatusCode::BAD_REQUEST
             }
@@ -623,17 +625,32 @@ async fn get_l1_pegouts(
 }
 
 /// `?from_epoch=N`: start the proof's epoch chain at an epoch the verifier already trusts
-/// (default: the genesis committee).
+/// (default: the genesis committee). `?allow_unanchored=true`: export without the L1 anchor
+/// link (inspection only; a custodian paying the Peg-Out must not accept such a proof).
 #[derive(Debug, Default, Deserialize)]
 struct PegOutProofQuery {
     from_epoch: Option<u32>,
+    #[serde(default)]
+    allow_unanchored: bool,
 }
+
+/// Body of a `202 Accepted` answer while the proof's L1 anchor is not mature yet.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PegOutProofPendingJson {
+    pub status: String,
+    pub burn_height: u64,
+    pub anchored_height: Option<u64>,
+    pub reason: String,
+}
+
+/// Seconds a client should wait before asking again for a pending proof.
+const PEGOUT_PROOF_RETRY_AFTER_SECS: u64 = 30;
 
 async fn get_l1_pegout_proof(
     State(state): State<RpcState>,
     Path((txid_hex, vout)): Path<(String, u32)>,
     Query(query): Query<PegOutProofQuery>,
-) -> Result<Json<PegOutBurnProof>, ApiError> {
+) -> Result<Response, ApiError> {
     let bytes = hex::decode(&txid_hex)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid hex txid"))?;
     let txid: [u8; 32] = bytes
@@ -641,14 +658,33 @@ async fn get_l1_pegout_proof(
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "txid must be a 32-byte hex string"))?;
     match state
         .handle
-        .get_pegout_proof(txid, vout, query.from_epoch)
-        .await?
+        .get_pegout_proof(txid, vout, query.from_epoch, query.allow_unanchored)
+        .await
     {
-        Some(proof) => Ok(Json(proof)),
-        None => Err(ApiError::new(
+        Ok(Some(proof)) => Ok(Json(proof).into_response()),
+        Ok(None) => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             format!("peg-out receipt {txid_hex}:{vout} not found"),
         )),
+        Err(NodeError::PegOutProofPending {
+            burn_height,
+            anchored_height,
+            reason,
+        }) => Ok((
+            StatusCode::ACCEPTED,
+            [(
+                header::RETRY_AFTER,
+                PEGOUT_PROOF_RETRY_AFTER_SECS.to_string(),
+            )],
+            Json(PegOutProofPendingJson {
+                status: "pending".into(),
+                burn_height,
+                anchored_height,
+                reason,
+            }),
+        )
+            .into_response()),
+        Err(e) => Err(e.into()),
     }
 }
 

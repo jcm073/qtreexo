@@ -251,6 +251,21 @@ fn anchor_from_tx(
     })
 }
 
+/// Reads from Esplora every authorized, mature anchor of `keys` on network `chain_id`
+/// (one-shot, for verifiers such as `verify-peg-out-proof --esplora-url`).
+pub fn scan_authorized_anchors(
+    esplora_url: &str,
+    network: BitcoinNetwork,
+    chain_id: u32,
+    keys: Vec<[u8; 32]>,
+) -> Result<Vec<AnchorRecord>, SettlementError> {
+    let settlement =
+        BitcoinEsploraSettlement::new(EsploraConfig::new(esplora_url, network, chain_id))?;
+    settlement.set_anchor_keys(keys);
+    settlement.refresh_anchors()?;
+    Ok(settlement.anchor_records_since(0).0)
+}
+
 /// Configuration for the real Bitcoin L1 Esplora + Taproot settlement connector.
 #[derive(Clone)]
 pub struct EsploraConfig {

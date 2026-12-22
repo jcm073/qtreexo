@@ -152,7 +152,13 @@ sequenceDiagram
     B->>B: Worker --zk-prover gera/verifica prova Plonky3 de epoca 1..=64 (Poseidon2UtxoTree + tx_io_commitment)
     B->>L1: POST /tx (Ancora BIP-341 P2TR ou BIP-360 P2MR OP_2 + QTRZ 224B / QTRX 112B + OP_RETURN v2 80B com hash do bloco)
     L1-->>V: Âncoras autorizadas com 6+ confirmações (todos os nós indexam; conflito tardio liga anchor_conflict no /health sem reverter)
-    C->>B: GET /l1/pegouts/{txid}/{vout}/proof (PegOutBurnProof Merkle + Quorum BFT)
+    C->>B: GET /l1/pegouts/{txid}/{vout}/proof (PegOutBurnProof Merkle + Quorum BFT + AnchorLink)
+    alt Âncora da faixa do burn ainda sem 6 confirmações
+        B-->>C: 202 Accepted + Retry-After: 30 (status pending)
+    else Âncora madura
+        B-->>C: 200 com os cabeçalhos burn+1..=altura ancorada (≤ 1024)
+    end
+    C->>L1: verify-peg-out-proof --esplora-url: relê as âncoras autorizadas e exige que a vencedora tenha o hash do alvo
 ```
 
 ---

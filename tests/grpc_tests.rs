@@ -228,11 +228,15 @@ async fn grpc_unary_core_and_l1_queries() {
             l2_txid: burn_txid.to_vec(),
             l2_vout: 0,
             from_epoch: None,
+            allow_unanchored: false,
         })
         .await
         .expect("get_peg_out_proof")
         .into_inner();
     assert_eq!(proof_resp.committee_vote_count, 3);
+    // No anchor keys on this network: no link, no anchored height.
+    assert_eq!(proof_resp.anchored_height, None);
+    assert!(proof_resp.anchor_l1_txid.is_empty());
     assert_eq!(proof_resp.committee_epoch, 0);
     assert_eq!(proof_resp.epoch_chain_steps, 0);
     let burn_proof: PegOutBurnProof =

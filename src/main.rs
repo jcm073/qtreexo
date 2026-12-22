@@ -11,7 +11,9 @@ use blockchain::adapters::committee_file::{
 use blockchain::adapters::genesis_file::{genesis_to_json, load_genesis_file, parse_genesis_json};
 use blockchain::adapters::grpc_api::{GrpcState, spawn_grpc_server};
 use blockchain::adapters::keystore::EncryptedKeystore;
-use blockchain::adapters::l1_settlement::{BitcoinEsploraSettlement, EsploraConfig};
+use blockchain::adapters::l1_settlement::{
+    BitcoinEsploraSettlement, EsploraConfig, scan_authorized_anchors,
+};
 use blockchain::adapters::node_actor::{
     BalanceInfo, NodeConfig, NodeEvent, NodeMode, spawn_node_actor, spawn_zk_prover_worker,
 };
@@ -29,7 +31,8 @@ use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::adapters::vault_file::{VaultProposal, VaultUpdateJson, VaultsJson};
 use blockchain::domain::anchor::{
-    AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS, parse_checkpoint,
+    AnchorIndex, AnchorSource, AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS, parse_checkpoint,
+    verify_anchor_target,
 };
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::genesis::Genesis;
@@ -678,9 +681,14 @@ enum Commands {
         /// Default: the genesis committee.
         #[arg(long)]
         from_epoch: Option<u32>,
+        /// Export without the L1 anchor link (inspection only; not acceptable for paying the
+        /// Peg-Out on a network with anchor keys)
+        #[arg(long)]
+        allow_unanchored: bool,
     },
     /// Verify a Peg-Out Burn Proof (JSON from `peg-out-proof` or the REST API) against the
-    /// genesis committee, following its committee epoch chain
+    /// genesis committee, following its committee epoch chain, and (R6b) its link to an
+    /// authorized L1 anchor (`--esplora-url`) or a trusted checkpoint
     VerifyPegOutProof {
         /// Proof JSON file ("-" = stdin)
         #[arg(long)]
@@ -692,6 +700,19 @@ enum Commands {
         /// genesis committee; the proof's epoch chain must start there
         #[arg(long)]
         trusted_epoch: Option<PathBuf>,
+        /// Full check: rebuild the authorized anchor index of the genesis `anchoring.keys`
+        /// from this Esplora and require the proof's linked block to be the winning anchor
+        #[arg(long)]
+        esplora_url: Option<String>,
+        /// Trusted checkpoint `<height>:<block hash hex>` the link may reach instead (repeatable)
+        #[arg(long = "checkpoint")]
+        checkpoints: Vec<String>,
+        /// `checkpoints.json` of a release (bound to the genesis hash)
+        #[arg(long)]
+        checkpoints_file: Option<PathBuf>,
+        /// Accept a proof whose anchor link cannot be verified (inspection only)
+        #[arg(long)]
+        allow_unanchored: bool,
     },
     /// Build or broadcast a BIP-341 Taproot checkpoint anchor transaction onto Bitcoin L1
     AnchorL1 {
@@ -1564,6 +1585,88 @@ fn build_committee_from_pks(
         _ => CommitteeConfig::bft(pks.to_vec())?,
     };
     Ok(Some(committee.with_chain_id(chain_id)))
+}
+
+/// R6b: checks a Peg-Out proof's anchor link against the authorized anchors read from
+/// Esplora and/or trusted checkpoints. Returns a one-line description of what was verified.
+async fn verify_proof_anchor(
+    proof: &PegOutBurnProof,
+    genesis: &Genesis,
+    esplora_url: Option<&str>,
+    checkpoints: &[String],
+    checkpoints_file: Option<&std::path::Path>,
+    allow_unanchored: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut trusted = std::collections::BTreeMap::new();
+    if let Some(path) = checkpoints_file {
+        for entry in load_checkpoints_file(path, &genesis.genesis_hash()?)? {
+            add_checkpoint(&mut trusted, entry)?;
+        }
+    }
+    for c in checkpoints {
+        add_checkpoint(&mut trusted, parse_checkpoint(c)?)?;
+    }
+    let has_trust = esplora_url.is_some() || !trusted.is_empty();
+    let refuse = |what: &str| -> Result<String, Box<dyn std::error::Error>> {
+        if genesis.anchoring.enforced() && !allow_unanchored {
+            Err(format!(
+                "INVALID peg-out proof: {what}; this network enforces L1 anchors \
+                 (--allow-unanchored accepts it for inspection only)"
+            )
+            .into())
+        } else {
+            Ok(format!("NOT anchored ({what}): inspection only"))
+        }
+    };
+    let target = proof
+        .anchor_target()
+        .map_err(|e| format!("INVALID peg-out proof: {e}"))?;
+    let Some((height, block_hash)) = target else {
+        return refuse("the proof carries no anchor link");
+    };
+    if !has_trust {
+        return refuse("no --esplora-url or --checkpoint to verify its anchor link");
+    }
+    let mut index = AnchorIndex::new(trusted);
+    if let Some(url) = esplora_url {
+        if !genesis.anchoring.enforced() {
+            return Err("--esplora-url: the genesis has no anchoring.keys".into());
+        }
+        let network = BitcoinNetwork::from_str(&genesis.btc_network)?;
+        let (url, chain, keys) = (
+            url.to_string(),
+            genesis.chain_id,
+            genesis.anchoring.keys.clone(),
+        );
+        let records = tokio::task::spawn_blocking(move || {
+            scan_authorized_anchors(&url, network, chain, keys)
+        })
+        .await??;
+        for r in records {
+            index.insert(r);
+        }
+    }
+    let source = verify_anchor_target(&index, height, &block_hash)
+        .map_err(|e| format!("INVALID peg-out proof: {e}"))?;
+    Ok(match source {
+        AnchorSource::Checkpoint => format!("linked to trusted checkpoint at L2 {height}"),
+        AnchorSource::L1 { l1_height, l1_txid } => {
+            if let Some(link) = &proof.anchor_link
+                && link.l1_txid != l1_txid
+            {
+                eprintln!(
+                    "note: the proof names another anchor tx; the winning anchor at L2 {height} \
+                     commits to the same block"
+                );
+            }
+            let mut display = l1_txid;
+            display.reverse();
+            format!(
+                "anchored at L2 {height} by L1 tx {} (L1 height {l1_height}, verified via Esplora)",
+                hex::encode(display)
+            )
+        }
+    })
 }
 
 /// Parses a `genesis init --member` value: `<ML-DSA-65 pk hex>:<PeerId>`.
@@ -2642,10 +2745,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             txid,
             vout,
             from_epoch,
+            allow_unanchored,
         } => {
             let txid_hash = parse_hash32(&txid, "txid")?;
             let handle = spawn_node_actor(NodeConfig::validator(db_path).with_chain_id(chain_id))?;
-            match handle.get_pegout_proof(txid_hash, vout, from_epoch).await? {
+            match handle
+                .get_pegout_proof(txid_hash, vout, from_epoch, allow_unanchored)
+                .await?
+            {
                 Some(proof) => {
                     println!("{}", serde_json::to_string_pretty(&proof)?);
                 }
@@ -2660,6 +2767,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             proof,
             genesis,
             trusted_epoch,
+            esplora_url,
+            checkpoints,
+            checkpoints_file,
+            allow_unanchored,
         } => {
             let text = if proof.as_os_str() == "-" {
                 let mut s = String::new();
@@ -2686,9 +2797,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &Libp2pPeerVerifier,
                 )
                 .map_err(|e| format!("INVALID peg-out proof: {e}"))?;
+            let anchor = verify_proof_anchor(
+                &proof,
+                &genesis,
+                esplora_url.as_deref(),
+                &checkpoints,
+                checkpoints_file.as_deref(),
+                allow_unanchored,
+            )
+            .await?;
             println!(
                 "valid: burn of {} sats ({}:{}) at L2 height {}, signed by committee epoch {}, \
-                 chain from trusted epoch {} ({} step(s))",
+                 chain from trusted epoch {} ({} step(s)); {anchor}",
                 proof.receipt.amount_sats,
                 hex::encode(proof.receipt.l2_txid),
                 proof.receipt.l2_vout,

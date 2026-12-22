@@ -185,7 +185,9 @@ fn map_node_error(err: NodeError) -> Status {
         | NodeError::InsufficientBalance { .. } => Status::invalid_argument(err.to_string()),
         NodeError::BridgeModeRequired
         | NodeError::GenesisMismatch(_)
-        | NodeError::AnchoredForkRewound { .. } => Status::failed_precondition(err.to_string()),
+        | NodeError::AnchoredForkRewound { .. }
+        | NodeError::PegOutProofPending { .. }
+        | NodeError::PegOutProofConflict { .. } => Status::failed_precondition(err.to_string()),
         NodeError::Settlement(
             SettlementError::InvalidOriginOutput(_) | SettlementError::OriginNotFound(_),
         ) => Status::invalid_argument(err.to_string()),
@@ -735,7 +737,7 @@ impl QtreexoNode for QtreexoGrpcService {
             let proof = self
                 .state
                 .handle
-                .get_pegout_proof(txid, req.l2_vout, req.from_epoch)
+                .get_pegout_proof(txid, req.l2_vout, req.from_epoch, req.allow_unanchored)
                 .await
                 .map_err(map_node_error)?
                 .ok_or_else(|| {
@@ -757,6 +759,15 @@ impl QtreexoNode for QtreexoGrpcService {
                 proof_bytes,
                 committee_epoch: proof.committee.epoch,
                 epoch_chain_steps: proof.epoch_chain.len() as u32,
+                anchored_height: proof
+                    .anchor_target()
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .map(|(h, _)| h),
+                anchor_l1_txid: proof
+                    .anchor_link
+                    .as_ref()
+                    .map(|l| l.l1_txid.to_vec())
+                    .unwrap_or_default(),
             }))
         })
         .await

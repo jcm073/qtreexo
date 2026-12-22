@@ -1471,7 +1471,7 @@ async fn live_bft_committee_key_swap_activates_and_new_member_votes() {
     let receipt = receipt.expect("the burn is finalized");
     assert!(receipt.l2_block_height >= activation);
     let proof = nodes[0]
-        .get_pegout_proof(burn_txid, 0, None)
+        .get_pegout_proof(burn_txid, 0, None, false)
         .await
         .unwrap()
         .unwrap();
@@ -1487,7 +1487,7 @@ async fn live_bft_committee_key_swap_activates_and_new_member_votes() {
         )
         .expect("verifiable from the genesis committee");
     let recent = nodes[0]
-        .get_pegout_proof(burn_txid, 0, Some(1))
+        .get_pegout_proof(burn_txid, 0, Some(1), false)
         .await
         .unwrap()
         .unwrap();
@@ -1513,7 +1513,7 @@ async fn live_bft_committee_key_swap_activates_and_new_member_votes() {
     );
     assert!(
         nodes[0]
-            .get_pegout_proof(burn_txid, 0, Some(2))
+            .get_pegout_proof(burn_txid, 0, Some(2), false)
             .await
             .is_err(),
         "from_epoch after the signer is rejected"

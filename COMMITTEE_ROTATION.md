@@ -1,6 +1,6 @@
 # Rotação do Comitê BFT On-Chain — Desenho
 
-Status: **R0–R5 implementadas** (§14.4–§14.8); **R6a implementada, R6b pendente** (§15). Revisada quanto a segurança e performance (§14). Corresponde ao item "Rotação do comitê BFT on-chain" da Etapa 7 do [ROADMAP](ROADMAP.MD). As decisões em aberto estão na §13.
+Status: **R0–R5 implementadas** (§14.4–§14.8); **R6 implementada** (R6a §15.12, R6b §15.13). Revisada quanto a segurança e performance (§14). Corresponde ao item "Rotação do comitê BFT on-chain" da Etapa 7 do [ROADMAP](ROADMAP.MD). As decisões em aberto estão na §13.
 
 ## 1. Estado atual
 
@@ -394,12 +394,12 @@ Propriedades:
 | R3 ✅ | `NodeEvent::CommitteeChanged` e rede acompanhando o comitê (verificação BFT por altura, horizonte, allowlist, builder clients, explicit peers) | membro removido perde a allowlist e é desconectado; membro novo é aceito sem reiniciar; **votos da altura de ativação vindos de um peer um bloco à frente não penalizam ninguém** |
 | R4 ✅ | API `/committee` e rollback da época (entregues com R2/R3); cadeia de épocas na prova de Peg-Out, cada passo com o bloco de inclusão (§8, §14.7) | reorg desfaz a época; prova com cadeia de épocas verificável a partir da gênese ou de uma época confiável; proposta aprovada e não incluída não forja época |
 | R5 ✅ | Cofres L1 na cadeia (§10): `VaultDescriptor` na gênese, `VaultUpdate` com caminhos normal e de emergência, `vault_update_hash` no cabeçalho, cronograma em altura L1, `GET /vaults` e `qtreexo vault` | regras de §10.6; depósito no cofre antigo dentro e fora da janela; emergência com intervalo sem cofre; reorg desfaz a troca; `smoke-l1.sh --vault-rotate` |
-| R6 | Sync e provas conferidos contra âncoras L1 autorizadas ou checkpoints (§15): R6a (índice de âncoras, regra no sync, conflito, checkpoints) e R6b (prova de Peg-Out ancorada) | cadeia alternativa assinada por chaves aposentadas rejeitada por um nó novo; prova de Peg-Out forjada sem ligação a âncora recusada (§15.11) |
+| R6 ✅ | Sync e provas conferidos contra âncoras L1 autorizadas ou checkpoints (§15): R6a (índice de âncoras, regra no sync, conflito, checkpoints) e R6b (prova de Peg-Out ancorada) | cadeia alternativa assinada por chaves aposentadas rejeitada por um nó novo; prova de Peg-Out forjada sem ligação a âncora recusada (§15.11) |
 | Testnet ✅ | `smoke.sh --rotate`: troca a chave de um validador com a rede no ar | consenso contínuo durante a troca e na ativação |
 
 ## 13. Decisões
 
-D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 decididas para a R5; D13–D17 decididas para a R6.
+D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 decididas para a R5; D13–D17 decididas para a R6; D18–D22 decididas e implementadas na R6b (§15.13).
 
 | # | Decisão | Proposta |
 |---|---|---|
@@ -419,6 +419,11 @@ D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 
 | D14 | Regra de conflito (R6) | **decidido:** por altura, vale a primeira âncora autorizada com 6 confirmações, desempate por `(altura L1, txid)`; o nó recusa no sync e alerta, sem reverter, quando o conflito aparece depois (§15.5, §15.6) |
 | D15 | Prova de Peg-Out (R6) | **decidido:** `AnchorLink` com os cabeçalhos do burn até a primeira altura ancorada; verificação completa com `--esplora-url`; `202` enquanto a âncora não confirma (§15.7) |
 | D16 | Nó sem Bitcoin (R6) | **decidido:** checkpoints (`--checkpoint`, `checkpoints.json`); validadores de rede com `anchoring.keys` não iniciam sem Esplora nem checkpoint (§15.6) |
+| D18 | Alvo do `AnchorLink` (R6b) | **decidida (R6b):** quem monta a prova usa a primeira altura ancorada ≥ burn; quem verifica aceita qualquer altura ≥ burn, desde que seja a âncora vencedora daquela altura. Cabeçalhos sem assinaturas, no máximo 1.024 (§15.13.2) |
+| D19 | Fontes de confiança da verificação (R6b) | **decidida (R6b):** Esplora (completa), checkpoint (`--checkpoint`/`--checkpoints-file`) ou nenhuma (inspeção). Em rede com `anchoring.keys`, sair com erro sem âncora, salvo `--allow-unanchored` (§15.13.4) |
+| D20 | Prova pendente na API (R6b) | **decidida (R6b):** REST `202` + `Retry-After`; `409` se o nó estiver em conflito na faixa da prova; `?allow_unanchored=true` devolve sem vínculo; gRPC `FAILED_PRECONDITION` + campo `allow_unanchored` (§15.13.3) |
+| D21 | "Primeira âncora" na verificação (R6b) | **decidida (R6b):** o verificador relê o histórico das chaves de âncora no Esplora (mesmo código do poller da R6a) e compara com o índice que montou; não confia no `l1_txid` informado pela prova (§15.13.4) |
+| D22 | Prova na testnet (R6b) | **decidida (R6b):** nova fase no `smoke-l1.sh`: burn das recompensas do validator-0, `202` até a âncora confirmar, `verify-peg-out-proof --esplora-url` dentro da rede Docker (§15.13.6) |
 | D17 | Troca da chave de âncora | **decidido:** fica para a R7, reaproveitando o mecanismo do `VaultUpdate`; na R6 a recuperação é por checkpoint (§15.8) |
 
 ## 14. Revisão de segurança e performance
@@ -567,7 +572,7 @@ O sobrevivente do "só comitê BFT" apontou uma lacuna de teste (update sem apro
 
 ## 15. R6: sync e provas conferidos contra âncoras L1
 
-Status: **aprovada (D13–D17); R6a implementada (§15.12); R6b pendente.** Fecha a falha S7 (§14.1) e o requisito da §14.2.
+Status: **aprovada (D13–D22); R6a implementada (§15.12); R6b implementada (§15.13).** Fecha a falha S7 (§14.1) e o requisito da §14.2.
 
 ### 15.1 O problema
 
@@ -692,7 +697,7 @@ Até lá, a recuperação de uma chave vazada é por checkpoint e nova release.
 |---|---|---|
 | R6a | `anchoring { keys, max_gap_blocks }` na gênese; `OP_RETURN` v2; `AnchorIndex` com poller e tabela `anchors`; regra no sync e na aplicação de blocos; estado de conflito; alerta de lacuna; `--checkpoint` e `checkpoints.json` | âncora de chave não autorizada ignorada; primeira âncora vence e desempate por `(altura L1, txid)`; menos de 6 confirmações não conta; **nó novo recusa cadeia forjada por chaves aposentadas depois de uma rotação** (rede em processo com L1 estático); âncora tardia em conflito liga o alerta sem reverter; validador de rede real sem Esplora nem checkpoint não inicia |
 | R6b | `AnchorLink` na prova de Peg-Out; REST/gRPC com `202` enquanto pendente; `verify-peg-out-proof --esplora-url` | prova forjada com cadeia de épocas de chaves aposentadas recusada; cabeçalhos que não ligam o burn ao bloco ancorado recusados; âncora que não é a primeira da altura recusada; mutação |
-| Testnet | `smoke-l1.sh`: um nó novo entra tarde e sincroniza conferindo as âncoras; a prova de Peg-Out é verificada com `--esplora-url` | `smoke-l1.sh --pegin` e `--vault-rotate` continuam passando |
+| Testnet ✅ | `smoke-l1.sh`: um nó novo entra tarde e sincroniza conferindo as âncoras; a prova de Peg-Out é verificada com `--esplora-url` | `smoke-l1.sh --anchored-pegout --late-node` (fases 5 e 6); `--pegin` e `--vault-rotate` continuam passando |
 | R7 (depois) | troca da chave de âncora na cadeia (§15.8) | — |
 
 ### 15.12 Implementação da R6a
@@ -745,4 +750,117 @@ Até lá, a recuperação de uma chave vazada é por checkpoint e nova release.
   - limite de 3 chaves: o teste usava 4 chaves com duplicata;
   - varredura que não para na altura já varrida: o mock agora conta as páginas pedidas.
 - **Testnet Docker (`smoke-l1.sh --vault-rotate`):** os 5 nós indexaram as âncoras das alturas 4 e 8 sem conflito, além de Peg-In e troca de cofre. Esse estágio revelou o crash-loop de boot e o aviso de lacuna oscilando, corrigidos acima.
+
+### 15.13 R6b: prova de Peg-Out ligada a uma âncora
+
+Status: **implementada.** Detalha a §15.7 (D15) com as decisões D18–D22. Notas de implementação na §15.13.8.
+
+#### 15.13.1 O que a R6b fecha
+
+Hoje a prova de Peg-Out traz o burn, a inclusão Merkle, o quorum do comitê que assinou o bloco e a cadeia de épocas desde a gênese (R4). Isso prova que **algum** comitê legítimo, segundo a cadeia de épocas, finalizou o burn. Mas, como na §15.1, um quorum aposentado consegue montar uma cadeia de épocas válida e um burn forjado que nunca existiu na cadeia canônica. Quem paga Peg-Outs na L1 é justamente o alvo desse ataque.
+
+A R6b liga o bloco do burn, por hash, a um bloco ancorado no Bitcoin por uma chave autorizada. Um burn forjado não consegue ser ancestral do bloco honesto ancorado.
+
+#### 15.13.2 Formato (D18)
+
+```rust
+pub struct PegOutBurnProof {
+    // ... campos atuais (receipt, burn_tx, merkle_proof, block_header, votes, committee, epoch_chain)
+    pub anchor_link: Option<AnchorLink>,
+}
+
+pub struct AnchorLink {
+    /// Cabeçalhos das alturas burn+1 ..= anchored_height, em ordem (vazio se o próprio bloco
+    /// do burn é o ancorado). No máximo MAX_ANCHOR_LINK_HEADERS = 1024.
+    pub headers: Vec<BlockHeader>,
+    /// Âncora que o montador da prova usou (informativo: o verificador completo não confia
+    /// nesses campos, ver D21).
+    pub l1_txid: Hash256,
+    pub l1_block_height: u64,
+}
+```
+
+- **Conferência da ligação (offline, pura, no domínio):** `headers[0].prev_block_hash == hash(block_header)` e `headers[i].prev_block_hash == hash(headers[i-1])`. As alturas são consecutivas e o `chain_id` é o da rede. O alvo é `(altura, hash)` do último cabeçalho, ou do próprio bloco do burn se a lista estiver vazia.
+- **Sem assinaturas nos cabeçalhos:** a ligação por hash basta. Quem decide que aquele hash é canônico é a âncora (ou o checkpoint), não um quorum. Isso mantém a prova pequena: com âncora a cada 4 blocos são no máximo 3 cabeçalhos, ~1 KB em postcard.
+- **Limite de 1.024 cabeçalhos:** contém o tamanho da prova (~300 KB) mesmo se o Bridge ficar um tempo sem ancorar. Na prática exige `L1_ANCHOR_INTERVAL ≤ 1024`, que fica documentado. Se a primeira âncora estiver mais longe, a prova fica pendente com esse motivo.
+- **Quem monta usa a primeira altura ancorada ≥ burn** (menor prova). **Quem verifica aceita qualquer altura ≥ burn**, desde que seja a âncora vencedora daquela altura. Assim uma prova antiga continua verificável mesmo que se queira ligá-la a uma âncora posterior.
+- **Quebra de formato** da prova (campo novo, postcard), aceitável na fase de dev.
+
+#### 15.13.3 Montagem no nó e API (D20)
+
+- `get_pegout_proof` consulta o `AnchorIndex` da R6a com `first_anchor_from(burn_height)`, lê os cabeçalhos do banco e monta o `AnchorLink`. É um custo de leitura pequeno, sem I/O de L1.
+- **Estados da resposta:**
+
+| Situação | REST `GET /l1/pegouts/{txid}/{vout}/proof` | gRPC `GetPegOutProof` | CLI `peg-out-proof` |
+|---|---|---|---|
+| Ligada a uma âncora | `200` com `anchor_link` | `OK`, `anchored_height` preenchido | imprime a prova |
+| Rede sem `anchoring.keys` (dev) | `200` sem `anchor_link` | `OK` | imprime a prova |
+| Âncora ainda sem 6 confirmações, ou a primeira está a mais de 1.024 blocos | `202` com `{"status":"pending","burn_height","anchored_height","reason"}` e `Retry-After: 30` | `FAILED_PRECONDITION` com o motivo | erro com o motivo |
+| Nó em `anchor_conflict` numa altura ≤ alvo | `409` | `FAILED_PRECONDITION` | erro |
+| `?allow_unanchored=true` / `allow_unanchored` / `--allow-unanchored` | `200` sem `anchor_link` (inspeção) | `OK` | imprime a prova |
+
+- O `409` evita que um nó cujo próprio histórico contradiz uma âncora entregue provas daquela faixa.
+- O gRPC ganha `allow_unanchored` no request e `anchored_height` / `anchor_l1_txid` na resposta. Os bytes postcard já incluem o vínculo.
+
+#### 15.13.4 Verificação (D19, D21)
+
+`qtreexo verify-peg-out-proof --proof p.json --genesis genesis.json` ganha três modos:
+
+1. **Completa: `--esplora-url <url>`.**
+   - O verificador relê no Esplora o histórico das `anchoring.keys` da gênese, com o mesmo `refresh_anchors` da R6a, e monta um `AnchorIndex`.
+   - A âncora **vencedora** na altura do alvo precisa ter exatamente o hash do alvo.
+   - Isso cobre de uma vez: transação existente, 6 confirmações, gasto de uma chave autorizada, `OP_RETURN` v2 da rede e "primeira da altura".
+   - O `l1_txid` da prova não é usado como verdade (D21). Se divergir do vencedor, o verificador só avisa, porque a prova pode ter sido montada antes de uma âncora mais antiga aparecer.
+2. **Por checkpoint: `--checkpoint h:hash` / `--checkpoints-file`.** O alvo precisa coincidir com um checkpoint. Serve para quem confia na release e não tem Bitcoin.
+3. **Inspeção (nenhuma das anteriores):**
+   - confere só a ligação dos cabeçalhos e imprime `NOT anchored: inspection only`;
+   - em rede com `anchoring.keys`, sai com erro, a menos que se passe `--allow-unanchored`;
+   - em rede sem chaves, o comportamento atual se mantém.
+
+Em todos os modos continuam valendo a cadeia de épocas e o quorum sobre o burn (a âncora ordena, não valida). A saída de sucesso passa a dizer, por exemplo, `anchored at L2 12 by L1 tx … (L1 height 845, verified via Esplora)`.
+
+#### 15.13.5 Ameaças e limites
+
+| Caso | Resultado |
+|---|---|
+| Burn forjado por quorum aposentado, cadeia de épocas válida | os cabeçalhos não chegam ao hash da âncora vencedora: recusado no modo completo e no de checkpoint |
+| Prova com `l1_txid` de uma âncora não autorizada ou de outra rede | ignorado: o verificador usa só o índice que montou a partir das chaves da gênese |
+| Âncora alvo não é a primeira da altura | recusado: a vencedora tem outro hash |
+| Prova montada antes de a âncora confirmar | o nó responde `202`; o verificador completo recusa até haver 6 confirmações |
+| Chave de âncora vazada ancora um hash falso numa altura futura | as provas de burns anteriores ligam à âncora seguinte; um burn só fica sem prova se todas as âncoras posteriores forem falsas (falha de disponibilidade). A recuperação é por checkpoint (§15.8) |
+| Quorum aposentado + chave de âncora vazada juntos | continua sendo o limite da §15.9 |
+
+Custo da verificação completa: uma leitura paginada do histórico de até 3 endereços. Num verificador de longa duração (um custodiante), essa leitura pode ser reaproveitada mantendo o `BitcoinEsploraSettlement` vivo. Para a CLI, uma leitura por execução basta.
+
+#### 15.13.6 Testes e testnet (D22)
+
+- **Domínio:** ligação válida com 0, 1 e N cabeçalhos; recusa de cabeçalho fora de ordem, `prev_block_hash` quebrado, altura pulada, outro `chain_id`, mais de 1.024 cabeçalhos e alvo abaixo do burn.
+- **Nó:** `200` com vínculo depois do `register_anchor`; `202` antes; `409` em conflito; `allow_unanchored`; rede sem chaves sem vínculo. Mesmo conjunto no gRPC.
+- **Prova forjada:** quorum aposentado montando burn e cadeia de épocas próprios, com o índice da rede honesta. O modo completo recusa (Esplora simulado com as âncoras honestas) e o modo de checkpoint também.
+- **"Primeira âncora":** Esplora simulado com duas âncoras autorizadas na mesma altura; a prova ligada à perdedora é recusada.
+- **CLI:** os três modos, incluindo a saída com erro sem âncora em rede ancorada.
+- **Mutação**, como nas fases anteriores.
+- **Testnet:** fase `[5/6]` no `smoke-l1.sh --anchored-pegout`:
+  1. o validator-0 queima recompensas num Peg-Out remoto (`peg-out --rpc-url`, como no `smoke.sh --rotate`);
+  2. o script espera o `202` virar `200` (a próxima âncora chega a 6 confirmações);
+  3. roda `verify-peg-out-proof --esplora-url http://172.28.0.21:3002` num contêiner da rede Docker;
+  4. a mesma prova sem `anchor_link`, ou com o último cabeçalho adulterado, é recusada.
+
+  E a fase `[6/6]` (`--late-node`): um observador (`late-node`, perfil `late` do compose, porta 8086) sobe no meio da rodada, sincroniza pelo Bridge, indexa as âncoras e concorda com o bloco ancorado, sem `anchor_conflict`. O job `testnet-l1` da CI roda as duas fases.
+
+#### 15.13.7 Fora da R6b
+
+- Ferramenta para gerar o `checkpoints.json` de uma release.
+- Troca da chave de âncora: R7 (§15.8).
+
+#### 15.13.8 Notas de implementação
+
+- **Domínio:** `AnchorLink::target` (`src/domain/l1.rs`) confere tamanho, `chain_id`, alturas consecutivas e encadeamento por `prev_block_hash`, e devolve `(altura, hash)` do alvo. `verify_anchor_target` (`src/domain/anchor.rs`) exige uma entrada no índice (âncora ou checkpoint) e o mesmo hash; sem entrada a prova é inválida, hash diferente é `AnchorConflict`.
+- **Nó:** `get_pegout_proof` atualiza o índice antes de montar. `anchor_link_for` devolve `PegOutProofPending` (sem âncora madura, primeira âncora a mais de 1.024 blocos, ou nó ainda abaixo da altura ancorada) e `PegOutProofConflict` (conflito numa altura ≤ alvo, ou cabeçalho local com hash diferente do ancorado).
+- **API:** REST `202` + `Retry-After: 30` com `PegOutProofPendingJson`, `409` em conflito; gRPC `FAILED_PRECONDITION`, `allow_unanchored = 4`, `anchored_height = 7`, `anchor_l1_txid = 8`.
+- **CLI:** `peg-out-proof --allow-unanchored`; `verify-peg-out-proof --esplora-url | --checkpoint | --checkpoints-file | --allow-unanchored`. O modo Esplora usa `scan_authorized_anchors` (`src/adapters/l1_settlement.rs`), que roda o mesmo `refresh_anchors` do poller. `--esplora-url` com gênese sem `anchoring.keys` é erro.
+- **Âncora no próprio bloco do burn:** a lista de cabeçalhos fica vazia e o nó compara o hash da âncora com o do bloco do burn (achado da mutação: antes a comparação era pulada nesse caso e só o `anchor_conflict` protegia).
+- **Limite de 1.024:** a regra fica em `anchor_link_len` (domínio), com teste de fronteira; um teste de nó com mais de 1.024 blocos levaria ~4,5 min.
+- **Testes:** `tests/pegout_anchor_tests.rs` (domínio, nó, REST, gRPC, CLI com Esplora simulado, prova forjada por quorum aposentado, âncora perdedora, conflito por checkpoint abaixo da âncora, âncora acima do topo do nó).
+- **Mutação:** 19 de 21 mortos. Sobrevivem a chamada de `anchor_link_len` no nó (só uma cadeia com mais de 1.024 blocos a cobriria; a regra tem teste unitário) e a comparação final de hash, que é defesa em profundidade: `refresh_anchor_index` roda antes e já marca `anchor_conflict` quando o bloco local diverge da âncora.
 

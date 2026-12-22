@@ -10,9 +10,15 @@
 #   4. (--vault-rotate) on-chain vault replacement (normal path: committee quorum + consent of
 #      the current vault key + possession of the new keys): deposits to the new vault and to
 #      the old one inside its grace window are minted, a deposit to the old vault after the
-#      window is not, and every node agrees.
+#      window is not, and every node agrees,
+#   5. (--anchored-pegout) validator-0 burns rewards in a remote Peg-Out; the Bridge answers
+#      202 until the burn's L1 anchor is mature, then a proof linked to it, which a validator
+#      verifies with `verify-peg-out-proof --esplora-url` (R6b); a proof without its link
+#      or with a tampered link is refused,
+#   6. (--late-node) an observer started mid-run syncs from the Bridge, indexes the L1
+#      anchors and agrees with the chain, without anchor conflicts (R6a).
 #
-#   ./smoke-l1.sh [--pegin] [--vault-rotate]
+#   ./smoke-l1.sh [--pegin] [--vault-rotate] [--anchored-pegout] [--late-node] | --all
 #
 # Env: BRIDGE / NODES (base URLs), ESPLORA (default http://127.0.0.1:3002),
 #      L1_ANCHOR_INTERVAL (4), ZK_EPOCH_BLOCKS (8), TIMEOUT_SECS (300),
@@ -23,13 +29,19 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PEGIN=false
 VAULT_ROTATE=false
+ANCHORED_PEGOUT=false
+LATE_NODE=false
 for arg in "$@"; do
   case "$arg" in
     --pegin) PEGIN=true ;;
     --vault-rotate) PEGIN=true; VAULT_ROTATE=true ;;
-    *) echo "usage: $0 [--pegin] [--vault-rotate]" >&2; exit 2 ;;
+    --anchored-pegout) ANCHORED_PEGOUT=true ;;
+    --late-node) LATE_NODE=true ;;
+    --all) PEGIN=true; VAULT_ROTATE=true; ANCHORED_PEGOUT=true; LATE_NODE=true ;;
+    *) echo "usage: $0 [--pegin] [--vault-rotate] [--anchored-pegout] [--late-node] | --all" >&2; exit 2 ;;
   esac
 done
+done_phases="anchors"
 
 env_val() { sed -n "s/^$1=//p" "$HERE/.env"; }
 QTREEXO_API_TOKEN="${QTREEXO_API_TOKEN:-$(env_val QTREEXO_API_TOKEN)}"
@@ -48,6 +60,7 @@ if (( EPOCH % INTERVAL != 0 || EPOCH == INTERVAL )); then
 fi
 
 auth=(-H "Authorization: Bearer $QTREEXO_API_TOKEN")
+dc() { (cd "$HERE" && docker compose -f docker-compose.yml -f docker-compose.l1.yml "$@"); }
 api() { curl -fsS --max-time 10 "${auth[@]}" "$@" 2>/dev/null || true; }
 esplora() { curl -fsS --max-time 10 "$ESPLORA$1" 2>/dev/null || true; }
 btc_cli() { $COMPOSE exec -T l1-miner bitcoin-cli -regtest -rpcconnect=172.28.0.20 \
@@ -69,7 +82,7 @@ wait_for() {
 read -r -a ALL <<<"$NODES"
 
 # ---------------------------------------------------------------------------------------
-echo "[1/4] L1 tip tracking"
+echo "[1/6] L1 tip tracking"
 l1_tip="$(esplora /blocks/tip/height)"
 [[ -n "$l1_tip" ]] || { echo "FAIL: Esplora at $ESPLORA is not answering" >&2; exit 1; }
 echo "  Esplora tip: $l1_tip"
@@ -101,7 +114,7 @@ done
 echo "  block $EPOCH agreed by ${#ALL[@]} nodes: ${ref:0:16}…"
 
 # ---------------------------------------------------------------------------------------
-echo "[2/4] Bridge L1 anchors (every $INTERVAL blocks; QTRZ at epoch boundary $EPOCH)"
+echo "[2/6] Bridge L1 anchors (every $INTERVAL blocks; QTRZ at epoch boundary $EPOCH)"
 anchors_ready() {
   local list
   list="$(api "$BRIDGE/l1/anchors")"
@@ -159,10 +172,8 @@ echo
 
 # ---------------------------------------------------------------------------------------
 if ! $PEGIN; then
-  echo "[3/4] Peg-In phase skipped (pass --pegin to run it)"
-  echo "OK: L1 regtest integration healthy"
-  exit 0
-fi
+  echo "[3/6] Peg-In phase skipped (pass --pegin to run it)"
+else
 
 chain_id="${QTREEXO_CHAIN_ID:-$(env_val QTREEXO_CHAIN_ID)}"
 chain_id="${chain_id:-0x51545354}" # testnet default, must match docker-compose.yml
@@ -188,7 +199,7 @@ confirmed_height() {
 }
 balance() { api "$BRIDGE/address/$1/balance" | jq -r '.confirmed // 0'; }
 
-echo "[3/4] Peg-In QPI1 -> L2 mint"
+echo "[3/6] Peg-In QPI1 -> L2 mint"
 vault="$(vaults_json | jq -r '.deposit_address // empty')"
 [[ -n "$vault" ]] || { echo "FAIL: the Bridge reports no deposit address (GET /vaults)" >&2; exit 1; }
 read -r dep_txid pkh < <(deposit "$vault" 500000)
@@ -207,15 +218,14 @@ minted() {
 wait_for "Peg-In minted on L2" minted
 echo
 
-if ! $VAULT_ROTATE; then
-  echo "[4/4] vault rotation skipped (pass --vault-rotate to run it)"
-  echo "OK: L1 regtest integration healthy (anchors + Peg-In)"
-  exit 0
-fi
+done_phases+=" + Peg-In"
+fi # PEGIN
 
+if ! $VAULT_ROTATE; then
+  echo "[4/6] vault rotation skipped (pass --vault-rotate to run it)"
+else
 # ---------------------------------------------------------------------------------------
-echo "[4/4] on-chain vault replacement (normal path)"
-dc() { (cd "$HERE" && docker compose -f docker-compose.yml -f docker-compose.l1.yml "$@"); }
+echo "[4/6] on-chain vault replacement (normal path)"
 old_vault="$vault"
 before="$(vaults_json)"
 if [[ "$(jq '.vaults | length' <<<"$before")" != 1 ]]; then
@@ -306,4 +316,108 @@ for n in "${ALL[@]}"; do
   fi
 done
 echo "  block $((h - 1)) agreed by ${#ALL[@]} nodes after the replacement"
-echo "OK: L1 regtest integration healthy (anchors + Peg-In + vault rotation)"
+done_phases+=" + vault rotation"
+fi # VAULT_ROTATE
+
+# ---------------------------------------------------------------------------------------
+hex_of() { # JSON byte array -> hex
+  jq -r 'map(. as $b | "0123456789abcdef"[($b / 16 | floor):($b / 16 | floor) + 1] + "0123456789abcdef"[($b % 16):($b % 16) + 1]) | join("")'
+}
+if ! $ANCHORED_PEGOUT; then
+  echo "[5/6] anchored Peg-Out proof skipped (pass --anchored-pegout to run it)"
+else
+echo "[5/6] Peg-Out proof linked to an authorized L1 anchor (R6b)"
+pkh0="$(env_val VALIDATOR_PKH_0)"
+has_rewards() {
+  local b; b="$(api "$BRIDGE/address/$pkh0/balance" | jq -r '.spendable // 0')"
+  (( ${b:-0} >= 10200 ))
+}
+wait_for "validator-0 rewards to burn" has_rewards
+btc_addr="$(dc exec -T validator-0 qtreexo l1-keygen --btc-network regtest | jq -r '.p2tr_address')"
+out="$(dc exec -T validator-0 qtreexo peg-out --rpc-url http://172.28.0.10:8080 \
+  --wallet /keys/validator-0.key --btc-address "$btc_addr" --btc-network regtest \
+  --amount 10000 --fee 200)"
+burn_txid="${out##* }"
+echo "  remote Peg-Out burn $burn_txid (10000 sats -> $btc_addr)"
+burn_h=""
+finalized() {
+  burn_h="$(api "$BRIDGE/l1/pegouts" | jq -r --arg t "$burn_txid" \
+    '.[] | select((.l2_txid | map(. as $b | "0123456789abcdef"[($b / 16 | floor):($b / 16 | floor) + 1] + "0123456789abcdef"[($b % 16):($b % 16) + 1]) | join("")) == $t) | .l2_block_height')"
+  [[ -n "$burn_h" ]]
+}
+wait_for "Peg-Out burn finalized" finalized
+echo "  finalized at L2 $burn_h"
+proof="$(mktemp)"
+saw_pending=false
+proof_ready() {
+  local code
+  code="$(curl -sS --max-time 10 "${auth[@]}" -o "$proof" -w '%{http_code}' \
+    "$BRIDGE/l1/pegouts/$burn_txid/0/proof" 2>/dev/null || echo 000)"
+  if [[ "$code" == 202 ]]; then
+    $saw_pending || echo "  202 pending: $(jq -r '.reason' "$proof")"
+    saw_pending=true; return 1
+  fi
+  [[ "$code" == 200 ]] && jq -e '.anchor_link != null' "$proof" >/dev/null
+}
+wait_for "proof linked to a mature L1 anchor" proof_ready
+$saw_pending || echo "  (the anchor was already mature at the first request)"
+link_h="$(jq -r '.anchor_link.headers | length' "$proof")"
+anchor_txid="$(jq -r '.anchor_link.l1_txid' "$proof" | hex_of)"
+echo "  linked through $link_h header(s) to the anchor at L2 $((burn_h + link_h)) (L1 tx ${anchor_txid:0:16}…, internal byte order)"
+verified="$(dc exec -T validator-1 qtreexo verify-peg-out-proof --proof - \
+  --esplora-url http://172.28.0.21:3002 < "$proof")" \
+  || { echo "FAIL: the anchored proof was rejected" >&2; exit 1; }
+[[ "$verified" == *"verified via Esplora"* ]] \
+  || { echo "FAIL: unexpected verifier output: $verified" >&2; exit 1; }
+echo "  $verified"
+if jq 'del(.anchor_link)' "$proof" | dc exec -T validator-1 qtreexo verify-peg-out-proof \
+    --proof - --esplora-url http://172.28.0.21:3002 >/dev/null 2>&1; then
+  echo "FAIL: a proof without its anchor link was accepted on an anchored network" >&2; exit 1
+fi
+echo "  proof without its anchor link refused"
+if (( link_h > 0 )); then
+  if jq '.anchor_link.headers[-1].timestamp += 1' "$proof" | dc exec -T validator-1 \
+      qtreexo verify-peg-out-proof --proof - --esplora-url http://172.28.0.21:3002 >/dev/null 2>&1; then
+    echo "FAIL: a proof with a tampered link header was accepted" >&2; exit 1
+  fi
+  echo "  proof with a tampered link header refused"
+fi
+rm -f "$proof"
+done_phases+=" + anchored Peg-Out proof"
+fi # ANCHORED_PEGOUT
+
+# ---------------------------------------------------------------------------------------
+if ! $LATE_NODE; then
+  echo "[6/6] late-joining node skipped (pass --late-node to run it)"
+else
+echo "[6/6] late-joining node syncs against the L1 anchors (R6a)"
+LATE="${LATE:-http://127.0.0.1:8086}"
+target_anchored="$(curl -fsS --max-time 3 "$BRIDGE/health" | jq -r '.anchored_height // 0')"
+dc --profile late up -d --no-build late-node >/dev/null 2>&1
+echo "  late-node started; Bridge anchored height at start: $target_anchored"
+late_synced() {
+  local s b h a c
+  s="$(curl -fsS --max-time 3 "$LATE/health" 2>/dev/null || true)"
+  b="$(curl -fsS --max-time 3 "$BRIDGE/health" | jq -r '.height // 0')"
+  h="$(jq -r '.height // empty' <<<"$s" 2>/dev/null || true)"
+  a="$(jq -r '.anchored_height // empty' <<<"$s" 2>/dev/null || true)"
+  c="$(jq -c '.anchor_conflict' <<<"$s" 2>/dev/null || true)"
+  if [[ -n "$c" && "$c" != "null" ]]; then
+    echo; echo "FAIL: the late node reports an anchor conflict: $c" >&2; exit 1
+  fi
+  printf '\r  late-node height=%s anchored=%s (bridge %s)   ' "${h:-down}" "${a:-none}" "$b"
+  [[ -n "$h" && -n "$a" ]] && (( h + 2 >= b && a >= target_anchored ))
+}
+wait_for "late node synced with the anchors indexed" late_synced
+echo
+check_h="$(curl -fsS --max-time 3 "$LATE/health" | jq -r '.anchored_height')"
+late_hash="$(api "$LATE/blocks/$check_h" | jq -r '.hash // empty')"
+bridge_hash="$(api "$BRIDGE/blocks/$check_h" | jq -r '.hash // empty')"
+[[ -n "$late_hash" && "$late_hash" == "$bridge_hash" ]] \
+  || { echo "FAIL: late node block $check_h ($late_hash) differs from the Bridge ($bridge_hash)" >&2; exit 1; }
+echo "  anchored block $check_h agreed with the Bridge: ${late_hash:0:16}…"
+done_phases+=" + late node"
+fi # LATE_NODE
+
+echo "OK: L1 regtest integration healthy ($done_phases)"
+

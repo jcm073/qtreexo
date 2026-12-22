@@ -304,6 +304,7 @@ qtreexo start ... --checkpoint 4096:<hash do bloco> --checkpoints-file checkpoin
 - **Âncora que chega depois do bloco:** se contradiz um bloco já finalizado, o nó **não reverte**. Ele entra em estado de conflito: `GET /health` mostra `anchor_conflict`, a métrica `qtreexo.l1.anchor.conflicts` sobe e o nó para de servir sync a partir daquela altura. `anchored_height` mostra a altura ancorada mais recente.
 - **Lacuna:** se a altura ancorada mais recente ficar mais de `anchoring.max_gap_blocks` atrás do topo, o nó registra um aviso (`qtreexo.l1.anchor.gap_blocks`). O aviso só volta a disparar depois que a lacuna cai à metade. É monitoramento, não consenso. O padrão, 4096, cobre o intervalo de ancoragem mais as 6 confirmações L1 (cerca de 1 h na mainnet, ~1800 blocos L2 de 2 s).
 - **Checkpoints** (`--checkpoint`, `checkpoints.json` com `genesis_hash`) seguem a mesma regra e têm precedência sobre as âncoras. É assim que se recupera de uma chave de âncora vazada.
+- **Provas de Peg-Out ancoradas (R6b):** em rede com `anchoring.keys`, a prova leva um `AnchorLink`, ou seja, os cabeçalhos do bloco do burn até a primeira altura com âncora autorizada madura (no máximo 1.024). Sem esse vínculo, um quorum aposentado poderia forjar um burn com uma cadeia de épocas válida. Enquanto a âncora não tem 6 confirmações, `GET /l1/pegouts/{txid}/{vout}/proof` responde `202` com `Retry-After: 30` e `{"status":"pending", ...}`, e o gRPC responde `FAILED_PRECONDITION`. Se o nó estiver em `anchor_conflict` na faixa da prova, a resposta é `409`. `?allow_unanchored=true` (`--allow-unanchored`) exporta sem vínculo, só para inspeção.
 - **Validador de rede com `anchoring.keys`** não inicia se a leitura das âncoras no Esplora falhar e não houver checkpoint. Antes de desistir, ele tenta de novo com backoff por até `--l1-startup-timeout-secs` (padrão 120), pois o Esplora pode estar subindo junto. Os demais nós iniciam com um aviso de sync sem proteção contra ataque de longo alcance.
 
 ### 5. Liquidação Bitcoin L1: Peg-Out, Prova de Queima & Âncora Taproot (`anchor-l1`)
@@ -340,8 +341,11 @@ cargo run -- peg-out \
 # `--from-epoch N` ela parte de uma época que quem verifica já confia (prova menor).
 cargo run -- peg-out-proof --db-path ./pql2_bridge.redb --txid <L2_TXID_HEX> --vout 0 > proof.json
 
-# Verifica a prova contra o comitê da gênese (ou `--trusted-epoch epoca.json`, no formato de `GET /committee`)
-cargo run -- verify-peg-out-proof --proof proof.json --genesis genesis.json
+# Verifica a prova contra o comitê da gênese (ou `--trusted-epoch epoca.json`, no formato de `GET /committee`).
+# Em rede com `anchoring.keys` (R6b), confere também o vínculo do burn com a âncora vencedora:
+# `--esplora-url` relê as âncoras autorizadas no Bitcoin; `--checkpoint h:hash` / `--checkpoints-file`
+# servem sem Bitcoin. Sem nenhum deles a prova é recusada, salvo `--allow-unanchored` (inspeção).
+cargo run -- verify-peg-out-proof --proof proof.json --genesis genesis.json --esplora-url http://127.0.0.1:3002
 
 # Inspeciona o compromisso Taproot BIP-341 (ou BIP-360 P2MR com `--l1-output-mode p2mr`) sem transmitir
 cargo run -- anchor-l1 --db-path ./pql2_bridge.redb --btc-network regtest --l1-output-mode p2mr --dry-run
@@ -378,11 +382,16 @@ cd deploy/testnet
 docker compose -f docker-compose.yml -f docker-compose.l1.yml up -d --wait   # Esplora em 127.0.0.1:3002
 ./smoke-l1.sh --pegin         # topo L1 nos 5 nós, âncoras QTRX/QTRZ confirmadas e indexadas (R6), prova de época, Peg-In QPI1
 ./smoke-l1.sh --vault-rotate  # + troca do cofre na cadeia (cadeia nova): depósitos no cofre novo e no antigo dentro e fora da janela
+./smoke-l1.sh --anchored-pegout --late-node  # prova de Peg-Out ancorada via Esplora (R6b) + nó que entra tarde (porta 8086)
+./smoke-l1.sh --all           # todas as fases
+docker compose -f docker-compose.yml -f docker-compose.l1.yml --profile late down   # inclui o late-node
 docker compose -f docker-compose.yml -f docker-compose.l1.yml down
 ```
 
 - **Minerador (`l1-miner.sh`):** cria a carteira `miner`, minera até o bloco 101 e manda 20 UTXOs ao endereço Taproot do signer de âncoras. Antes, confere que o endereço derivado pelo nó bate com o `deriveaddresses` do Bitcoin Core. Depois minera 1 bloco a cada 5 s.
 - **Troca de cofre (`--vault-rotate`):** `qtreexo vault propose → pop → sign-current → approve` (validadores 0..2) e `submit` ao Bridge. Confere que o cofre novo e o antigo dentro da janela (`grace_l1_blocks`, 24 na gênese da testnet) cunham, que um depósito no antigo depois da janela não cunha, e que os 5 nós concordam.
+- **Prova ancorada (`--anchored-pegout`):** o validator-0 queima recompensas num Peg-Out remoto. O smoke espera o `202` virar `200` com `anchor_link`, verifica a prova com `verify-peg-out-proof --esplora-url` dentro da rede Docker e confere que a mesma prova sem o vínculo, ou com um cabeçalho adulterado, é recusada.
+- **Nó que entra tarde (`--late-node`):** sobe o serviço `late-node` (perfil `late`, `127.0.0.1:8086`) no meio da rodada. Ele precisa sincronizar pelo Bridge, indexar as âncoras e concordar com o bloco ancorado, sem `anchor_conflict`.
 - **Peg-In (`--pegin`):** o smoke pega o endereço em `GET /vaults` e envia 0,005 BTC ao cofre com um `OP_RETURN` `QPI1 || chain_id || pk_hash`. Após 6 confirmações (`MIN_L1_CONFIRMATIONS`, regra de consenso), confere que os 500000 sats foram mintados na L2.
 - **Sem senha de RPC:** o `bitcoind` usa só autenticação por cookie. O `.cookie` é novo a cada start, montado somente leitura no Esplora e no minerador, e a porta RPC não é publicada no host.
 
@@ -458,7 +467,7 @@ O workflow [`release.yml`](.github/workflows/release.yml) compila cada arquitetu
 | `GET /kem/pubkey` | Retorna a chave pública **ML-KEM-768** do nó (`ML-KEM-768+BLAKE3-KDF+ChaCha20Poly1305`) |
 | `POST /tx/sealed` | Recebe envelope cifrado `PqSealedEnvelope` (`{"envelope_hex": "..."}`), decapsula em memória e submete a transação |
 | `GET /l1/pegouts` | Lista os recibos de queima Peg-Out (`PegOutReceipt`) persistidos |
-| `GET /l1/pegouts/{txid}/{vout}/proof` | Exporta a prova criptográfica `PegOutBurnProof` (Merkle + quórum BFT + cadeia de épocas do comitê; `?from_epoch=N` parte de uma época confiável) |
+| `GET /l1/pegouts/{txid}/{vout}/proof` | Exporta a prova criptográfica `PegOutBurnProof` (Merkle + quórum BFT + cadeia de épocas do comitê + `anchor_link` até a âncora L1, R6b; `?from_epoch=N` parte de uma época confiável). `202` + `Retry-After` enquanto a âncora não amadurece, `409` em conflito de âncora, `?allow_unanchored=true` para inspeção |
 | `GET /l1/anchors` | Lista os registros de ancoragem Taproot L1 (`L1AnchorRecord`) persistidos |
 | `POST /l1/anchor` | Assina e transmite âncora **BIP-341 P2TR / BIP-360 P2MR** (`--l1-output-mode`) da ponta atual via Esplora (`503` se L1 não configurada) |
 | `GET /blocks/{height}/zk-proof` | Verifica e retorna a prova ZK-STARK (`Plonky3`) persistida para o bloco (`404` se inexistente) |
@@ -530,7 +539,7 @@ No CI, o job `fuzz` roda cada alvo por 60 s (nightly fixada) e publica os *crash
 
 No CI, a cada push:
 - **`testnet`:** `smoke.sh --crash --rotate`, com consenso BFT, queda de um validador, catch-up e rotação on-chain do comitê (troca do validador 3 pelo 4 com a rede no ar). Depois da rotação, o validador 0 queima parte das recompensas num Peg-Out remoto (`peg-out --rpc-url` contra o Bridge), e a prova desse burn, assinada pela época 1, precisa levar 1 passo de cadeia de épocas e passar no `verify-peg-out-proof` só com a gênese.
-- **`testnet-l1`:** `smoke-l1.sh --pegin`, com Bitcoin L1 regtest, âncoras `QTRX`/`QTRZ` (indexadas por todos os nós, sem conflito), prova de época ZK e Peg-In `QPI1`.
+- **`testnet-l1`:** `smoke-l1.sh --pegin --anchored-pegout --late-node`, com Bitcoin L1 regtest, âncoras `QTRX`/`QTRZ` (indexadas por todos os nós, sem conflito), prova de época ZK, Peg-In `QPI1`, prova de Peg-Out ancorada verificada via Esplora (R6b) e um nó que entra tarde e sincroniza conferindo as âncoras.
 
 Veja as [seções 6 e 6.1](#6-testnet-multi-nó-com-docker-1-bridge--4-validadores-bft).
 

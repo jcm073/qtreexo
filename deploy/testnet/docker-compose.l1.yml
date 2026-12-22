@@ -128,3 +128,5 @@ services:
     environment: *l1-env
   validator-4:
     environment: *l1-env
+  late-node:
+    environment: *l1-env
