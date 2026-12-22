@@ -236,6 +236,7 @@ fn normalize_rest_route(path: &str) -> &'static str {
         "/l1/pegouts" => "/l1/pegouts",
         "/l1/anchors" => "/l1/anchors",
         "/l1/anchor" => "/l1/anchor",
+        "/anchoring" => "/anchoring",
         _ if path.starts_with("/blocks/") && path.ends_with("/zk-proof") => {
             "/blocks/{height}/zk-proof"
         }
@@ -340,6 +341,7 @@ pub fn build_router(state: RpcState) -> Router {
         .route("/l1/pegouts/{txid}/{vout}/proof", get(get_l1_pegout_proof))
         .route("/l1/anchors", get(get_l1_anchors))
         .route("/l1/anchor", post(post_l1_anchor))
+        .route("/anchoring", get(get_anchoring))
         .route("/committee", get(get_committee))
         .route("/committee/updates", post(post_committee_update))
         .route("/vaults", get(get_vaults))
@@ -410,6 +412,14 @@ async fn post_committee_update(
 
 /// Peg-In vaults: the deposit address now, every vault with its L1 window, any pooled update
 /// and what signers of a new update need (`vault_state_hash`, approving committee).
+/// Anchoring rules in force (R7): anchor and recovery keys, applied recoveries, quarantined
+/// anchors and the first one above the tip (a misused anchor key, §16.6).
+async fn get_anchoring(
+    State(state): State<RpcState>,
+) -> Result<Json<crate::adapters::node_actor::AnchoringStatus>, ApiError> {
+    Ok(Json(state.handle.anchoring_status().await?))
+}
+
 async fn get_vaults(State(state): State<RpcState>) -> Result<Json<VaultsJson>, ApiError> {
     let status = state.handle.status().await?;
     let snap = state.handle.vaults().await?;

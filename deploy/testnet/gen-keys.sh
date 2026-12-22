@@ -118,11 +118,17 @@ echo "bridge:      peer_id=$bridge_peer_id"
 # is generated for `smoke-l1.sh --vault-rotate` (on-chain vault replacement).
 json_field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" <<<"$2"; }
 anchor="$(run l1-keygen --btc-network regtest)"
+# R7: two spare anchor keys (B, C) the recovery quorum can install, and a 2-of-3 quorum.
+anchor2="$(run l1-keygen --btc-network regtest)"
+anchor3="$(run l1-keygen --btc-network regtest)"
+rec1="$(run l1-keygen --btc-network regtest)"
+rec2="$(run l1-keygen --btc-network regtest)"
+rec3="$(run l1-keygen --btc-network regtest)"
 v1i="$(run l1-keygen --btc-network regtest)"
 v1r="$(run l1-keygen --btc-network regtest)"
 v2i="$(run l1-keygen --btc-network regtest)"
 v2r="$(run l1-keygen --btc-network regtest)"
-for k in "$anchor" "$v1i" "$v1r" "$v2i" "$v2r"; do
+for k in "$anchor" "$anchor2" "$anchor3" "$rec1" "$rec2" "$rec3" "$v1i" "$v1r" "$v2i" "$v2r"; do
   for f in secret_key_hex x_only_pubkey_hex p2tr_address; do
     if [[ -z "$(json_field "$f" "$k")" ]]; then
       echo "error: could not parse l1-keygen output ($f)" >&2
@@ -134,6 +140,15 @@ done
   echo "L1_ANCHOR_SK=$(json_field secret_key_hex "$anchor")"
   echo "L1_ANCHOR_XONLY=$(json_field x_only_pubkey_hex "$anchor")"
   echo "L1_ANCHOR_ADDRESS=$(json_field p2tr_address "$anchor")"
+  echo "L1_ANCHOR2_SK=$(json_field secret_key_hex "$anchor2")"
+  echo "L1_ANCHOR2_XONLY=$(json_field x_only_pubkey_hex "$anchor2")"
+  echo "L1_ANCHOR2_ADDRESS=$(json_field p2tr_address "$anchor2")"
+  echo "L1_ANCHOR3_SK=$(json_field secret_key_hex "$anchor3")"
+  echo "L1_ANCHOR3_XONLY=$(json_field x_only_pubkey_hex "$anchor3")"
+  echo "L1_ANCHOR3_ADDRESS=$(json_field p2tr_address "$anchor3")"
+  echo "L1_RECOVERY1_SK=$(json_field secret_key_hex "$rec1")"
+  echo "L1_RECOVERY2_SK=$(json_field secret_key_hex "$rec2")"
+  echo "L1_RECOVERY3_SK=$(json_field secret_key_hex "$rec3")"
   echo "L1_VAULT_INTERNAL_SK=$(json_field secret_key_hex "$v1i")"
   echo "L1_VAULT_INTERNAL_XONLY=$(json_field x_only_pubkey_hex "$v1i")"
   echo "L1_VAULT_RECOVERY_SK=$(json_field secret_key_hex "$v1r")"
@@ -160,7 +175,19 @@ run --chain-id "$CHAIN_ID" genesis init --btc-network regtest --timestamp "$GENE
   --vault-grace-l1-blocks "$VAULT_GRACE_L1_BLOCKS" \
   --vault-emergency-delay-l1-blocks "$VAULT_GRACE_L1_BLOCKS" \
   --anchor-key "$(json_field x_only_pubkey_hex "$anchor")" --anchor-max-gap-blocks 32 \
+  --recovery-key "$(json_field x_only_pubkey_hex "$rec1")" \
+  --recovery-key "$(json_field x_only_pubkey_hex "$rec2")" \
+  --recovery-key "$(json_field x_only_pubkey_hex "$rec3")" \
+  --recovery-threshold 2 --max-revoke-l1-blocks 144 \
   --out "$KEY_DIR/genesis-l1.json"
+# The recovery address (2-of-3 multi_a, NUMS internal key) is funded by l1-miner.
+recovery_address="$(tr -d ' \n' < "$KEYS/genesis-l1.json" | sed -n 's/.*"recovery":{[^}]*"address":"\([^"]*\)".*/\1/p')"
+if [[ -z "$recovery_address" ]]; then
+  echo "error: genesis-l1.json has no recovery address" >&2
+  exit 1
+fi
+echo "L1_RECOVERY_ADDRESS=$recovery_address" >> "$ENV_FILE.tmp"
+echo "l1 recovery: $recovery_address (2-of-3)"
 echo "l1 vault:  $(sed -n 's/.*"address": "\([^"]*\)".*/\1/p' "$KEYS/genesis-l1.json")"
 # Not secret, but the keys directory is private (umask 077); containers run as this user.
 chmod 0644 "$KEYS/genesis.json" "$KEYS/genesis-l1.json"

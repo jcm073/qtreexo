@@ -229,6 +229,8 @@ pub struct QtreexoMetrics {
     l1_pegin_rejected_vault_total: Counter<u64>,
     l1_anchor_conflicts_total: Counter<u64>,
     l1_anchor_gap_blocks: Gauge<u64>,
+    l1_anchor_recoveries_total: Counter<u64>,
+    l1_anchor_ahead_of_tip: Gauge<u64>,
     l1_anchors_indexed: Gauge<u64>,
     api_requests_total: Counter<u64>,
     api_request_duration_seconds: Histogram<f64>,
@@ -322,6 +324,18 @@ impl QtreexoMetrics {
             l1_anchor_gap_blocks: meter
                 .u64_gauge("qtreexo.l1.anchor.gap_blocks")
                 .with_description("L2 blocks between the tip and the newest L1-anchored height")
+                .build(),
+            l1_anchor_recoveries_total: meter
+                .u64_counter("qtreexo.l1.anchor.recoveries")
+                .with_description(
+                    "Bitcoin recovery transactions that replaced the anchor keys (R7)",
+                )
+                .build(),
+            l1_anchor_ahead_of_tip: meter
+                .u64_gauge("qtreexo.l1.anchor.ahead_of_tip")
+                .with_description(
+                    "Quarantined anchors above the tip: an anchor key was misused (R7)",
+                )
                 .build(),
             l1_anchors_indexed: meter
                 .u64_gauge("qtreexo.l1.anchors.indexed")
@@ -552,6 +566,14 @@ impl QtreexoMetrics {
 
     pub fn record_anchor_conflict(&self) {
         self.l1_anchor_conflicts_total.add(1, &[]);
+    }
+
+    pub fn record_anchor_recovery(&self) {
+        self.l1_anchor_recoveries_total.add(1, &[]);
+    }
+
+    pub fn set_anchor_ahead_of_tip(&self, count: u64) {
+        self.l1_anchor_ahead_of_tip.record(count, &[]);
     }
 
     pub fn set_anchor_index(&self, anchored: u64, gap_blocks: u64) {

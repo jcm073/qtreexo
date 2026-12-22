@@ -34,16 +34,30 @@ if [ "$height" -lt 101 ]; then
 fi
 
 # Each anchor spends one confirmed UTXO (its change is unconfirmed until the next block),
-# so give the anchor key several independent UTXOs.
-funded="$(cli scantxoutset start "[\"addr($L1_ANCHOR_ADDRESS)\"]" | json_num total_amount)"
-if [ -z "$funded" ] || [ "$(echo "$funded" | tr -d '0.')" = "" ]; then
-  echo "l1-miner: funding anchor key $L1_ANCHOR_ADDRESS"
+# so give every anchor key (A in force; B, C for recoveries, R7) several independent UTXOs,
+# and the recovery script one output to spend.
+# One block after each address: all sends chain on the same change output, and the mempool
+# refuses chains of more than 25 unconfirmed transactions.
+fund() { # <address> <count> <btc each>
+  funded="$(cli scantxoutset start "[\"addr($1)\"]" | json_num total_amount)"
+  if [ -n "$funded" ] && [ "$(echo "$funded" | tr -d '0.')" != "" ]; then
+    return 0
+  fi
+  echo "l1-miner: funding $1 ($2 x $3 BTC)"
   i=0
-  while [ "$i" -lt 20 ]; do
-    wcli sendtoaddress "$L1_ANCHOR_ADDRESS" 0.001 >/dev/null
+  while [ "$i" -lt "$2" ]; do
+    wcli sendtoaddress "$1" "$3" >/dev/null
     i=$((i + 1))
   done
   wcli generatetoaddress 1 "$MINER_ADDR" >/dev/null
+}
+fund "$L1_ANCHOR_ADDRESS" 20 0.001
+if [ -n "${L1_ANCHOR2_ADDRESS:-}" ]; then
+  fund "$L1_ANCHOR2_ADDRESS" 10 0.001
+  fund "$L1_ANCHOR3_ADDRESS" 10 0.001
+fi
+if [ -n "${L1_RECOVERY_ADDRESS:-}" ]; then
+  fund "$L1_RECOVERY_ADDRESS" 1 0.01
 fi
 
 touch /tmp/l1-ready

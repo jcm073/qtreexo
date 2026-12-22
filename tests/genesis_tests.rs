@@ -6,7 +6,7 @@ use blockchain::adapters::genesis_file::{
 };
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, spawn_node_actor};
 use blockchain::adapters::p2p_network::{P2pConfig, identify_protocol_version, spawn_p2p};
-use blockchain::domain::anchor::AnchoringParams;
+use blockchain::domain::anchor::{AnchoringParams, RecoveryParams};
 use blockchain::domain::bft::{BftVote, VoteKind};
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::error::DomainError;
@@ -96,6 +96,17 @@ fn genesis(seeds: &[MlDsaSecretSeed]) -> Genesis {
                     .serialize(),
             ],
             max_gap_blocks: 32,
+            recovery: Some(RecoveryParams {
+                keys: vec![
+                    TaprootKeypair::generate()
+                        .unwrap()
+                        .x_only_public_key()
+                        .unwrap()
+                        .serialize(),
+                ],
+                threshold: 1,
+                max_revoke_l1_blocks: 144,
+            }),
         },
     }
 }

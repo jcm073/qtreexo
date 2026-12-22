@@ -14,7 +14,13 @@ use blockchain::adapters::l1_settlement::{
     BitcoinEsploraSettlement, EsploraConfig, StaticL1Settlement,
 };
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, NodeHandle, spawn_node_actor};
-use blockchain::domain::anchor::{AnchorRecord, anchor_key_script};
+use blockchain::domain::anchor::{
+    AnchorIndex, AnchorRecord, AnchoringParams, KeyEpochs, RecoveryParams, anchor_key_script,
+};
+use blockchain::domain::anchor_recovery::{
+    anchor_output_key, encode_recovery_payload, p2tr_script,
+};
+
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::error::DomainError;
 use blockchain::domain::l1::{
@@ -28,6 +34,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const CHAIN: u32 = 0x5154_5354;
+
+/// Anchoring rules with `key` as the only anchor key (and a throwaway recovery quorum).
+fn anchoring_with(key: [u8; 32]) -> AnchoringParams {
+    AnchoringParams {
+        keys: vec![key],
+        max_gap_blocks: 16,
+        recovery: Some(RecoveryParams {
+            keys: vec![
+                TaprootKeypair::generate()
+                    .unwrap()
+                    .x_only_public_key()
+                    .unwrap()
+                    .serialize(),
+            ],
+            threshold: 1,
+            max_revoke_l1_blocks: 144,
+        }),
+    }
+}
 
 fn commitment(height: u64, hash: u8) -> L2AnchorCommitment {
     L2AnchorCommitment {
@@ -219,7 +244,8 @@ fn esplora_scan_counts_only_mature_authorized_anchors_of_this_chain() {
     let settlement =
         BitcoinEsploraSettlement::new(EsploraConfig::new(url, BitcoinNetwork::Regtest, CHAIN))
             .unwrap();
-    settlement.set_anchor_keys(vec![xonly]);
+    let params = anchoring_with(xonly);
+    settlement.set_anchoring(&params);
     assert_eq!(settlement.refresh_anchors().unwrap(), 2);
     let (records, cursor) = settlement.anchor_records_since(0);
     let heights: Vec<(u64, u64)> = records.iter().map(|r| (r.l2_height, r.l1_height)).collect();
@@ -245,8 +271,196 @@ fn esplora_scan_counts_only_mature_authorized_anchors_of_this_chain() {
     assert_eq!(cursor, 3);
 
     // Setting the same keys again keeps the progress (no rescan, no duplicates).
-    settlement.set_anchor_keys(vec![xonly]);
+    settlement.set_anchoring(&params);
     assert_eq!(settlement.refresh_anchors().unwrap(), 0);
+    drop(rt);
+}
+
+/// Esplora JSON of a confirmed (or mempool) transaction spending `spends` with outputs `outs`.
+fn esplora_tx_outs(
+    txid: u8,
+    spends: &bitcoin::Script,
+    outs: &[bitcoin::ScriptBuf],
+    confirmed_at: Option<u32>,
+) -> serde_json::Value {
+    let mut tx = esplora_tx(txid, spends, spends, confirmed_at);
+    tx["vout"] = outs
+        .iter()
+        .map(|s| serde_json::json!({ "value": 330u64, "scriptpubkey": hex::encode(s.as_bytes()) }))
+        .collect();
+    tx
+}
+
+fn recovery_op_return(new_keys: u8, revoke_from_l1: u32) -> bitcoin::ScriptBuf {
+    let payload = encode_recovery_payload(CHAIN, new_keys, revoke_from_l1);
+    bitcoin::script::Builder::new()
+        .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+        .push_slice(payload)
+        .into_script()
+}
+
+fn regtest_address(script: &bitcoin::Script) -> String {
+    Address::from_script(script, bitcoin::Network::Regtest)
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
+    let kp = |b: u8| TaprootKeypair::from_bytes(&[b; 32]).unwrap();
+    let xonly = |b: u8| kp(b).x_only_public_key().unwrap().serialize();
+    let out_key = |b: u8| anchor_output_key(&xonly(b)).unwrap();
+    let (a, b, c) = (0x0a, 0x0b, 0x0c);
+    let quorum = |base: u8| RecoveryParams {
+        keys: vec![xonly(base), xonly(base + 1), xonly(base + 2)],
+        threshold: 2,
+        max_revoke_l1_blocks: 144,
+    };
+    let params = AnchoringParams {
+        keys: vec![xonly(a)],
+        max_gap_blocks: 16,
+        recovery: Some(quorum(0x20)),
+    };
+    let r0 = quorum(0x20).output_key().unwrap();
+    let r1 = quorum(0x30).output_key().unwrap();
+    let r2 = quorum(0x40).output_key().unwrap();
+    let (r0_spk, r1_spk) = (p2tr_script(&r0), p2tr_script(&r1));
+    let spk = |k: u8| p2tr_script(&out_key(k));
+    let op = |h: u64, hash: u8| build_anchor_op_return(&commitment(h, hash)).unwrap();
+
+    let other = TaprootKeypair::generate()
+        .unwrap()
+        .p2tr_script_pubkey()
+        .unwrap();
+    let history = HashMap::from([
+        (
+            regtest_address(&r0_spk),
+            (
+                vec![],
+                vec![
+                    // Mature recovery A -> B (tip 1000: mature means <= 994).
+                    esplora_tx_outs(
+                        0x30,
+                        &r0_spk,
+                        &[spk(b), r1_spk.clone(), recovery_op_return(1, 0)],
+                        Some(960),
+                    ),
+                    // Pays the recovery address with a QRK1 payload but does not spend it.
+                    esplora_tx_outs(
+                        0x31,
+                        &other,
+                        &[spk(c), r0_spk.clone(), recovery_op_return(1, 0)],
+                        Some(950),
+                    ),
+                ],
+            ),
+        ),
+        (
+            regtest_address(&r1_spk),
+            (
+                vec![],
+                // One confirmation: the Bridge switches to C, the index does not yet.
+                vec![esplora_tx_outs(
+                    0x32,
+                    &r1_spk,
+                    &[spk(c), p2tr_script(&r2), recovery_op_return(1, 0)],
+                    Some(999),
+                )],
+            ),
+        ),
+        (
+            regtest_address(&spk(a)),
+            (
+                vec![],
+                vec![
+                    esplora_tx(0x41, &spk(a), &op(8, 2), Some(970)), // after the recovery
+                    esplora_tx(0x40, &spk(a), &op(4, 1), Some(940)),
+                ],
+            ),
+        ),
+        (
+            regtest_address(&spk(b)),
+            (
+                vec![],
+                vec![esplora_tx(0x50, &spk(b), &op(12, 3), Some(980))],
+            ),
+        ),
+    ]);
+    let state: Shared = Arc::new(Mutex::new(MockState {
+        tip: 1000,
+        history,
+        chain_pages: 0,
+    }));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let url = rt.block_on(async {
+        let app = Router::new()
+            .route("/blocks/tip/height", get(tip))
+            .route("/address/{addr}/txs", get(addr_txs))
+            .route("/address/{addr}/txs/chain/{last}", get(addr_txs_chain))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        url
+    });
+
+    let settlement_with = |keys: &[u8]| {
+        let mut cfg = EsploraConfig::new(url.clone(), BitcoinNetwork::Regtest, CHAIN);
+        cfg.anchor_keypairs = keys.iter().map(|k| kp(*k)).collect();
+        let s = BitcoinEsploraSettlement::new(cfg).unwrap();
+        s.set_anchoring(&params);
+        s
+    };
+    let signing = |s: &BitcoinEsploraSettlement| {
+        s.signing_keypair()
+            .map(|k| k.x_only_public_key().unwrap().serialize())
+    };
+
+    let settlement = settlement_with(&[a, b, c]);
+    assert!(!settlement.anchor_scan_ready());
+    assert_eq!(signing(&settlement).unwrap(), xonly(a));
+    // Anchors of every key ever authorized are logged; the epochs decide which count.
+    assert_eq!(settlement.refresh_anchors().unwrap(), 3);
+    assert!(settlement.anchor_scan_ready());
+
+    let (recoveries, cursor) = settlement.recovery_records_since(0);
+    assert_eq!(
+        cursor, 1,
+        "only the mature recovery that spends the recovery script"
+    );
+    assert_eq!(recoveries[0].l1_txid, [0x30; 32]);
+    assert_eq!(recoveries[0].new_anchor_keys, vec![out_key(b)]);
+    assert_eq!(recoveries[0].next_recovery_key, r1);
+    assert_eq!(recoveries[0].revoke_from_l1, 0);
+
+    let epochs = KeyEpochs::from_genesis(&params)
+        .unwrap()
+        .with_recoveries(&recoveries);
+    let mut index = AnchorIndex::with_epochs(BTreeMap::new(), epochs);
+    for rec in settlement.anchor_records_since(0).0 {
+        index.insert(rec);
+    }
+    let counted: Vec<(u64, u64)> = index
+        .anchors()
+        .map(|r| (r.l2_height, r.l1_height))
+        .collect();
+    assert_eq!(counted, vec![(4, 940), (12, 980)]);
+
+    // The Bridge signs with C as soon as its recovery is mined; without C it cannot anchor.
+    assert_eq!(signing(&settlement).unwrap(), xonly(c));
+    let without_c = settlement_with(&[a, b]);
+    without_c.refresh_anchors().unwrap();
+    assert!(signing(&without_c).is_err());
+
+    // Five more blocks mature the second recovery: the index follows.
+    state.lock().unwrap().tip = 1005;
+    settlement.refresh_anchors().unwrap();
+    let (more, _) = settlement.recovery_records_since(cursor);
+    assert_eq!(more.len(), 1);
+    assert_eq!(more[0].new_anchor_keys, vec![out_key(c)]);
+    assert_eq!(more[0].next_recovery_key, r2);
     drop(rt);
 }
 
@@ -323,6 +537,7 @@ fn anchor(pkg: &BlockPackage, l1_height: u64) -> AnchorRecord {
         l2_block_hash: pkg.block.hash(),
         l1_height,
         l1_txid: [pkg.block.header.height as u8; 32],
+        signer: [0xaa; 32],
     }
 }
 
@@ -513,6 +728,17 @@ fn validator_of_an_anchored_network_refuses_to_start_without_bitcoin_or_checkpoi
                     .serialize(),
             ],
             max_gap_blocks: 16,
+            recovery: Some(RecoveryParams {
+                keys: vec![
+                    TaprootKeypair::generate()
+                        .unwrap()
+                        .x_only_public_key()
+                        .unwrap()
+                        .serialize(),
+                ],
+                threshold: 1,
+                max_revoke_l1_blocks: 144,
+            }),
         },
     };
     let dir = std::env::temp_dir().join(format!("qtreexo_r6_cli_{}", std::process::id()));

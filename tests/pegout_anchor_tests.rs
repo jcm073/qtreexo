@@ -13,9 +13,10 @@ use blockchain::adapters::l1_settlement::StaticL1Settlement;
 use blockchain::adapters::node_actor::{NodeConfig, NodeError, NodeHandle, spawn_node_actor};
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::domain::anchor::{
-    AnchorIndex, AnchorRecord, AnchorSource, AnchoringParams, anchor_key_script,
+    AnchorIndex, AnchorRecord, AnchorSource, AnchoringParams, RecoveryParams, anchor_key_script,
     verify_anchor_target,
 };
+use blockchain::domain::anchor_recovery::anchor_output_key;
 use blockchain::domain::crypto::MlDsaSecretSeed;
 use blockchain::domain::error::DomainError;
 use blockchain::domain::genesis::Genesis;
@@ -63,7 +64,7 @@ fn net(anchored: bool) -> Net {
     let seeds: Vec<MlDsaSecretSeed> = (0..4)
         .map(|_| MlDsaSecretSeed::generate().unwrap().0)
         .collect();
-    let anchor_key = TaprootKeypair::generate().unwrap();
+    let anchor_key = anchor_keypair();
     let genesis = Genesis {
         chain_id: CHAIN,
         btc_network: "regtest".into(),
@@ -85,6 +86,17 @@ fn net(anchored: bool) -> Net {
             AnchoringParams {
                 keys: vec![anchor_key.x_only_public_key().unwrap().serialize()],
                 max_gap_blocks: 64,
+                recovery: Some(RecoveryParams {
+                    keys: vec![
+                        TaprootKeypair::generate()
+                            .unwrap()
+                            .x_only_public_key()
+                            .unwrap()
+                            .serialize(),
+                    ],
+                    threshold: 1,
+                    max_revoke_l1_blocks: 144,
+                }),
             }
         } else {
             AnchoringParams::default()
@@ -149,12 +161,19 @@ async fn burn_chain(
     (node, burn.txid().unwrap(), pkgs)
 }
 
+/// The network's (fixed) anchor key, so anchor records can name their signer.
+fn anchor_keypair() -> TaprootKeypair {
+    TaprootKeypair::from_bytes(&[0x11; 32]).unwrap()
+}
+
 fn anchor(pkg: &BlockPackage, l1_height: u64, txid: u8) -> AnchorRecord {
     AnchorRecord {
         l2_height: pkg.block.header.height,
         l2_block_hash: pkg.block.hash(),
         l1_height,
         l1_txid: [txid; 32],
+        signer: anchor_output_key(&anchor_keypair().x_only_public_key().unwrap().serialize())
+            .unwrap(),
     }
 }
 
@@ -476,6 +495,21 @@ async fn rest_answers_202_until_the_anchor_matures() {
     l1.register_anchor(bogus);
     let (status, _, _) = http_get(rpc.local_addr, &path).await;
     assert_eq!(status, 409, "node in conflict below the link target");
+
+    let (status, _, body) = http_get(rpc.local_addr, "/anchoring").await;
+    assert_eq!(status, 200, "{body}");
+    let anchoring: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(anchoring["enforced"], true);
+    let signer =
+        anchor_output_key(&anchor_keypair().x_only_public_key().unwrap().serialize()).unwrap();
+    assert_eq!(
+        anchoring["anchor_keys"],
+        serde_json::json!([hex::encode(signer)])
+    );
+    assert_eq!(anchoring["max_revoke_l1_blocks"], 144);
+    assert!(anchoring["recovery_key"].is_string());
+    assert_eq!(anchoring["recoveries"], serde_json::json!([]));
+    assert!(anchoring["anchor_ahead_of_tip"].is_null());
     rpc.shutdown();
     node.shutdown().await;
 }

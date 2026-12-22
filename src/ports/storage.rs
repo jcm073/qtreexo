@@ -72,13 +72,24 @@ pub trait StateRepository {
         &self,
         epoch: &crate::domain::vault::VaultEpoch,
     ) -> Result<(), RepositoryError>;
-    /// Winning L1 anchor per L2 height (R6; ascending height).
+    /// Every mature anchor of a key that was ever authorized (R6/R7; the index filters them).
     fn load_anchors(&self) -> Result<Vec<crate::domain::anchor::AnchorRecord>, RepositoryError>;
-    /// Stores (or replaces, when an earlier anchor wins) the anchor of its L2 height.
+    /// Stores an observed anchor (idempotent per `(l1_txid, signer)`).
     fn save_anchor(
         &self,
         anchor: &crate::domain::anchor::AnchorRecord,
     ) -> Result<(), RepositoryError>;
+    /// Mature recovery transactions (R7).
+    fn load_anchor_recoveries(
+        &self,
+    ) -> Result<Vec<crate::domain::anchor_recovery::RecoveryRecord>, RepositoryError>;
+    fn save_anchor_recovery(
+        &self,
+        record: &crate::domain::anchor_recovery::RecoveryRecord,
+    ) -> Result<(), RepositoryError>;
+    /// Anchors this node quarantined (R7, §16.6).
+    fn load_anchor_quarantine(&self) -> Result<Vec<Hash256>, RepositoryError>;
+    fn save_anchor_quarantine(&self, l1_txid: &Hash256) -> Result<(), RepositoryError>;
     fn load_genesis_hash(&self) -> Result<Option<Hash256>, RepositoryError>;
     fn save_genesis_hash(&self, genesis_hash: &Hash256) -> Result<(), RepositoryError>;
 

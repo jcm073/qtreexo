@@ -1,4 +1,5 @@
-use crate::domain::anchor::AnchorRecord;
+use crate::domain::anchor::{AnchorRecord, AnchoringParams};
+use crate::domain::anchor_recovery::RecoveryRecord;
 use crate::domain::crypto::Hash256;
 use crate::domain::l1::{L1AnchorRecord, L2AnchorCommitment};
 use crate::domain::model::BitcoinL1Origin;
@@ -65,15 +66,28 @@ pub trait L1Settlement: Send + Sync {
     /// with the chain's vault schedule).
     fn set_watched_vaults(&self, _scripts: Vec<Vec<u8>>) {}
 
-    /// Genesis anchor keys (R6): only transactions spending one of their key-path P2TR
-    /// outputs count as anchors.
-    fn set_anchor_keys(&self, _keys: Vec<[u8; 32]>) {}
+    /// Genesis anchoring rules (R6/R7): the observer scans the recovery chain and every anchor
+    /// key that was ever authorized.
+    fn set_anchoring(&self, _params: &AnchoringParams) {}
 
-    /// Authorized anchors with at least `MIN_L1_CONFIRMATIONS`, observed in the background.
-    /// The log is append-only: returns the entries from position `cursor` on and the next
-    /// cursor (never blocks on L1 I/O). Duplicates are allowed; the node's index dedups.
+    /// Anchors with at least `MIN_L1_CONFIRMATIONS` spending a key that was ever authorized
+    /// (the node filters them by key epoch). The log is append-only: returns the entries from
+    /// position `cursor` on and the next cursor (never blocks on L1 I/O). Duplicates are
+    /// allowed; the node's index dedups.
     fn anchor_records_since(&self, cursor: usize) -> (Vec<AnchorRecord>, usize) {
         (Vec::new(), cursor)
+    }
+
+    /// Recovery transactions (R7) with at least `MIN_L1_CONFIRMATIONS`, append-only like
+    /// [`Self::anchor_records_since`].
+    fn recovery_records_since(&self, cursor: usize) -> (Vec<RecoveryRecord>, usize) {
+        (Vec::new(), cursor)
+    }
+
+    /// Whether the first full anchor scan finished (the node only quarantines anchors that
+    /// appear after it, see R7 §16.6).
+    fn anchor_scan_ready(&self) -> bool {
+        true
     }
 
     /// Returns the most recently anchored Bitcoin L1 transaction ID (all zeros if none).

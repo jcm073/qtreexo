@@ -834,7 +834,7 @@ async fn esplora_mock_end_to_end_pegin_anchor_and_pegout_rpc() {
         BitcoinNetwork::Signet,
         DEFAULT_CHAIN_ID,
     );
-    esplora_cfg.anchor_keypair = Some(anchor_kp.clone());
+    esplora_cfg.anchor_keypairs = vec![anchor_kp.clone()];
     esplora_cfg.anchor_fee_sats = 1_000;
 
     let settlement = Arc::new(BitcoinEsploraSettlement::new(esplora_cfg).expect("settlement"));

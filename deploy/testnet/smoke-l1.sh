@@ -15,10 +15,16 @@
 #      202 until the burn's L1 anchor is mature, then a proof linked to it, which a validator
 #      verifies with `verify-peg-out-proof --esplora-url` (R6b); a proof without its link
 #      or with a tampered link is refused,
-#   6. (--late-node) an observer started mid-run syncs from the Bridge, indexes the L1
+#   6. (--anchor-recovery, R7) the 2-of-3 recovery quorum rotates the anchor key A -> B on
+#      Bitcoin (planned); a leaked B then anchors a future L2 height: the live nodes
+#      quarantine it and keep going, while a node joining afterwards (late-node) stops at
+#      that height; a recovery B -> C revoking from the leak unblocks it, and the Bridge
+#      anchors with C (runs before 5, so the Peg-Out proof crosses the recovery chain),
+#   7. (--late-node) an observer started mid-run syncs from the Bridge, indexes the L1
 #      anchors and agrees with the chain, without anchor conflicts (R6a).
 #
-#   ./smoke-l1.sh [--pegin] [--vault-rotate] [--anchored-pegout] [--late-node] | --all
+#   ./smoke-l1.sh [--pegin] [--vault-rotate] [--anchor-recovery] [--anchored-pegout]
+#                 [--late-node] | --all
 #
 # Env: BRIDGE / NODES (base URLs), ESPLORA (default http://127.0.0.1:3002),
 #      L1_ANCHOR_INTERVAL (4), ZK_EPOCH_BLOCKS (8), TIMEOUT_SECS (300),
@@ -30,15 +36,17 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PEGIN=false
 VAULT_ROTATE=false
 ANCHORED_PEGOUT=false
+ANCHOR_RECOVERY=false
 LATE_NODE=false
 for arg in "$@"; do
   case "$arg" in
     --pegin) PEGIN=true ;;
     --vault-rotate) PEGIN=true; VAULT_ROTATE=true ;;
     --anchored-pegout) ANCHORED_PEGOUT=true ;;
+    --anchor-recovery) ANCHOR_RECOVERY=true ;;
     --late-node) LATE_NODE=true ;;
-    --all) PEGIN=true; VAULT_ROTATE=true; ANCHORED_PEGOUT=true; LATE_NODE=true ;;
-    *) echo "usage: $0 [--pegin] [--vault-rotate] [--anchored-pegout] [--late-node] | --all" >&2; exit 2 ;;
+    --all) PEGIN=true; VAULT_ROTATE=true; ANCHOR_RECOVERY=true; ANCHORED_PEGOUT=true; LATE_NODE=true ;;
+    *) echo "usage: $0 [--pegin] [--vault-rotate] [--anchor-recovery] [--anchored-pegout] [--late-node] | --all" >&2; exit 2 ;;
   esac
 done
 done_phases="anchors"
@@ -82,7 +90,7 @@ wait_for() {
 read -r -a ALL <<<"$NODES"
 
 # ---------------------------------------------------------------------------------------
-echo "[1/6] L1 tip tracking"
+echo "[1/7] L1 tip tracking"
 l1_tip="$(esplora /blocks/tip/height)"
 [[ -n "$l1_tip" ]] || { echo "FAIL: Esplora at $ESPLORA is not answering" >&2; exit 1; }
 echo "  Esplora tip: $l1_tip"
@@ -114,7 +122,7 @@ done
 echo "  block $EPOCH agreed by ${#ALL[@]} nodes: ${ref:0:16}…"
 
 # ---------------------------------------------------------------------------------------
-echo "[2/6] Bridge L1 anchors (every $INTERVAL blocks; QTRZ at epoch boundary $EPOCH)"
+echo "[2/7] Bridge L1 anchors (every $INTERVAL blocks; QTRZ at epoch boundary $EPOCH)"
 anchors_ready() {
   local list
   list="$(api "$BRIDGE/l1/anchors")"
@@ -172,7 +180,7 @@ echo
 
 # ---------------------------------------------------------------------------------------
 if ! $PEGIN; then
-  echo "[3/6] Peg-In phase skipped (pass --pegin to run it)"
+  echo "[3/7] Peg-In phase skipped (pass --pegin to run it)"
 else
 
 chain_id="${QTREEXO_CHAIN_ID:-$(env_val QTREEXO_CHAIN_ID)}"
@@ -199,7 +207,7 @@ confirmed_height() {
 }
 balance() { api "$BRIDGE/address/$1/balance" | jq -r '.confirmed // 0'; }
 
-echo "[3/6] Peg-In QPI1 -> L2 mint"
+echo "[3/7] Peg-In QPI1 -> L2 mint"
 vault="$(vaults_json | jq -r '.deposit_address // empty')"
 [[ -n "$vault" ]] || { echo "FAIL: the Bridge reports no deposit address (GET /vaults)" >&2; exit 1; }
 read -r dep_txid pkh < <(deposit "$vault" 500000)
@@ -222,10 +230,10 @@ done_phases+=" + Peg-In"
 fi # PEGIN
 
 if ! $VAULT_ROTATE; then
-  echo "[4/6] vault rotation skipped (pass --vault-rotate to run it)"
+  echo "[4/7] vault rotation skipped (pass --vault-rotate to run it)"
 else
 # ---------------------------------------------------------------------------------------
-echo "[4/6] on-chain vault replacement (normal path)"
+echo "[4/7] on-chain vault replacement (normal path)"
 old_vault="$vault"
 before="$(vaults_json)"
 if [[ "$(jq '.vaults | length' <<<"$before")" != 1 ]]; then
@@ -320,13 +328,146 @@ done_phases+=" + vault rotation"
 fi # VAULT_ROTATE
 
 # ---------------------------------------------------------------------------------------
+if ! $ANCHOR_RECOVERY; then
+  echo "[5/7] anchor-key recovery skipped (pass --anchor-recovery to run it)"
+else
+echo "[5/7] anchor-key recovery on Bitcoin: planned rotation, leaked key, revocation (R7)"
+LATE="${LATE:-http://127.0.0.1:8086}"
+if curl -fsS --max-time 3 "$LATE/health" >/dev/null 2>&1; then
+  echo "FAIL: --anchor-recovery needs the late node not started yet" >&2; exit 1
+fi
+ESPLORA_IN="http://172.28.0.21:3002"
+GENESIS_IN="/genesis/genesis-l1.json"
+health() { curl -fsS --max-time 3 "$1/health" 2>/dev/null || true; }
+height_of() { health "$1" | jq -r '.height // 0'; }
+
+# recover <new anchor x-only> <revoke_from_l1>: build -> 2 of 3 signatures -> broadcast.
+recover() {
+  dc exec -T validator-0 qtreexo anchoring recover build --genesis "$GENESIS_IN" \
+      --esplora-url "$ESPLORA_IN" --new-anchor-key "$1" --revoke-from-l1 "$2" \
+    | dc exec -T -e QTREEXO_RECOVERY_SK="$(env_val L1_RECOVERY1_SK)" validator-0 \
+      qtreexo anchoring recover sign --package - \
+    | dc exec -T -e QTREEXO_RECOVERY_SK="$(env_val L1_RECOVERY3_SK)" validator-0 \
+      qtreexo anchoring recover sign --package - \
+    | dc exec -T validator-0 qtreexo anchoring recover finalize --package - \
+      --broadcast-esplora-url "$ESPLORA_IN"
+}
+# key_installed <recovery txid> <expected address> <count>: every node enforces the key the
+# recovery's first output pays (output key = witness program) after <count> recoveries.
+key_installed() {
+  local spk key line="" ok=true
+  spk="$(esplora "/tx/$1" | jq -r --arg a "$2" '.vout[0] | select(.scriptpubkey_address == $a) | .scriptpubkey')"
+  [[ -n "$spk" ]] || return 1
+  key="${spk:4}"
+  for n in "${ALL[@]}"; do
+    local st
+    st="$(api "$n/anchoring")"
+    line+=" ${n##*:}=$(jq -r '.recoveries | length' <<<"$st" 2>/dev/null)"
+    jq -e --arg k "$key" --argjson c "$3" \
+      '.anchor_keys == [$k] and (.recoveries | length) == $c' <<<"$st" >/dev/null 2>&1 || ok=false
+  done
+  printf '\r  recoveries applied:%s   ' "$line"
+  $ok
+}
+# anchored_past <height>: every node indexed an anchor above <height>, without conflicts.
+anchored_past() {
+  local line="" ok=true
+  for n in "${ALL[@]}"; do
+    local s a c
+    s="$(health "$n")"
+    a="$(jq -r '.anchored_height // 0' <<<"$s" 2>/dev/null || echo 0)"
+    c="$(jq -c '.anchor_conflict' <<<"$s" 2>/dev/null || true)"
+    line+=" ${n##*:}=$a"
+    [[ "$c" == "null" && "$a" -gt "$1" ]] || ok=false
+  done
+  printf '\r  anchored_height:%s   ' "$line"
+  $ok
+}
+
+# (a) Planned rotation A -> B (nothing revoked).
+rec1="$(recover "$(env_val L1_ANCHOR2_XONLY)" 0)"
+echo "  planned recovery A -> B broadcast: $rec1"
+wait_for "every node enforces anchor key B" key_installed "$rec1" "$(env_val L1_ANCHOR2_ADDRESS)" 1
+echo
+h_rot="$(height_of "$BRIDGE")"
+wait_for "the Bridge anchoring with B (anchored past L2 $h_rot)" anchored_past "$h_rot"
+echo
+
+# (b) B leaks: an anchor for a future height P commits to a block that will never exist.
+P=$(( $(height_of "$BRIDGE") + 60 ))
+fake="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+poisoned=""
+for _ in 1 2 3 4 5; do
+  if poisoned="$(dc exec -T -e QTREEXO_L1_ANCHOR_SK="$(env_val L1_ANCHOR2_SK)" validator-0 \
+      qtreexo anchoring publish-raw --genesis "$GENESIS_IN" --esplora-url "$ESPLORA_IN" \
+      --l2-height "$P" --l2-block-hash "$fake" 2>&1)"; then break; fi
+  poisoned=""; sleep 3 # the Bridge may have spent the same B output: retry
+done
+[[ -n "$poisoned" ]] || { echo "FAIL: could not publish the poisoned anchor" >&2; exit 1; }
+echo "  leaked key B anchored L2 $P -> ${fake:0:16}… ($(jq -r '.bitcoin_txid_display' <<<"$poisoned"))"
+X=""
+all_quarantined() {
+  local line="" ok=true
+  for n in "${ALL[@]}"; do
+    local s ah
+    s="$(health "$n")"
+    ah="$(jq -r '.anchor_ahead_of_tip.l2_height // empty' <<<"$s" 2>/dev/null || true)"
+    line+=" ${n##*:}=${ah:-none}"
+    if [[ "$ah" == "$P" ]]; then X="$(jq -r '.anchor_ahead_of_tip.l1_height' <<<"$s")"; else ok=false; fi
+  done
+  printf '\r  quarantined anchor above the tip:%s   ' "$line"
+  $ok
+}
+wait_for "every live node quarantined the anchor of L2 $P" all_quarantined
+echo
+echo "  mined at L1 $X; live nodes keep finalizing"
+
+# (c) A node joining now saw the anchor before it was live: it enforces it and stops at P.
+dc --profile late up -d --no-build late-node >/dev/null 2>&1
+late_stuck() {
+  local b l
+  b="$(height_of "$BRIDGE")"; l="$(height_of "$LATE")"
+  printf '\r  bridge=%s late-node=%s (poisoned height %s)   ' "$b" "$l" "$P"
+  (( b >= P + 3 && l == P - 1 ))
+}
+wait_for "the network past L2 $P and the late node stopped at $((P - 1))" late_stuck
+echo
+sleep 6
+(( $(height_of "$LATE") == P - 1 )) || { echo "FAIL: the late node went past the poisoned height" >&2; exit 1; }
+echo "  late node refuses L2 $P (anchored by the leaked key); the live network went on"
+
+# (d) Recovery B -> C revoking B's anchors from the leak on.
+rec2="$(recover "$(env_val L1_ANCHOR3_XONLY)" "$X")"
+echo "  recovery B -> C (revoke_from_l1 $X) broadcast: $rec2"
+wait_for "every node enforces anchor key C" key_installed "$rec2" "$(env_val L1_ANCHOR3_ADDRESS)" 2
+echo
+late_recovered() {
+  local b l c
+  b="$(height_of "$BRIDGE")"; l="$(height_of "$LATE")"
+  c="$(health "$LATE" | jq -c '.anchor_conflict')"
+  printf '\r  bridge=%s late-node=%s   ' "$b" "$l"
+  [[ "$c" == "null" ]] && (( l > P && l + 2 >= b ))
+}
+wait_for "the late node synced past L2 $P" late_recovered
+echo
+h_rec="$(height_of "$BRIDGE")"
+wait_for "the Bridge anchoring with C (anchored past L2 $h_rec)" anchored_past "$h_rec"
+echo
+late_hash="$(api "$LATE/blocks/$P" | jq -r '.hash // empty')"
+[[ -n "$late_hash" && "$late_hash" == "$(api "$BRIDGE/blocks/$P" | jq -r '.hash // empty')" ]] \
+  || { echo "FAIL: the late node disagrees with the Bridge at L2 $P" >&2; exit 1; }
+echo "  block $P agreed by the late node: ${late_hash:0:16}…"
+done_phases+=" + anchor recovery"
+fi # ANCHOR_RECOVERY
+
+# ---------------------------------------------------------------------------------------
 hex_of() { # JSON byte array -> hex
   jq -r 'map(. as $b | "0123456789abcdef"[($b / 16 | floor):($b / 16 | floor) + 1] + "0123456789abcdef"[($b % 16):($b % 16) + 1]) | join("")'
 }
 if ! $ANCHORED_PEGOUT; then
-  echo "[5/6] anchored Peg-Out proof skipped (pass --anchored-pegout to run it)"
+  echo "[6/7] anchored Peg-Out proof skipped (pass --anchored-pegout to run it)"
 else
-echo "[5/6] Peg-Out proof linked to an authorized L1 anchor (R6b)"
+echo "[6/7] Peg-Out proof linked to an authorized L1 anchor (R6b)"
 pkh0="$(env_val VALIDATOR_PKH_0)"
 has_rewards() {
   local b; b="$(api "$BRIDGE/address/$pkh0/balance" | jq -r '.spendable // 0')"
@@ -388,9 +529,9 @@ fi # ANCHORED_PEGOUT
 
 # ---------------------------------------------------------------------------------------
 if ! $LATE_NODE; then
-  echo "[6/6] late-joining node skipped (pass --late-node to run it)"
+  echo "[7/7] late-joining node skipped (pass --late-node to run it)"
 else
-echo "[6/6] late-joining node syncs against the L1 anchors (R6a)"
+echo "[7/7] late-joining node syncs against the L1 anchors (R6a)"
 LATE="${LATE:-http://127.0.0.1:8086}"
 target_anchored="$(curl -fsS --max-time 3 "$BRIDGE/health" | jq -r '.anchored_height // 0')"
 dc --profile late up -d --no-build late-node >/dev/null 2>&1

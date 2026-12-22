@@ -12,7 +12,8 @@ use crate::adapters::poseidon2_accumulator::{
     Poseidon2UtxoTree, compute_stateless_epoch_io_commitment,
 };
 use crate::adapters::redb_store::RedbStore;
-use crate::domain::anchor::{AnchorIndex, AnchorSource, AnchoringParams};
+use crate::domain::anchor::{AnchorIndex, AnchorSource, AnchoringParams, KeyEpochs};
+use crate::domain::anchor_recovery::RecoveryRecord;
 use crate::domain::crypto::{Hash256, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
 use crate::domain::l1::{
@@ -144,6 +145,9 @@ pub struct NodeConfig {
     pub zk_prover: Option<Arc<dyn ZkStateProver>>,
     pub zk_epoch_blocks: u64,
     pub metrics: Arc<QtreexoMetrics>,
+    /// How recent the tip must be for the node to count as live and quarantine anchors above
+    /// it (default [`ANCHOR_LIVE_WINDOW_SECS`]).
+    pub anchor_live_window_secs: u64,
 }
 
 impl NodeConfig {
@@ -166,6 +170,7 @@ impl NodeConfig {
             zk_prover: None,
             zk_epoch_blocks: DEFAULT_ZK_EPOCH_BLOCKS,
             metrics: Arc::new(QtreexoMetrics::from_global()),
+            anchor_live_window_secs: ANCHOR_LIVE_WINDOW_SECS,
         }
     }
 
@@ -188,6 +193,7 @@ impl NodeConfig {
             zk_prover: None,
             zk_epoch_blocks: DEFAULT_ZK_EPOCH_BLOCKS,
             metrics: Arc::new(QtreexoMetrics::from_global()),
+            anchor_live_window_secs: ANCHOR_LIVE_WINDOW_SECS,
         }
     }
 
@@ -237,6 +243,61 @@ pub struct NodeStatus {
     /// Set when an anchor (or checkpoint) contradicts a block this node holds: the node keeps
     /// its chain (no automatic revert) and stops serving sync from that height.
     pub anchor_conflict: Option<AnchorConflictInfo>,
+    /// Lowest quarantined anchor above the tip: it appeared before its block could exist, so
+    /// an anchor key was misused (R7). Trigger for a recovery transaction.
+    pub anchor_ahead_of_tip: Option<AnchorAheadInfo>,
+}
+
+/// An authorized anchor this live node saw appear above its tip (R7, §16.6).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnchorAheadInfo {
+    pub l2_height: u64,
+    pub l1_height: u64,
+    /// Bitcoin txid (display byte order).
+    pub l1_txid: String,
+}
+
+/// Anchoring authority in force and its history (`GET /anchoring`, R7).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnchoringStatus {
+    pub enforced: bool,
+    /// P2TR output keys (hex) of the anchor keys in force.
+    pub anchor_keys: Vec<String>,
+    /// P2TR output key (hex) of the recovery script in force.
+    pub recovery_key: Option<String>,
+    pub max_revoke_l1_blocks: Option<u64>,
+    pub recoveries: Vec<AppliedRecoveryInfo>,
+    pub quarantined: Vec<AnchorAheadInfo>,
+    pub anchor_ahead_of_tip: Option<AnchorAheadInfo>,
+}
+
+/// A recovery transaction that took effect.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppliedRecoveryInfo {
+    pub l1_height: u64,
+    /// Bitcoin txid (display byte order).
+    pub l1_txid: String,
+    pub new_anchor_keys: Vec<String>,
+    pub next_recovery_key: String,
+    pub revoke_from_l1: Option<u64>,
+}
+
+/// How recent the tip must be (wall clock) for the node to count as live: only a live node
+/// quarantines anchors above its tip (R7, §16.6).
+pub const ANCHOR_LIVE_WINDOW_SECS: u64 = 120;
+
+fn display_txid(txid: &Hash256) -> String {
+    let mut d = *txid;
+    d.reverse();
+    hex::encode(d)
+}
+
+fn ahead_info(a: &crate::domain::anchor::AnchorRecord) -> AnchorAheadInfo {
+    AnchorAheadInfo {
+        l2_height: a.l2_height,
+        l1_height: a.l1_height,
+        l1_txid: display_txid(&a.l1_txid),
+    }
 }
 
 /// A block this node holds that an authorized L1 anchor or a checkpoint contradicts.
@@ -300,6 +361,9 @@ pub enum NodeEvent {
     CommitteeChanged(CommitteeSchedule),
     /// A new, fully approved committee update entered the pool (to be gossiped).
     CommitteeUpdateSubmitted(Box<CommitteeUpdate>),
+    /// A recovery transaction changed which anchors count (R7): peers penalized for serving
+    /// blocks that contradicted a now-revoked anchor are forgiven.
+    AnchorsRevised,
 }
 
 /// Outcome of applying a compact block received over P2P.
@@ -374,6 +438,9 @@ enum NodeCommand {
     PublishL1Anchor {
         height: Option<u64>,
         reply: oneshot::Sender<Result<L1AnchorRecord, NodeError>>,
+    },
+    GetAnchoring {
+        reply: oneshot::Sender<AnchoringStatus>,
     },
     ListL1Anchors {
         reply: oneshot::Sender<Result<Vec<L1AnchorRecord>, NodeError>>,
@@ -488,6 +555,7 @@ impl NodeCommand {
             Self::BuildAnchorCommitment { .. } => "build_anchor_commitment",
             Self::PublishL1Anchor { .. } => "publish_l1_anchor",
             Self::ListL1Anchors { .. } => "list_l1_anchors",
+            Self::GetAnchoring { .. } => "get_anchoring",
             Self::ApplyBlockPackage { .. } => "apply_block_package",
             Self::ApplyCompactBlock { .. } => "apply_compact_block",
             Self::CompletePendingCompactBlock { .. } => "complete_pending_compact_block",
@@ -756,6 +824,13 @@ impl NodeHandle {
         self.send_cmd(NodeCommand::PublishL1Anchor { height, reply })
             .await?;
         rx.await.map_err(|_| NodeError::ActorClosed)?
+    }
+
+    /// Anchor keys in force, recoveries applied and quarantined anchors (R7).
+    pub async fn anchoring_status(&self) -> Result<AnchoringStatus, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::GetAnchoring { reply }).await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)
     }
 
     pub async fn list_l1_anchors(&self) -> Result<Vec<L1AnchorRecord>, NodeError> {
@@ -1317,6 +1392,14 @@ struct NodeActor {
     anchors: AnchorIndex,
     /// Position in the settlement's anchor log already merged into `anchors`.
     anchor_cursor: usize,
+    /// Position in the settlement's recovery log already merged.
+    recovery_cursor: usize,
+    /// Mature recovery transactions seen (applied or not; the epochs decide).
+    recoveries: Vec<RecoveryRecord>,
+    /// Bitcoin tip when this node last became live (initial anchor scan done and recent tip);
+    /// only anchors mined after it may be quarantined. `None` while not live.
+    live_since_l1: Option<u64>,
+    anchor_live_window_secs: u64,
     anchoring: AnchoringParams,
     /// Lowest height where an anchor contradicts the local chain.
     anchor_conflict: Option<AnchorConflictInfo>,
@@ -1380,6 +1463,7 @@ impl NodeActor {
                         latest_bitcoin_anchor_txid,
                         anchored_height: self.anchors.latest_anchored_height(),
                         anchor_conflict: self.anchor_conflict.clone(),
+                        anchor_ahead_of_tip: self.anchor_ahead_of_tip(),
                     })
                 })();
                 let _ = reply.send(res);
@@ -1491,6 +1575,10 @@ impl NodeActor {
             }
             NodeCommand::PublishL1Anchor { height, reply } => {
                 let _ = reply.send(self.publish_l1_anchor(height));
+            }
+            NodeCommand::GetAnchoring { reply } => {
+                self.refresh_anchor_index();
+                let _ = reply.send(self.anchoring_status());
             }
             NodeCommand::ListL1Anchors { reply } => {
                 let _ = reply.send(self.store.list_l1_anchors().map_err(NodeError::from));
@@ -2250,7 +2338,7 @@ impl NodeActor {
         self.anchors.check(height, &package.block.hash())?;
         if height == self.tip.height + 1
             && package.block.header.prev_block_hash != self.tip.tip_hash
-            && self.anchors.expected(height).is_some()
+            && self.anchors.expected_enforced(height).is_some()
         {
             return Err(self.rewind_unanchored_suffix(&package.block));
         }
@@ -2362,6 +2450,11 @@ impl NodeActor {
         self.sync_watched_vaults();
         self.block_hash_index
             .insert(self.tip.tip_hash, self.tip.height);
+        // A quarantined anchor here contradicts the block just applied (R7): conflict state,
+        // so this node stops serving sync from this height until a recovery revokes it.
+        if self.anchors.expected(self.tip.height).is_some() {
+            self.check_local_block_against_index(self.tip.height);
+        }
         self.update_anchor_gap();
 
         if self.mode == NodeMode::Bridge {
@@ -2575,14 +2668,17 @@ impl NodeActor {
     /// Merges anchors the L1 observer found since the last call (no I/O: the observer scans
     /// in the background), persists the new winners and checks them against the local chain.
     fn refresh_anchor_index(&mut self) {
+        self.refresh_liveness();
+        self.merge_recoveries();
         let (records, next) = self.l1_settlement.anchor_records_since(self.anchor_cursor);
         self.anchor_cursor = next;
         let mut changed = Vec::new();
         for rec in records {
+            if let Err(e) = self.store.save_anchor(&rec) {
+                tracing::error!(error = %e, l2_height = rec.l2_height, "failed to persist L1 anchor");
+            }
+            self.maybe_quarantine(&rec);
             if self.anchors.insert(rec) {
-                if let Err(e) = self.store.save_anchor(&rec) {
-                    tracing::error!(error = %e, l2_height = rec.l2_height, "failed to persist L1 anchor");
-                }
                 changed.push(rec.l2_height);
             }
         }
@@ -2591,6 +2687,148 @@ impl NodeActor {
         }
         if self.anchoring.enforced() {
             self.update_anchor_gap();
+            self.metrics
+                .set_anchor_ahead_of_tip(self.anchors_ahead_of_tip().count() as u64);
+        }
+    }
+
+    /// Live: the initial anchor scan finished and the tip is recent by the wall clock. The
+    /// Bitcoin tip at the moment the node became live bounds what it may quarantine: anchors
+    /// that already existed are always enforced (they are what stops a forged chain fed to a
+    /// syncing node, whose block timestamps the attacker chooses).
+    fn refresh_liveness(&mut self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let live = self.tip.height > 0
+            && now.saturating_sub(self.tip.tip_timestamp) <= self.anchor_live_window_secs
+            && self.l1_settlement.anchor_scan_ready();
+        if !live {
+            self.live_since_l1 = None;
+        } else if self.live_since_l1.is_none() {
+            self.live_since_l1 = Some(self.l1_settlement.current_l1_height());
+        }
+    }
+
+    /// Quarantines an anchor mined after this node became live that points above its tip: an
+    /// honest anchor never precedes its block (R7, §16.6). Quarantined anchors are known but
+    /// not enforced when applying blocks, so a leaked anchor key cannot halt a live network.
+    fn maybe_quarantine(&mut self, rec: &crate::domain::anchor::AnchorRecord) {
+        let Some(live_since) = self.live_since_l1 else {
+            return;
+        };
+        if rec.l1_height <= live_since
+            || rec.l2_height <= self.tip.height
+            || self.anchors.is_quarantined(&rec.l1_txid)
+            || !self.anchors.epochs().authorizes(&rec.signer, rec.l1_height)
+        {
+            return;
+        }
+        tracing::error!(
+            l2_height = rec.l2_height,
+            tip = self.tip.height,
+            l1_height = rec.l1_height,
+            l1_txid = %display_txid(&rec.l1_txid),
+            "authorized L1 anchor appeared above the tip: an anchor key was misused; \
+             quarantined (not enforced). Recover the anchor keys with a recovery transaction \
+             revoking from before this anchor"
+        );
+        self.anchors.quarantine(rec.l1_txid);
+        if let Err(e) = self.store.save_anchor_quarantine(&rec.l1_txid) {
+            tracing::error!(error = %e, "failed to persist an anchor quarantine");
+        }
+    }
+
+    /// Merges new recovery transactions; when the key epochs change, recomputes the index,
+    /// re-checks the local chain and tells P2P to forgive anchor-conflict penalties.
+    fn merge_recoveries(&mut self) {
+        let (records, next) = self
+            .l1_settlement
+            .recovery_records_since(self.recovery_cursor);
+        self.recovery_cursor = next;
+        let mut added = false;
+        for rec in records {
+            if self.recoveries.iter().any(|r| r.l1_txid == rec.l1_txid) {
+                continue;
+            }
+            if let Err(e) = self.store.save_anchor_recovery(&rec) {
+                tracing::error!(error = %e, "failed to persist an anchor recovery");
+            }
+            self.recoveries.push(rec);
+            added = true;
+        }
+        if !added {
+            return;
+        }
+        let Ok(genesis) = KeyEpochs::from_genesis(&self.anchoring) else {
+            return;
+        };
+        let epochs = genesis.with_recoveries(&self.recoveries);
+        if epochs.applied() == self.anchors.epochs().applied() {
+            return;
+        }
+        let applied = epochs.applied().len() - self.anchors.epochs().applied().len();
+        tracing::warn!(
+            applied,
+            anchor_keys = ?epochs.current_keys().iter().map(hex::encode).collect::<Vec<_>>(),
+            "anchor recovery took effect: anchor keys replaced, index recomputed"
+        );
+        for _ in 0..applied {
+            self.metrics.record_anchor_recovery();
+        }
+        self.anchors.set_epochs(epochs);
+        // A conflict may have rested on a now-revoked anchor: re-derive it from scratch.
+        self.anchor_conflict = None;
+        let heights: Vec<u64> = self
+            .anchors
+            .checkpoints()
+            .keys()
+            .copied()
+            .chain(self.anchors.anchors().map(|a| a.l2_height))
+            .filter(|h| *h <= self.tip.height)
+            .collect();
+        for height in heights {
+            self.check_local_block_against_index(height);
+        }
+        let _ = self.events.send(NodeEvent::AnchorsRevised);
+    }
+
+    fn anchors_ahead_of_tip(&self) -> impl Iterator<Item = &crate::domain::anchor::AnchorRecord> {
+        let tip = self.tip.height;
+        self.anchors
+            .quarantined_anchors()
+            .filter(move |a| a.l2_height > tip)
+    }
+
+    fn anchor_ahead_of_tip(&self) -> Option<AnchorAheadInfo> {
+        self.anchors_ahead_of_tip().next().map(ahead_info)
+    }
+
+    fn anchoring_status(&self) -> AnchoringStatus {
+        let epochs = self.anchors.epochs();
+        AnchoringStatus {
+            enforced: self.anchoring.enforced(),
+            anchor_keys: epochs.current_keys().iter().map(hex::encode).collect(),
+            recovery_key: epochs.current_recovery_key().map(hex::encode),
+            max_revoke_l1_blocks: self
+                .anchoring
+                .recovery
+                .as_ref()
+                .map(|r| r.max_revoke_l1_blocks),
+            recoveries: epochs
+                .applied()
+                .iter()
+                .map(|r| AppliedRecoveryInfo {
+                    l1_height: r.l1_height,
+                    l1_txid: display_txid(&r.l1_txid),
+                    new_anchor_keys: r.new_anchor_keys.iter().map(hex::encode).collect(),
+                    next_recovery_key: hex::encode(r.next_recovery_key),
+                    revoke_from_l1: (r.revoke_from_l1 != 0).then_some(r.revoke_from_l1),
+                })
+                .collect(),
+            quarantined: self.anchors.quarantined_anchors().map(ahead_info).collect(),
+            anchor_ahead_of_tip: self.anchor_ahead_of_tip(),
         }
     }
 
@@ -2661,7 +2899,7 @@ impl NodeActor {
             .rev()
             .find(|&h| {
                 self.anchors
-                    .expected(h)
+                    .expected_enforced(h)
                     .is_some_and(|e| self.block_hash_index.get(&e.block_hash) == Some(&h))
             })
             .unwrap_or(0);
@@ -3488,13 +3726,17 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     }
                 }
 
-                let mut anchors = AnchorIndex::new(config.checkpoints);
+                let recoveries = store.load_anchor_recoveries()?;
+                let epochs =
+                    KeyEpochs::from_genesis(&config.anchoring)?.with_recoveries(&recoveries);
+                let mut anchors = AnchorIndex::with_epochs(config.checkpoints, epochs);
                 for rec in store.load_anchors()? {
                     anchors.insert(rec);
                 }
-                config
-                    .l1_settlement
-                    .set_anchor_keys(config.anchoring.keys.clone());
+                for txid in store.load_anchor_quarantine()? {
+                    anchors.quarantine(txid);
+                }
+                config.l1_settlement.set_anchoring(&config.anchoring);
 
                 Ok(NodeActor {
                     mode: config.mode,
@@ -3521,6 +3763,10 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                     block_hash_index,
                     anchors,
                     anchor_cursor: 0,
+                    recovery_cursor: 0,
+                    recoveries,
+                    live_since_l1: None,
+                    anchor_live_window_secs: config.anchor_live_window_secs,
                     anchoring: config.anchoring,
                     anchor_conflict: None,
                     anchor_gap_alerted: false,

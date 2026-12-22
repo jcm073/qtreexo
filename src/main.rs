@@ -1,3 +1,5 @@
+mod cli_anchoring;
+
 use blockchain::adapters::api_guard::{ApiGuard, ApiGuardConfig};
 use blockchain::adapters::bft_driver::{BftDriverConfig, spawn_bft_driver};
 use blockchain::adapters::bitcoin_taproot::{
@@ -31,9 +33,10 @@ use blockchain::adapters::plonky3_prover::Plonky3BlockProver;
 use blockchain::adapters::rest_api::{RpcState, spawn_rpc_server};
 use blockchain::adapters::vault_file::{VaultProposal, VaultUpdateJson, VaultsJson};
 use blockchain::domain::anchor::{
-    AnchorIndex, AnchorSource, AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS, parse_checkpoint,
-    verify_anchor_target,
+    AnchorIndex, AnchorSource, AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS, KeyEpochs,
+    RecoveryParams, parse_checkpoint, verify_anchor_target,
 };
+use blockchain::domain::anchor_recovery::DEFAULT_MAX_REVOKE_L1_BLOCKS;
 use blockchain::domain::crypto::{MlDsaPublicKey, MlDsaSecretSeed, PqKemSecretKey};
 use blockchain::domain::genesis::Genesis;
 use blockchain::domain::l1::PegOutBurnProof;
@@ -155,10 +158,17 @@ struct StartArgs {
     /// with `--genesis` the genesis network is used and a conflicting value is an error
     #[arg(long, env = "QTREEXO_BTC_NETWORK")]
     btc_network: Option<String>,
-    /// Optional 32-byte hex secp256k1 keypair used to sign Bitcoin L1 Taproot anchor txs
-    /// (prefer the environment variable: command lines are visible to other local users)
-    #[arg(long, env = "QTREEXO_L1_ANCHOR_SK", hide_env_values = true)]
-    l1_anchor_sk: Option<String>,
+    /// 32-byte hex secp256k1 keys that may sign Bitcoin L1 anchor txs (repeatable, or
+    /// comma-separated in the environment variable); the one in the anchor set in force signs
+    /// and the node switches when a recovery transaction is mined (R7). Prefer the environment
+    /// variable: command lines are visible to other local users
+    #[arg(
+        long,
+        env = "QTREEXO_L1_ANCHOR_SK",
+        hide_env_values = true,
+        value_delimiter = ','
+    )]
+    l1_anchor_sk: Vec<String>,
     /// Automatically publish an L1 Taproot anchor every N committed L2 blocks (0 = disabled)
     #[arg(long, env = "QTREEXO_L1_ANCHOR_INTERVAL", default_value_t = 0)]
     l1_anchor_interval: u64,
@@ -266,6 +276,7 @@ fn parse_peer_ids(values: &[String], flag: &str) -> Result<Vec<libp2p::PeerId>, 
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum GenesisCommand {
     /// Write a `genesis.json` (validated) for a new network. The chain id comes from the
     /// global `--chain-id`
@@ -311,6 +322,16 @@ enum GenesisCommand {
         /// Warn when the newest anchored height lags the tip by more than this many blocks
         #[arg(long, default_value_t = DEFAULT_ANCHOR_MAX_GAP_BLOCKS)]
         anchor_max_gap_blocks: u64,
+        /// x-only key (hex) of a cold recovery custodian (repeatable, 1..=5; required with
+        /// --anchor-key): an m-of-n quorum of them replaces the anchor keys on Bitcoin (R7)
+        #[arg(long = "recovery-key")]
+        recovery_keys: Vec<String>,
+        /// Recovery signatures required (default: 1 with a single key, else required)
+        #[arg(long)]
+        recovery_threshold: Option<u8>,
+        /// How far back (Bitcoin blocks) a recovery may revoke anchors (144..=52560)
+        #[arg(long, default_value_t = DEFAULT_MAX_REVOKE_L1_BLOCKS)]
+        max_revoke_l1_blocks: u64,
         /// Output file (default: stdout)
         #[arg(long)]
         out: Option<PathBuf>,
@@ -497,6 +518,11 @@ enum VaultCommand {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// L1 anchoring: status, anchor-key recovery on Bitcoin (R7) and drills
+    Anchoring {
+        #[command(subcommand)]
+        command: cli_anchoring::AnchoringCommand,
+    },
     /// On-chain Peg-In vault rotation: propose, prove possession, consent, approve, submit
     Vault {
         #[command(subcommand)]
@@ -1627,22 +1653,22 @@ async fn verify_proof_anchor(
     if !has_trust {
         return refuse("no --esplora-url or --checkpoint to verify its anchor link");
     }
-    let mut index = AnchorIndex::new(trusted);
+    let mut index = AnchorIndex::new(trusted.clone());
     if let Some(url) = esplora_url {
         if !genesis.anchoring.enforced() {
             return Err("--esplora-url: the genesis has no anchoring.keys".into());
         }
         let network = BitcoinNetwork::from_str(&genesis.btc_network)?;
-        let (url, chain, keys) = (
-            url.to_string(),
-            genesis.chain_id,
-            genesis.anchoring.keys.clone(),
-        );
-        let records = tokio::task::spawn_blocking(move || {
-            scan_authorized_anchors(&url, network, chain, keys)
+        let (url, chain, params) = (url.to_string(), genesis.chain_id, genesis.anchoring.clone());
+        let history = tokio::task::spawn_blocking(move || {
+            scan_authorized_anchors(&url, network, chain, &params)
         })
         .await??;
-        for r in records {
+        // The key epochs come from the recovery chain read on Bitcoin (R7).
+        let epochs =
+            KeyEpochs::from_genesis(&genesis.anchoring)?.with_recoveries(&history.recoveries);
+        index = AnchorIndex::with_epochs(trusted, epochs);
+        for r in history.anchors {
             index.insert(r);
         }
     }
@@ -1702,7 +1728,7 @@ fn build_esplora_settlement(
     esplora_url: Option<String>,
     btc_network: &str,
     l1_output_mode: &str,
-    anchor_sk_hex: Option<String>,
+    anchor_sk_hex: &[String],
     chain_id: u32,
 ) -> Result<Arc<BitcoinEsploraSettlement>, Box<dyn std::error::Error>> {
     let network = BitcoinNetwork::from_str(btc_network)?;
@@ -1710,9 +1736,10 @@ fn build_esplora_settlement(
     let url = esplora_url.unwrap_or_else(|| network.default_esplora_url().to_string());
     let mut cfg = EsploraConfig::new(url, network, chain_id);
     cfg.output_mode = output_mode;
-    if let Some(sk_hex) = anchor_sk_hex {
-        cfg.anchor_keypair = Some(TaprootKeypair::from_hex(&sk_hex)?);
-    }
+    cfg.anchor_keypairs = anchor_sk_hex
+        .iter()
+        .map(|k| TaprootKeypair::from_hex(k))
+        .collect::<Result<Vec<_>, _>>()?;
     let settlement = Arc::new(BitcoinEsploraSettlement::new(cfg)?);
     Ok(settlement)
 }
@@ -1774,6 +1801,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let chain_id = chain_id_arg.unwrap_or(DEFAULT_CHAIN_ID);
 
     match cli.command {
+        Commands::Anchoring { command } => {
+            tokio::task::spawn_blocking(move || {
+                cli_anchoring::run_anchoring_command(command).map_err(|e| e.to_string())
+            })
+            .await??;
+        }
         Commands::Committee { command } => {
             tokio::task::spawn_blocking(move || {
                 run_committee_command(command).map_err(|e| e.to_string())
@@ -1800,8 +1833,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_member_changes_per_update,
                 anchor_keys,
                 anchor_max_gap_blocks,
+                recovery_keys,
+                recovery_threshold,
+                max_revoke_l1_blocks,
                 out,
             } => {
+                let recovery = if recovery_keys.is_empty() {
+                    None
+                } else {
+                    let threshold = match (recovery_threshold, recovery_keys.len()) {
+                        (Some(t), _) => t,
+                        (None, 1) => 1,
+                        (None, _) => {
+                            return Err("--recovery-threshold is required with several \
+                                        --recovery-key"
+                                .into());
+                        }
+                    };
+                    Some(RecoveryParams {
+                        keys: recovery_keys
+                            .iter()
+                            .map(|k| parse_hash32(k, "--recovery-key"))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        threshold,
+                        max_revoke_l1_blocks,
+                    })
+                };
                 let committee = members
                     .iter()
                     .map(|m| parse_genesis_member(m))
@@ -1839,6 +1896,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .map(|k| parse_hash32(k, "--anchor-key"))
                             .collect::<Result<Vec<_>, _>>()?,
                         max_gap_blocks: anchor_max_gap_blocks,
+                        recovery,
                     },
                 };
                 let n = genesis.committee.len();
@@ -2139,14 +2197,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut l1_anchor_task = None;
             let esplora_enabled = esplora_url.is_some()
                 || has_genesis_vault
-                || l1_anchor_sk.is_some()
+                || !l1_anchor_sk.is_empty()
                 || anchoring_enforced;
             if esplora_enabled {
                 let settlement = build_esplora_settlement(
                     esplora_url.clone(),
                     &btc_network,
                     &l1_output_mode,
-                    l1_anchor_sk.clone(),
+                    &l1_anchor_sk,
                     chain_id,
                 )?;
                 let settlement_init = settlement.clone();
@@ -2158,9 +2216,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if anchoring_enforced {
                     // Load the anchor index before syncing a single block (R6).
-                    blockchain::ports::settlement::L1Settlement::set_anchor_keys(
+                    blockchain::ports::settlement::L1Settlement::set_anchoring(
                         settlement.as_ref(),
-                        cfg.anchoring.keys.clone(),
+                        &cfg.anchoring,
                     );
                     // Validators retry with backoff (Esplora may still be starting); other
                     // nodes try once and let the background poller catch up.
@@ -2203,16 +2261,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                              long-range attacks beyond the trusted checkpoints"
                         ),
                     }
-                    if let Some(sk) = &l1_anchor_sk {
+                    for sk in &l1_anchor_sk {
                         let xonly = TaprootKeypair::from_hex(sk)?
                             .x_only_public_key()?
                             .serialize();
-                        if !cfg.anchoring.keys.contains(&xonly) {
-                            tracing::warn!(
-                                "--l1-anchor-sk is not one of the genesis anchoring.keys: \
-                                 its anchors will be ignored by every node"
-                            );
-                        }
+                        tracing::info!(
+                            anchor_key = %hex::encode(xonly),
+                            in_genesis = cfg.anchoring.keys.contains(&xonly),
+                            "anchor signing key loaded (signs while it is in the anchor set in force)"
+                        );
                     }
                 }
                 l1_poller_shutdown =
@@ -2864,7 +2921,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     esplora_url,
                     &btc_network,
                     &l1_output_mode,
-                    Some(sk_hex),
+                    &[sk_hex],
                     chain_id,
                 )?;
                 let mut cfg = NodeConfig::validator(db_path).with_chain_id(chain_id);

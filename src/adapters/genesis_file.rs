@@ -5,7 +5,8 @@
 //! whitespace or key order in the file never matters.
 
 use crate::adapters::bitcoin_taproot::{BitcoinNetwork, vault_address};
-use crate::domain::anchor::{AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS};
+use crate::domain::anchor::{AnchoringParams, DEFAULT_ANCHOR_MAX_GAP_BLOCKS, RecoveryParams};
+use crate::domain::anchor_recovery::DEFAULT_MAX_REVOKE_L1_BLOCKS;
 use crate::domain::crypto::MlDsaPublicKey;
 use crate::domain::genesis::Genesis;
 use crate::domain::model::CommitteeMember;
@@ -144,10 +145,59 @@ pub struct GenesisAnchoringJson {
     /// Warn when the newest anchored height lags the tip by more than this (monitoring only).
     #[serde(default = "default_max_gap")]
     pub max_gap_blocks: u64,
+    /// Cold m-of-n quorum that replaces the anchor keys on Bitcoin (R7; required with keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<GenesisRecoveryJson>,
+}
+
+/// `anchoring.recovery` section.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisRecoveryJson {
+    /// x-only secp256k1 keys (hex) of the recovery custodians (1..=5).
+    pub keys: Vec<String>,
+    /// Signatures required (1..=keys).
+    pub threshold: u8,
+    /// How far back (Bitcoin blocks) a recovery may revoke anchors (default 4032).
+    #[serde(default = "default_max_revoke")]
+    pub max_revoke_l1_blocks: u64,
+    /// Derived P2TR address of the recovery script on `btc_network` (fund it so a recovery
+    /// can be published). Informational: written by `genesis init`; must match when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+fn recovery_address(
+    r: &RecoveryParams,
+    network: BitcoinNetwork,
+) -> Result<String, GenesisFileError> {
+    let key = r.output_key().map_err(|e| invalid(e.to_string()))?;
+    bitcoin::Address::from_script(
+        &crate::domain::anchor_recovery::p2tr_script(&key),
+        network.to_bitcoin_network(),
+    )
+    .map(|a| a.to_string())
+    .map_err(|e| invalid(e.to_string()))
 }
 
 fn default_max_gap() -> u64 {
     DEFAULT_ANCHOR_MAX_GAP_BLOCKS
+}
+
+fn default_max_revoke() -> u64 {
+    DEFAULT_MAX_REVOKE_L1_BLOCKS
+}
+
+fn parse_x_only_list(keys: &[String], field: &str) -> Result<Vec<[u8; 32]>, GenesisFileError> {
+    keys.iter()
+        .enumerate()
+        .map(|(i, k)| {
+            hex::decode(k.trim())
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or_else(|| invalid(format!("{field}[{i}] must be 32 bytes of hex")))
+        })
+        .collect()
 }
 
 impl Default for GenesisAnchoringJson {
@@ -155,6 +205,7 @@ impl Default for GenesisAnchoringJson {
         Self {
             keys: Vec::new(),
             max_gap_blocks: DEFAULT_ANCHOR_MAX_GAP_BLOCKS,
+            recovery: None,
         }
     }
 }
@@ -236,17 +287,28 @@ impl GenesisJson {
                     .map_err(|e| invalid(format!("vaults[{i}]: {e}")))?,
             );
         }
-        let mut anchor_keys = Vec::with_capacity(self.anchoring.keys.len());
-        for (i, k) in self.anchoring.keys.iter().enumerate() {
-            anchor_keys.push(
-                hex::decode(k.trim())
-                    .ok()
-                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                    .ok_or_else(|| {
-                        invalid(format!("anchoring.keys[{i}] must be 32 bytes of hex"))
-                    })?,
-            );
-        }
+        let anchor_keys = parse_x_only_list(&self.anchoring.keys, "anchoring.keys")?;
+        let recovery = match &self.anchoring.recovery {
+            Some(r) => {
+                let params = RecoveryParams {
+                    keys: parse_x_only_list(&r.keys, "anchoring.recovery.keys")?,
+                    threshold: r.threshold,
+                    max_revoke_l1_blocks: r.max_revoke_l1_blocks,
+                };
+                if let Some(addr) = &r.address {
+                    params.validate().map_err(|e| invalid(e.to_string()))?;
+                    let derived = recovery_address(&params, network)?;
+                    if addr.trim() != derived {
+                        return Err(invalid(format!(
+                            "anchoring.recovery.address {addr} does not match the keys \
+                             (derived {derived})"
+                        )));
+                    }
+                }
+                Some(params)
+            }
+            None => None,
+        };
         let genesis = Genesis {
             chain_id,
             btc_network: self.btc_network.clone(),
@@ -264,6 +326,7 @@ impl GenesisJson {
             anchoring: AnchoringParams {
                 keys: anchor_keys,
                 max_gap_blocks: self.anchoring.max_gap_blocks,
+                recovery,
             },
         };
         genesis.validate().map_err(|e| invalid(e.to_string()))?;
@@ -307,6 +370,19 @@ impl GenesisJson {
             anchoring: GenesisAnchoringJson {
                 keys: genesis.anchoring.keys.iter().map(hex::encode).collect(),
                 max_gap_blocks: genesis.anchoring.max_gap_blocks,
+                recovery: genesis
+                    .anchoring
+                    .recovery
+                    .as_ref()
+                    .map(|r| {
+                        Ok::<_, GenesisFileError>(GenesisRecoveryJson {
+                            keys: r.keys.iter().map(hex::encode).collect(),
+                            threshold: r.threshold,
+                            max_revoke_l1_blocks: r.max_revoke_l1_blocks,
+                            address: Some(recovery_address(r, network)?),
+                        })
+                    })
+                    .transpose()?,
             },
         })
     }

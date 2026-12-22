@@ -1548,6 +1548,9 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
         // Outstanding `BuildCandidate` requests -> the caller's collector channel.
         let mut pending_candidates: HashMap<OutboundRequestId, mpsc::Sender<BlockPackage>> =
             HashMap::new();
+        // Peers blacklisted for serving a block an L1 anchor contradicted (forgiven when a
+        // recovery transaction revises the anchors, R7).
+        let mut anchor_banned: HashSet<PeerId> = HashSet::new();
         let (candidate_resp_tx, mut candidate_resp_rx) = mpsc::channel(16);
         let mut candidate_server = CandidateServer {
             responses_tx: candidate_resp_tx,
@@ -1849,6 +1852,31 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                     committee_allowlist,
                                     &mut candidate_server.clients,
                                     &mut trusted_peers,
+                                );
+                            }
+                        }
+                        NodeEvent::AnchorsRevised => {
+                            // The anchors these peers contradicted may be revoked now.
+                            let forgiven = anchor_banned.len();
+                            for peer in anchor_banned.drain() {
+                                swarm.behaviour_mut().gossipsub.remove_blacklisted_peer(&peer);
+                            }
+                            tracing::info!(forgiven, "anchors revised: resuming sync");
+                            if let Some(peer) = connected_peers.iter().next().copied()
+                                && let Ok(status) = node_handle.status().await
+                            {
+                                dispatch_sync_request(
+                                    &mut swarm,
+                                    &peer,
+                                    SyncRequest::GetBlocks {
+                                        from_height: status.height + 1,
+                                        max_blocks: 64,
+                                    },
+                                    trace_propagation,
+                                    None,
+                                    tracing::Span::current(),
+                                    &mut pending_sync,
+                                    &metrics,
                                 );
                             }
                         }
@@ -2216,6 +2244,7 @@ pub fn spawn_p2p(config: P2pConfig, node_handle: NodeHandle) -> Result<P2pHandle
                                         &mut pending_candidates,
                                         &candidate_server,
                                         &mut sync_limiter,
+                                        &mut anchor_banned,
                                         &metrics,
                                     )
                                     .await;
@@ -2455,6 +2484,7 @@ async fn handle_sync_event(
     pending_candidates: &mut HashMap<OutboundRequestId, mpsc::Sender<BlockPackage>>,
     candidate_server: &CandidateServer,
     sync_limiter: &mut Option<SyncRateLimiter>,
+    anchor_banned: &mut HashSet<PeerId>,
     metrics: &QtreexoMetrics,
 ) {
     match message {
@@ -2636,6 +2666,7 @@ async fn handle_sync_event(
                                         "anchor_conflict",
                                     );
                                     swarm.behaviour_mut().gossipsub.blacklist_peer(&peer);
+                                    anchor_banned.insert(peer);
                                     let _ = swarm.disconnect_peer_id(peer);
                                     break;
                                 }

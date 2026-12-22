@@ -9,13 +9,18 @@
 //! An anchor never makes a block valid (every block still needs its committee's quorum); it
 //! only decides which of two valid chains existed first. Operator checkpoints follow the
 //! same rule and take precedence over L1 anchors (recovery from a leaked anchor key).
+//!
+//! R7: which keys authorize an anchor depends on its Bitcoin height ([`KeyEpochs`], replaced
+//! by recovery transactions), and a live node quarantines anchors that appear above its tip
+//! (an honest anchor never precedes its block).
 
+pub use crate::domain::anchor_recovery::{KeyEpochs, OutputKey, RecoveryParams};
 use crate::domain::crypto::Hash256;
 use crate::domain::error::DomainError;
 use bitcoin::ScriptBuf;
 use bitcoin::secp256k1::{Secp256k1, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A genesis authorizes at most this many anchor keys (any one of them may anchor).
 pub const MAX_ANCHOR_KEYS: usize = 3;
@@ -34,6 +39,10 @@ pub struct AnchoringParams {
     /// Monitoring only (not consensus): warn when the newest anchored height is more than
     /// this many blocks behind the tip.
     pub max_gap_blocks: u64,
+    /// Cold quorum that replaces `keys` through Bitcoin recovery transactions (R7). Required
+    /// whenever `keys` is not empty.
+    #[serde(default)]
+    pub recovery: Option<RecoveryParams>,
 }
 
 impl Default for AnchoringParams {
@@ -41,6 +50,7 @@ impl Default for AnchoringParams {
         Self {
             keys: Vec::new(),
             max_gap_blocks: DEFAULT_ANCHOR_MAX_GAP_BLOCKS,
+            recovery: None,
         }
     }
 }
@@ -69,7 +79,16 @@ impl AnchoringParams {
                 "anchoring.max_gap_blocks must be at least 1",
             ));
         }
-        Ok(())
+        match (&self.recovery, self.keys.is_empty()) {
+            (None, false) => Err(DomainError::InvalidGenesis(
+                "anchoring.recovery is required with anchoring.keys",
+            )),
+            (Some(_), true) => Err(DomainError::InvalidGenesis(
+                "anchoring.recovery needs anchoring.keys",
+            )),
+            (Some(r), false) => r.validate(),
+            (None, true) => Ok(()),
+        }
     }
 
     /// Anchors are enforced on this network.
@@ -98,6 +117,9 @@ pub struct AnchorRecord {
     pub l1_height: u64,
     /// Bitcoin txid (internal byte order).
     pub l1_txid: Hash256,
+    /// Output key of the P2TR anchor-key output the transaction spends (R7: authorization
+    /// depends on which key signed and when).
+    pub signer: OutputKey,
 }
 
 impl AnchorRecord {
@@ -126,19 +148,44 @@ pub struct ExpectedBlock {
 pub struct AnchorIndex {
     anchors: BTreeMap<u64, AnchorRecord>,
     checkpoints: BTreeMap<u64, Hash256>,
+    /// Every anchor seen from any key that was ever authorized (re-filtered on a recovery).
+    raw: Vec<AnchorRecord>,
+    epochs: KeyEpochs,
+    /// Anchors this node saw appear above its tip while live (R7, §16.6): not enforced.
+    quarantined: BTreeSet<Hash256>,
 }
 
 impl AnchorIndex {
+    /// Index where every signer counts (pre-filtered sources and networks without anchor keys).
     pub fn new(checkpoints: BTreeMap<u64, Hash256>) -> Self {
+        Self::with_epochs(checkpoints, KeyEpochs::unrestricted())
+    }
+
+    /// Index that counts only anchors authorized by `epochs`.
+    pub fn with_epochs(checkpoints: BTreeMap<u64, Hash256>, epochs: KeyEpochs) -> Self {
         Self {
             anchors: BTreeMap::new(),
             checkpoints,
+            raw: Vec::new(),
+            epochs,
+            quarantined: BTreeSet::new(),
         }
     }
 
     /// Adds an observed anchor. Returns `true` when the index changed at its height (first
-    /// anchor there, or one earlier than the current winner).
+    /// authorized anchor there, or one earlier than the current winner).
     pub fn insert(&mut self, record: AnchorRecord) -> bool {
+        if self.raw.contains(&record) {
+            return false;
+        }
+        self.raw.push(record);
+        self.place(record)
+    }
+
+    fn place(&mut self, record: AnchorRecord) -> bool {
+        if !self.epochs.authorizes(&record.signer, record.l1_height) {
+            return false;
+        }
         match self.anchors.get(&record.l2_height) {
             Some(current) if !record.precedes(current) => false,
             _ => {
@@ -146,6 +193,46 @@ impl AnchorIndex {
                 true
             }
         }
+    }
+
+    /// Replaces the key epochs (a recovery took effect) and recomputes every winner. Returns
+    /// whether any height changed.
+    pub fn set_epochs(&mut self, epochs: KeyEpochs) -> bool {
+        self.epochs = epochs;
+        let before = std::mem::take(&mut self.anchors);
+        for record in self.raw.clone() {
+            self.place(record);
+        }
+        before != self.anchors
+    }
+
+    pub fn epochs(&self) -> &KeyEpochs {
+        &self.epochs
+    }
+
+    /// Stops enforcing the anchor `l1_txid` (it appeared above a live node's tip).
+    pub fn quarantine(&mut self, l1_txid: Hash256) -> bool {
+        self.quarantined.insert(l1_txid)
+    }
+
+    pub fn is_quarantined(&self, l1_txid: &Hash256) -> bool {
+        self.quarantined.contains(l1_txid)
+    }
+
+    /// Winning anchors currently in quarantine, by L2 height.
+    pub fn quarantined_anchors(&self) -> impl Iterator<Item = &AnchorRecord> {
+        self.anchors
+            .values()
+            .filter(|a| self.quarantined.contains(&a.l1_txid))
+    }
+
+    /// What block application enforces at `height`: like [`Self::expected`], but a
+    /// quarantined winning anchor is not enforced.
+    pub fn expected_enforced(&self, height: u64) -> Option<ExpectedBlock> {
+        self.expected(height).filter(|e| match e.source {
+            AnchorSource::Checkpoint => true,
+            AnchorSource::L1 { l1_txid, .. } => !self.quarantined.contains(&l1_txid),
+        })
     }
 
     /// Hash a block at `height` must have: a checkpoint first, then the winning anchor.
@@ -165,9 +252,10 @@ impl AnchorIndex {
         })
     }
 
-    /// Rejects a block at `height` whose hash contradicts the index.
+    /// Rejects a block at `height` whose hash contradicts the enforced index (checkpoints and
+    /// non-quarantined anchors).
     pub fn check(&self, height: u64, block_hash: &Hash256) -> Result<(), DomainError> {
-        match self.expected(height) {
+        match self.expected_enforced(height) {
             Some(e) if e.block_hash != *block_hash => Err(DomainError::AnchorConflict {
                 height,
                 anchored: e.block_hash,
@@ -182,14 +270,22 @@ impl AnchorIndex {
         self.anchors.get(&height)
     }
 
-    /// First L1-anchored height `>= height` (the anchor protecting a block at `height`).
+    /// First L1-anchored height `>= height` (the anchor protecting a block at `height`);
+    /// quarantined anchors protect nothing.
     pub fn first_anchor_from(&self, height: u64) -> Option<&AnchorRecord> {
-        self.anchors.range(height..).next().map(|(_, a)| a)
+        self.anchors
+            .range(height..)
+            .map(|(_, a)| a)
+            .find(|a| !self.quarantined.contains(&a.l1_txid))
     }
 
-    /// Highest L2 height with an L1 anchor.
+    /// Highest L2 height with an enforced (not quarantined) L1 anchor.
     pub fn latest_anchored_height(&self) -> Option<u64> {
-        self.anchors.keys().next_back().copied()
+        self.anchors
+            .values()
+            .rev()
+            .find(|a| !self.quarantined.contains(&a.l1_txid))
+            .map(|a| a.l2_height)
     }
 
     pub fn anchors(&self) -> impl Iterator<Item = &AnchorRecord> {
@@ -255,6 +351,7 @@ mod tests {
             l2_block_hash: [hash; 32],
             l1_height: l1,
             l1_txid: [txid; 32],
+            signer: [0xaa; 32],
         }
     }
 
@@ -312,6 +409,11 @@ mod tests {
         let ok = AnchoringParams {
             keys: vec![key, other],
             max_gap_blocks: 16,
+            recovery: Some(RecoveryParams {
+                keys: vec![key],
+                threshold: 1,
+                max_revoke_l1_blocks: 144,
+            }),
         };
         assert!(ok.validate().is_ok());
         assert!(ok.enforced());
@@ -342,9 +444,109 @@ mod tests {
         assert!(bad_key.validate().is_err());
         let no_gap = AnchoringParams {
             max_gap_blocks: 0,
-            ..ok
+            ..ok.clone()
         };
         assert!(no_gap.validate().is_err());
+        let no_recovery = AnchoringParams {
+            recovery: None,
+            ..ok.clone()
+        };
+        assert!(
+            no_recovery.validate().is_err(),
+            "keys need a recovery quorum"
+        );
+        let orphan = AnchoringParams {
+            keys: vec![],
+            ..ok.clone()
+        };
+        assert!(orphan.validate().is_err(), "recovery without keys");
+        let bad_recovery = AnchoringParams {
+            recovery: Some(RecoveryParams {
+                threshold: 2,
+                ..ok.recovery.clone().unwrap()
+            }),
+            ..ok
+        };
+        assert!(bad_recovery.validate().is_err(), "2 of 1");
+    }
+
+    #[test]
+    fn epochs_filter_and_recompute_the_winners() {
+        let (a, b) = ([0xaa; 32], [0xbb; 32]);
+        let epochs = |cut: Option<u64>| {
+            let p = AnchoringParams {
+                keys: vec![crate::domain::vault::x_only_public_key(&[1; 32]).unwrap()],
+                recovery: Some(RecoveryParams {
+                    keys: vec![crate::domain::vault::x_only_public_key(&[2; 32]).unwrap()],
+                    threshold: 1,
+                    max_revoke_l1_blocks: 144,
+                }),
+                ..AnchoringParams::default()
+            };
+            let e = KeyEpochs::from_genesis(&p).unwrap();
+            let genesis_key = e.current_keys()[0];
+            let r0 = e.current_recovery_key().unwrap();
+            let recs: Vec<_> = cut
+                .map(|h| crate::domain::anchor_recovery::RecoveryRecord {
+                    l1_height: h,
+                    l1_txid: [1; 32],
+                    spent_keys: vec![r0],
+                    new_anchor_keys: vec![b],
+                    next_recovery_key: r0,
+                    revoke_from_l1: 0,
+                })
+                .into_iter()
+                .collect();
+            (e.with_recoveries(&recs), genesis_key)
+        };
+        let (genesis, g) = epochs(None);
+        let mut idx = AnchorIndex::with_epochs(BTreeMap::new(), genesis);
+        let honest = AnchorRecord {
+            signer: g,
+            ..rec(8, 1, 120, 9)
+        };
+        let by_b = AnchorRecord {
+            signer: b,
+            ..rec(8, 2, 110, 1)
+        };
+        let by_a = AnchorRecord {
+            signer: a,
+            ..rec(9, 3, 100, 1)
+        };
+        assert!(idx.insert(honest));
+        assert!(!idx.insert(by_b), "B is not authorized yet");
+        assert!(!idx.insert(by_a), "never authorized");
+        assert!(!idx.insert(honest), "duplicate");
+        assert_eq!(idx.anchor_at(8).unwrap().signer, g);
+        // A recovery at L1 100 hands over to B: the genesis key's anchor at L1 120 no longer
+        // counts, and B's earlier anchor at L1 110 now wins.
+        let (rotated, _) = epochs(Some(100));
+        assert!(idx.set_epochs(rotated.clone()));
+        assert_eq!(idx.anchor_at(8).unwrap().signer, b);
+        assert!(idx.anchor_at(9).is_none());
+        assert!(!idx.set_epochs(rotated), "same epochs: no change");
+    }
+
+    #[test]
+    fn quarantined_anchors_are_not_enforced() {
+        let mut idx = AnchorIndex::new(BTreeMap::from([(4, [5; 32])]));
+        idx.insert(rec(8, 1, 120, 9));
+        idx.insert(rec(4, 6, 100, 7));
+        assert!(idx.check(8, &[2; 32]).is_err());
+        assert!(idx.quarantine([9; 32]));
+        assert!(!idx.quarantine([9; 32]));
+        assert!(idx.is_quarantined(&[9; 32]));
+        assert!(idx.check(8, &[2; 32]).is_ok(), "quarantined: not enforced");
+        assert!(idx.expected(8).is_some(), "still known");
+        assert!(idx.expected_enforced(8).is_none());
+        assert_eq!(idx.quarantined_anchors().count(), 1);
+        // A quarantined anchor neither counts as anchored nor protects a Peg-Out.
+        assert_eq!(idx.latest_anchored_height(), Some(4));
+        assert_eq!(idx.first_anchor_from(5).map(|a| a.l2_height), None);
+        assert_eq!(idx.first_anchor_from(1).map(|a| a.l2_height), Some(4));
+        // Checkpoints are never quarantined.
+        idx.quarantine([7; 32]);
+        assert!(idx.check(4, &[6; 32]).is_err());
     }
 
     #[test]

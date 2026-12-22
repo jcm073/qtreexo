@@ -1,4 +1,5 @@
 pub mod anchor;
+pub mod anchor_recovery;
 pub mod bft;
 pub mod crypto;
 pub mod error;

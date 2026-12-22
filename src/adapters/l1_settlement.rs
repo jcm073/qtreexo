@@ -3,7 +3,11 @@ use crate::adapters::bitcoin_taproot::{
     build_and_sign_p2mr_anchor_tx, build_and_sign_taproot_anchor_tx, parse_anchor_op_return_script,
     parse_pegin_op_return_script, script_address,
 };
-use crate::domain::anchor::{AnchorRecord, anchor_key_script};
+use crate::domain::anchor::{AnchorRecord, AnchoringParams};
+use crate::domain::anchor_recovery::{
+    KeyEpochs, OutputKey, RecoveryRecord, anchor_output_key, p2tr_output_key, p2tr_script,
+    parse_recovery_tx,
+};
 use crate::domain::crypto::Hash256;
 use crate::domain::l1::{L1AnchorRecord, L2AnchorCommitment};
 use crate::domain::model::{BitcoinL1Origin, MIN_L1_CONFIRMATIONS};
@@ -12,7 +16,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::{Address, Txid};
 use esplora_client::{BlockingClient, EsploraTx};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -62,8 +66,12 @@ pub struct StaticL1Settlement {
     /// Script reported for unregistered origins while the registry is empty (permissive dev
     /// mode); empty = none, so the node rejects such Peg-Ins.
     default_vault_script: RwLock<Vec<u8>>,
-    /// Anchors reported as authorized and mature (tests register them directly).
+    /// Anchors reported as mature (tests register them directly).
     anchors: RwLock<Vec<AnchorRecord>>,
+    /// Recovery transactions reported as mature.
+    recoveries: RwLock<Vec<RecoveryRecord>>,
+    /// Whether the (simulated) initial anchor scan finished.
+    scan_ready: AtomicBool,
 }
 
 impl StaticL1Settlement {
@@ -74,10 +82,24 @@ impl StaticL1Settlement {
             latest_anchor_txid: RwLock::new([0u8; 32]),
             default_vault_script: RwLock::new(Vec::new()),
             anchors: RwLock::new(Vec::new()),
+            recoveries: RwLock::new(Vec::new()),
+            scan_ready: AtomicBool::new(true),
         }
     }
 
-    /// Reports `record` as an authorized anchor with enough confirmations.
+    /// Simulates an initial anchor scan still running (`false`) or finished.
+    pub fn set_anchor_scan_ready(&self, ready: bool) {
+        self.scan_ready.store(ready, Ordering::Relaxed);
+    }
+
+    /// Reports `record` as a recovery transaction with enough confirmations.
+    pub fn register_recovery(&self, record: RecoveryRecord) {
+        if let Ok(mut guard) = self.recoveries.write() {
+            guard.push(record);
+        }
+    }
+
+    /// Reports `record` as an anchor with enough confirmations.
     pub fn register_anchor(&self, record: AnchorRecord) {
         if let Ok(mut guard) = self.anchors.write() {
             guard.push(record);
@@ -111,6 +133,10 @@ impl StaticL1Settlement {
 impl L1Settlement for StaticL1Settlement {
     fn current_l1_height(&self) -> u64 {
         self.tip_height.load(Ordering::Relaxed)
+    }
+
+    fn anchor_scan_ready(&self) -> bool {
+        self.scan_ready.load(Ordering::Relaxed)
     }
 
     fn verify_pegin_confirmations(&self, origin: &BitcoinL1Origin) -> Result<u64, SettlementError> {
@@ -184,6 +210,10 @@ impl L1Settlement for StaticL1Settlement {
         anchor_log_since(&self.anchors, cursor)
     }
 
+    fn recovery_records_since(&self, cursor: usize) -> (Vec<RecoveryRecord>, usize) {
+        anchor_log_since(&self.recoveries, cursor)
+    }
+
     fn fetch_matured_pegins(
         &self,
         prev_l1_anchor: u64,
@@ -204,7 +234,7 @@ impl L1Settlement for StaticL1Settlement {
     }
 }
 
-fn anchor_log_since(log: &RwLock<Vec<AnchorRecord>>, cursor: usize) -> (Vec<AnchorRecord>, usize) {
+fn anchor_log_since<T: Clone>(log: &RwLock<Vec<T>>, cursor: usize) -> (Vec<T>, usize) {
     match log.read() {
         Ok(guard) => {
             let from = cursor.min(guard.len());
@@ -214,29 +244,50 @@ fn anchor_log_since(log: &RwLock<Vec<AnchorRecord>>, cursor: usize) -> (Vec<Anch
     }
 }
 
-/// One authorized anchor key and how far its address history has been scanned.
-struct AnchorKeyScan {
-    /// Key-path P2TR the anchor transaction must spend.
-    script: bitcoin::ScriptBuf,
+/// One P2TR output key (anchor key or recovery script) and how far its address history has
+/// been scanned.
+struct KeyScan {
+    output_key: OutputKey,
     address: Address,
     /// Every confirmed transaction at or below this L1 height was already inspected.
     scanned_through_l1: Option<u64>,
 }
 
-/// Authorized anchor carried by `tx`: it spends `key_script` and has an `OP_RETURN` v2 of
-/// `chain_id`.
+/// Anchoring rules and scan progress (R6/R7).
+struct AnchorScanState {
+    genesis: KeyEpochs,
+    anchor_scans: Vec<KeyScan>,
+    recovery_scans: Vec<KeyScan>,
+    /// Mature recovery records seen so far (deduplicated by txid).
+    recoveries: Vec<RecoveryRecord>,
+    /// Epochs including recoveries with a single confirmation: the Bridge switches its signing
+    /// key as soon as a recovery is mined (§16.6).
+    signing_epochs: KeyEpochs,
+}
+
+impl AnchorScanState {
+    fn epochs(&self) -> KeyEpochs {
+        self.genesis.clone().with_recoveries(&self.recoveries)
+    }
+}
+
+fn spends_output_key(tx: &EsploraTx, key: &OutputKey) -> bool {
+    tx.vin.iter().any(|vin| {
+        vin.prevout
+            .as_ref()
+            .is_some_and(|p| p2tr_output_key(p.scriptpubkey.as_bytes()) == Some(*key))
+    })
+}
+
+/// Anchor carried by `tx`: it spends the anchor key `signer` and has an `OP_RETURN` v2 of
+/// `chain_id`. Whether `signer` was authorized at `l1_height` is the index's decision.
 fn anchor_from_tx(
     tx: &EsploraTx,
-    key_script: &bitcoin::Script,
+    signer: &OutputKey,
     chain_id: u32,
     l1_height: u64,
 ) -> Option<AnchorRecord> {
-    let spends_key = tx.vin.iter().any(|vin| {
-        vin.prevout
-            .as_ref()
-            .is_some_and(|p| p.scriptpubkey.as_script() == key_script)
-    });
-    if !spends_key {
+    if !spends_output_key(tx, signer) {
         return None;
     }
     let claim = tx
@@ -248,22 +299,59 @@ fn anchor_from_tx(
         l2_block_hash: claim.l2_block_hash,
         l1_height,
         l1_txid: tx.txid.to_byte_array(),
+        signer: *signer,
     })
 }
 
-/// Reads from Esplora every authorized, mature anchor of `keys` on network `chain_id`
+/// Recovery transaction carried by `tx`, which must spend the recovery script `recovery_key`.
+fn recovery_from_tx(
+    tx: &EsploraTx,
+    recovery_key: &OutputKey,
+    chain_id: u32,
+    l1_height: u64,
+) -> Option<RecoveryRecord> {
+    if !spends_output_key(tx, recovery_key) {
+        return None;
+    }
+    let prevouts: Vec<&[u8]> = tx
+        .vin
+        .iter()
+        .filter_map(|v| v.prevout.as_ref().map(|p| p.scriptpubkey.as_bytes()))
+        .collect();
+    let outputs: Vec<&[u8]> = tx.vout.iter().map(|o| o.scriptpubkey.as_bytes()).collect();
+    parse_recovery_tx(
+        &prevouts,
+        &outputs,
+        chain_id,
+        l1_height,
+        tx.txid.to_byte_array(),
+    )
+}
+
+/// What a one-shot Esplora read of a network's anchoring history returns.
+pub struct AnchoringHistory {
+    /// Mature anchors of every key that was ever authorized (filter with the epochs).
+    pub anchors: Vec<AnchorRecord>,
+    /// Mature recovery transactions.
+    pub recoveries: Vec<RecoveryRecord>,
+}
+
+/// Reads from Esplora the recovery chain and every mature anchor of network `chain_id`
 /// (one-shot, for verifiers such as `verify-peg-out-proof --esplora-url`).
 pub fn scan_authorized_anchors(
     esplora_url: &str,
     network: BitcoinNetwork,
     chain_id: u32,
-    keys: Vec<[u8; 32]>,
-) -> Result<Vec<AnchorRecord>, SettlementError> {
+    params: &AnchoringParams,
+) -> Result<AnchoringHistory, SettlementError> {
     let settlement =
         BitcoinEsploraSettlement::new(EsploraConfig::new(esplora_url, network, chain_id))?;
-    settlement.set_anchor_keys(keys);
+    settlement.set_anchoring(params);
     settlement.refresh_anchors()?;
-    Ok(settlement.anchor_records_since(0).0)
+    Ok(AnchoringHistory {
+        anchors: settlement.anchor_records_since(0).0,
+        recoveries: settlement.recovery_records_since(0).0,
+    })
 }
 
 /// Configuration for the real Bitcoin L1 Esplora + Taproot settlement connector.
@@ -273,7 +361,8 @@ pub struct EsploraConfig {
     pub network: BitcoinNetwork,
     pub output_mode: L1OutputMode,
     pub chain_id: u32,
-    pub anchor_keypair: Option<TaprootKeypair>,
+    /// Anchor signing keys (R7: several, the one in the set in force signs).
+    pub anchor_keypairs: Vec<TaprootKeypair>,
     pub anchor_fee_sats: u64,
     pub timeout_secs: u64,
     pub initial_l1_height: u64,
@@ -286,7 +375,7 @@ impl EsploraConfig {
             network,
             output_mode: L1OutputMode::TaprootP2tr,
             chain_id,
-            anchor_keypair: None,
+            anchor_keypairs: Vec::new(),
             anchor_fee_sats: 1_000,
             timeout_secs: 10,
             initial_l1_height: 0,
@@ -310,14 +399,17 @@ pub struct BitcoinEsploraSettlement {
     chain_id: u32,
     /// Vault scripts to scan (set by the node from the chain's vault schedule).
     watched_vaults: RwLock<Vec<(Vec<u8>, Address)>>,
-    anchor_keypair: Option<TaprootKeypair>,
+    anchor_keypairs: Vec<TaprootKeypair>,
     anchor_fee_sats: u64,
     cached_tip_height: AtomicU64,
     latest_anchor_txid: RwLock<Hash256>,
-    /// Genesis anchor keys and their scan progress (R6).
-    anchor_keys: Mutex<Vec<AnchorKeyScan>>,
-    /// Append-only log of authorized, mature anchors (`anchor_records_since`).
+    /// Anchoring rules and scan progress (R6/R7); `None` until `set_anchoring`.
+    anchor_scan: Mutex<Option<AnchorScanState>>,
+    /// Append-only log of mature anchors of ever-authorized keys (`anchor_records_since`).
     anchor_log: RwLock<Vec<AnchorRecord>>,
+    /// Append-only log of mature recovery transactions (`recovery_records_since`).
+    recovery_log: RwLock<Vec<RecoveryRecord>>,
+    anchor_scan_ready: AtomicBool,
 }
 
 impl BitcoinEsploraSettlement {
@@ -348,36 +440,109 @@ impl BitcoinEsploraSettlement {
             output_mode: config.output_mode,
             chain_id: config.chain_id,
             watched_vaults: RwLock::new(Vec::new()),
-            anchor_keypair: config.anchor_keypair,
+            anchor_keypairs: config.anchor_keypairs,
             anchor_fee_sats: config.anchor_fee_sats,
             cached_tip_height: AtomicU64::new(config.initial_l1_height),
             latest_anchor_txid: RwLock::new([0u8; 32]),
-            anchor_keys: Mutex::new(Vec::new()),
+            anchor_scan: Mutex::new(None),
             anchor_log: RwLock::new(Vec::new()),
+            recovery_log: RwLock::new(Vec::new()),
+            anchor_scan_ready: AtomicBool::new(false),
         })
     }
 
-    /// Scans the address history of every anchor key for new authorized anchors with at
-    /// least `MIN_L1_CONFIRMATIONS` (newest first, paging until already-scanned heights).
-    /// Returns how many anchors were added to the log.
+    fn key_scan(&self, output_key: OutputKey) -> Option<KeyScan> {
+        let address =
+            Address::from_script(&p2tr_script(&output_key), self.network.to_bitcoin_network())
+                .ok()?;
+        Some(KeyScan {
+            output_key,
+            address,
+            scanned_through_l1: None,
+        })
+    }
+
+    /// Adds a scan entry for every key in `keys` not scanned yet. Returns how many were added.
+    fn ensure_scans(&self, scans: &mut Vec<KeyScan>, keys: &[OutputKey]) -> usize {
+        let mut added = 0;
+        for key in keys {
+            if !scans.iter().any(|s| s.output_key == *key)
+                && let Some(scan) = self.key_scan(*key)
+            {
+                scans.push(scan);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Scans the recovery chain and the address history of every anchor key that was ever
+    /// authorized, for transactions with at least `MIN_L1_CONFIRMATIONS` (newest first, paging
+    /// until already-scanned heights). Returns how many anchors were added to the log.
     pub fn refresh_anchors(&self) -> Result<usize, SettlementError> {
         let tip = self.refresh_tip_height()?;
         let Some(mature_through) = tip.checked_sub(MIN_L1_CONFIRMATIONS) else {
             return Ok(0);
         };
-        let mut keys = self
-            .anchor_keys
+        let mut guard = self
+            .anchor_scan
             .lock()
-            .map_err(|_| SettlementError::Connector("anchor key lock poisoned".into()))?;
-        let mut found = Vec::new();
-        for key in keys.iter_mut() {
-            if key.scanned_through_l1.is_some_and(|s| s >= mature_through) {
-                continue;
+            .map_err(|_| SettlementError::Connector("anchor scan lock poisoned".into()))?;
+        let Some(state) = guard.as_mut() else {
+            return Ok(0);
+        };
+
+        // Recovery chain first: each applied recovery may name a new recovery script to scan.
+        let mut tentative = Vec::new();
+        let mut new_recoveries = Vec::new();
+        loop {
+            for scan in state.recovery_scans.iter_mut() {
+                let key = scan.output_key;
+                let mut found = Vec::new();
+                self.scan_address(scan, mature_through, true, |tx, h, mature| {
+                    if let Some(rec) = recovery_from_tx(tx, &key, self.chain_id, h) {
+                        if mature {
+                            found.push(rec);
+                        } else {
+                            tentative.push(rec);
+                        }
+                    }
+                })?;
+                for rec in found {
+                    if !state.recoveries.iter().any(|r| r.l1_txid == rec.l1_txid) {
+                        state.recoveries.push(rec.clone());
+                        new_recoveries.push(rec);
+                    }
+                }
             }
-            self.scan_anchor_key(key, mature_through, &mut found)?;
-            key.scanned_through_l1 = Some(mature_through);
+            let keys = state.epochs().recovery_keys().to_vec();
+            if self.ensure_scans(&mut state.recovery_scans, &keys) == 0 {
+                break;
+            }
         }
-        drop(keys);
+        let epochs = state.epochs();
+        let mut with_tentative = state.recoveries.clone();
+        with_tentative.extend(tentative);
+        state.signing_epochs = state.genesis.clone().with_recoveries(&with_tentative);
+
+        self.ensure_scans(&mut state.anchor_scans, &epochs.all_anchor_keys());
+        let mut found = Vec::new();
+        for scan in state.anchor_scans.iter_mut() {
+            let key = scan.output_key;
+            self.scan_address(scan, mature_through, false, |tx, h, mature| {
+                if mature && let Some(rec) = anchor_from_tx(tx, &key, self.chain_id, h) {
+                    found.push(rec);
+                }
+            })?;
+        }
+        drop(guard);
+
+        if !new_recoveries.is_empty()
+            && let Ok(mut log) = self.recovery_log.write()
+        {
+            new_recoveries.sort_by_key(|r| (r.l1_height, r.l1_txid));
+            log.extend(new_recoveries);
+        }
         let added = found.len();
         if added > 0
             && let Ok(mut log) = self.anchor_log.write()
@@ -385,20 +550,42 @@ impl BitcoinEsploraSettlement {
             found.sort_by_key(|a| (a.l1_height, a.l1_txid));
             log.extend(found);
         }
+        self.anchor_scan_ready.store(true, Ordering::Relaxed);
         Ok(added)
     }
 
-    fn scan_anchor_key(
+    /// Visits every confirmed transaction of `scan`'s address newer than its scan progress
+    /// (`mature`: at or below `mature_through`), then records the new progress.
+    fn scan_address(
         &self,
-        key: &AnchorKeyScan,
+        scan: &mut KeyScan,
         mature_through: u64,
-        found: &mut Vec<AnchorRecord>,
+        want_immature: bool,
+        mut visit: impl FnMut(&EsploraTx, u64, bool),
     ) -> Result<(), SettlementError> {
-        let mut last_seen: Option<Txid> = None;
-        loop {
+        if scan.scanned_through_l1.is_some_and(|s| s >= mature_through) {
+            if !want_immature {
+                return Ok(());
+            }
+            // Nothing new can be mature; still visit the newest page for immature ones.
             let page = self
                 .client
-                .get_address_txs(&key.address, last_seen)
+                .get_address_txs(&scan.address, None)
+                .map_err(|e| SettlementError::Connector(e.to_string()))?;
+            for tx in &page {
+                if let (true, Some(h)) = (tx.status.confirmed, tx.status.block_height)
+                    && u64::from(h) > mature_through
+                {
+                    visit(tx, u64::from(h), false);
+                }
+            }
+            return Ok(());
+        }
+        let mut last_seen: Option<Txid> = None;
+        'pages: loop {
+            let page = self
+                .client
+                .get_address_txs(&scan.address, last_seen)
                 .map_err(|e| SettlementError::Connector(e.to_string()))?;
             let mut last_confirmed = None;
             for tx in &page {
@@ -406,23 +593,53 @@ impl BitcoinEsploraSettlement {
                     continue;
                 };
                 let h = u64::from(h);
-                if key.scanned_through_l1.is_some_and(|s| h <= s) {
+                if scan.scanned_through_l1.is_some_and(|s| h <= s) {
                     // Newest first: everything from here on was inspected before.
-                    return Ok(());
+                    break 'pages;
                 }
                 last_confirmed = Some(tx.txid);
-                if h > mature_through {
-                    continue;
-                }
-                if let Some(rec) = anchor_from_tx(tx, &key.script, self.chain_id, h) {
-                    found.push(rec);
-                }
+                visit(tx, h, h <= mature_through);
             }
             match last_confirmed {
                 Some(txid) => last_seen = Some(txid),
-                None => return Ok(()),
+                None => break,
             }
         }
+        scan.scanned_through_l1 = Some(mature_through);
+        Ok(())
+    }
+
+    /// The configured anchor key in the anchor set in force (counting recoveries with a single
+    /// confirmation); any configured key on networks that do not enforce anchors.
+    pub fn signing_keypair(&self) -> Result<&TaprootKeypair, SettlementError> {
+        if self.anchor_keypairs.is_empty() {
+            return Err(SettlementError::NotConfigured(
+                "Bitcoin L1 anchor keypair (--l1-anchor-sk) is not configured".into(),
+            ));
+        }
+        let current: Option<Vec<OutputKey>> = self
+            .anchor_scan
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.signing_epochs.current_keys().to_vec()));
+        let Some(current) = current else {
+            return Ok(&self.anchor_keypairs[0]);
+        };
+        self.anchor_keypairs
+            .iter()
+            .find(|kp| {
+                kp.x_only_public_key()
+                    .ok()
+                    .and_then(|x| anchor_output_key(&x.serialize()).ok())
+                    .is_some_and(|k| current.contains(&k))
+            })
+            .ok_or_else(|| {
+                SettlementError::NotConfigured(
+                    "none of the configured anchor keys (--l1-anchor-sk) is in the anchor set \
+                     in force"
+                        .into(),
+                )
+            })
     }
 
     /// Queries the Esplora `/blocks/tip/height` endpoint and updates the atomic cache.
@@ -743,28 +960,42 @@ impl L1Settlement for BitcoinEsploraSettlement {
         })
     }
 
-    fn set_anchor_keys(&self, keys: Vec<[u8; 32]>) {
-        let scans: Vec<AnchorKeyScan> = keys
-            .iter()
-            .filter_map(|k| {
-                let script = anchor_key_script(k).ok()?;
-                let address =
-                    Address::from_script(&script, self.network.to_bitcoin_network()).ok()?;
-                Some(AnchorKeyScan {
-                    script,
-                    address,
-                    scanned_through_l1: None,
-                })
-            })
-            .collect();
-        if let Ok(mut guard) = self.anchor_keys.lock() {
-            // Same key set again (main pre-scans before the node starts): keep the progress.
-            let same = guard.len() == scans.len()
-                && guard.iter().zip(&scans).all(|(a, b)| a.script == b.script);
-            if !same {
-                *guard = scans;
+    fn set_anchoring(&self, params: &AnchoringParams) {
+        let genesis = match KeyEpochs::from_genesis(params) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::error!(error = %e, "invalid anchoring parameters; anchors not scanned");
+                return;
             }
+        };
+        if genesis.is_unrestricted() {
+            return;
         }
+        if let Ok(mut guard) = self.anchor_scan.lock() {
+            // Same rules again (main pre-scans before the node starts): keep the progress.
+            if guard.as_ref().is_some_and(|s| s.genesis == genesis) {
+                return;
+            }
+            let mut state = AnchorScanState {
+                genesis: genesis.clone(),
+                anchor_scans: Vec::new(),
+                recovery_scans: Vec::new(),
+                recoveries: Vec::new(),
+                signing_epochs: genesis.clone(),
+            };
+            self.ensure_scans(&mut state.anchor_scans, &genesis.all_anchor_keys());
+            self.ensure_scans(&mut state.recovery_scans, genesis.recovery_keys());
+            *guard = Some(state);
+        }
+    }
+
+    fn recovery_records_since(&self, cursor: usize) -> (Vec<RecoveryRecord>, usize) {
+        anchor_log_since(&self.recovery_log, cursor)
+    }
+
+    fn anchor_scan_ready(&self) -> bool {
+        self.anchor_scan.lock().is_ok_and(|g| g.is_none())
+            || self.anchor_scan_ready.load(Ordering::Relaxed)
     }
 
     fn anchor_records_since(&self, cursor: usize) -> (Vec<AnchorRecord>, usize) {
@@ -810,11 +1041,7 @@ impl L1Settlement for BitcoinEsploraSettlement {
         &self,
         commitment: &L2AnchorCommitment,
     ) -> Result<L1AnchorRecord, SettlementError> {
-        let kp = self.anchor_keypair.as_ref().ok_or_else(|| {
-            SettlementError::NotConfigured(
-                "Bitcoin L1 anchor keypair (--l1-anchor-sk) is not configured".into(),
-            )
-        })?;
+        let kp = self.signing_keypair()?;
 
         let signer_addr = kp
             .p2tr_address(self.network)

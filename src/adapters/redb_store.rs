@@ -40,8 +40,15 @@ const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// Committee epochs (`epoch -> postcard(CommitteeEpoch)`); epoch 0 comes from the genesis.
 const COMMITTEES_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("committees");
 const VAULTS_TABLE: TableDefinition<u32, &[u8]> = TableDefinition::new("vaults");
-/// L2 height -> winning authorized L1 anchor (R6). L1 facts: never removed by L2 rollbacks.
-const ANCHORS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("anchors");
+/// `l1_txid || signer` -> mature anchor of a key that was ever authorized (R6/R7; the index
+/// filters by key epoch). L1 facts: never removed by L2 rollbacks.
+const ANCHORS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("anchors_v2");
+/// `l1_txid` -> mature recovery transaction (R7). L1 facts.
+const ANCHOR_RECOVERIES_TABLE: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("anchor_recoveries");
+/// `l1_txid` of anchors quarantined by this node (seen above its tip while live, R7).
+const ANCHOR_QUARANTINE_TABLE: TableDefinition<&[u8], ()> =
+    TableDefinition::new("anchor_quarantine");
 
 const META_KEY_STUMP: &str = "stump";
 const META_KEY_TIP: &str = "tip";
@@ -176,6 +183,12 @@ impl RedbStore {
             write_txn.open_table(COMMITTEES_TABLE).map_err(map_redb)?;
             write_txn.open_table(VAULTS_TABLE).map_err(map_redb)?;
             write_txn.open_table(ANCHORS_TABLE).map_err(map_redb)?;
+            write_txn
+                .open_table(ANCHOR_RECOVERIES_TABLE)
+                .map_err(map_redb)?;
+            write_txn
+                .open_table(ANCHOR_QUARANTINE_TABLE)
+                .map_err(map_redb)?;
         }
         write_txn.commit().map_err(map_redb)?;
         Ok(Self { db })
@@ -604,12 +617,75 @@ impl StateRepository for RedbStore {
         anchor: &crate::domain::anchor::AnchorRecord,
     ) -> Result<(), RepositoryError> {
         let bytes = postcard::to_allocvec(anchor).map_err(map_ser)?;
+        let mut key = [0u8; 64];
+        key[..32].copy_from_slice(&anchor.l1_txid);
+        key[32..].copy_from_slice(&anchor.signer);
         let write_txn = self.db.begin_write().map_err(map_redb)?;
         {
             let mut table = write_txn.open_table(ANCHORS_TABLE).map_err(map_redb)?;
             table
-                .insert(anchor.l2_height, bytes.as_slice())
+                .insert(key.as_slice(), bytes.as_slice())
                 .map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    fn load_anchor_recoveries(
+        &self,
+    ) -> Result<Vec<crate::domain::anchor_recovery::RecoveryRecord>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn
+            .open_table(ANCHOR_RECOVERIES_TABLE)
+            .map_err(map_redb)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(map_redb)? {
+            let (_, value) = entry.map_err(map_redb)?;
+            out.push(postcard::from_bytes(value.value()).map_err(map_ser)?);
+        }
+        Ok(out)
+    }
+
+    fn save_anchor_recovery(
+        &self,
+        record: &crate::domain::anchor_recovery::RecoveryRecord,
+    ) -> Result<(), RepositoryError> {
+        let bytes = postcard::to_allocvec(record).map_err(map_ser)?;
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut table = write_txn
+                .open_table(ANCHOR_RECOVERIES_TABLE)
+                .map_err(map_redb)?;
+            table
+                .insert(record.l1_txid.as_slice(), bytes.as_slice())
+                .map_err(map_redb)?;
+        }
+        write_txn.commit().map_err(map_redb)?;
+        Ok(())
+    }
+
+    fn load_anchor_quarantine(&self) -> Result<Vec<Hash256>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn
+            .open_table(ANCHOR_QUARANTINE_TABLE)
+            .map_err(map_redb)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(map_redb)? {
+            let (key, _) = entry.map_err(map_redb)?;
+            if let Ok(txid) = <Hash256>::try_from(key.value()) {
+                out.push(txid);
+            }
+        }
+        Ok(out)
+    }
+
+    fn save_anchor_quarantine(&self, l1_txid: &Hash256) -> Result<(), RepositoryError> {
+        let write_txn = self.db.begin_write().map_err(map_redb)?;
+        {
+            let mut table = write_txn
+                .open_table(ANCHOR_QUARANTINE_TABLE)
+                .map_err(map_redb)?;
+            table.insert(l1_txid.as_slice(), ()).map_err(map_redb)?;
         }
         write_txn.commit().map_err(map_redb)?;
         Ok(())

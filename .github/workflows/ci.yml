@@ -143,7 +143,7 @@ jobs:
         run: docker compose down -v
 
   testnet-l1:
-    name: docker testnet e2e + Bitcoin L1 regtest (anchors QTRX/QTRZ + peg-in)
+    name: docker testnet e2e + Bitcoin L1 regtest (anchors, peg-in, anchor recovery, peg-out proofs)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -167,11 +167,11 @@ jobs:
       - name: Start testnet + bitcoind + Esplora + L1 miner
         working-directory: deploy/testnet
         run: docker compose up -d --no-build --wait --wait-timeout 240
-      - name: Smoke test (L1 tip, QTRX/QTRZ anchors, ZK epoch proof, QPI1 peg-in, anchored Peg-Out proof, late node)
+      - name: Smoke test (L1 tip, QTRX/QTRZ anchors, ZK epoch proof, QPI1 peg-in, anchor-key recovery, anchored Peg-Out proof, late node)
         working-directory: deploy/testnet
         env:
           TIMEOUT_SECS: "420"
-        run: ./smoke-l1.sh --pegin --anchored-pegout --late-node
+        run: ./smoke-l1.sh --pegin --anchor-recovery --anchored-pegout --late-node
       - name: Node + L1 logs
         if: failure()
         working-directory: deploy/testnet

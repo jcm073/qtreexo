@@ -1,6 +1,6 @@
 # Rotação do Comitê BFT On-Chain — Desenho
 
-Status: **R0–R5 implementadas** (§14.4–§14.8); **R6 implementada** (R6a §15.12, R6b §15.13). Revisada quanto a segurança e performance (§14). Corresponde ao item "Rotação do comitê BFT on-chain" da Etapa 7 do [ROADMAP](ROADMAP.MD). As decisões em aberto estão na §13.
+Status: **R0–R5 implementadas** (§14.4–§14.8); **R6 implementada** (R6a §15.12, R6b §15.13); **R7 em desenho** (§16); **R8 planejada** (§16.10). Revisada quanto a segurança e performance (§14). Corresponde ao item "Rotação do comitê BFT on-chain" da Etapa 7 do [ROADMAP](ROADMAP.MD). As decisões em aberto estão na §13.
 
 ## 1. Estado atual
 
@@ -395,11 +395,13 @@ Propriedades:
 | R4 ✅ | API `/committee` e rollback da época (entregues com R2/R3); cadeia de épocas na prova de Peg-Out, cada passo com o bloco de inclusão (§8, §14.7) | reorg desfaz a época; prova com cadeia de épocas verificável a partir da gênese ou de uma época confiável; proposta aprovada e não incluída não forja época |
 | R5 ✅ | Cofres L1 na cadeia (§10): `VaultDescriptor` na gênese, `VaultUpdate` com caminhos normal e de emergência, `vault_update_hash` no cabeçalho, cronograma em altura L1, `GET /vaults` e `qtreexo vault` | regras de §10.6; depósito no cofre antigo dentro e fora da janela; emergência com intervalo sem cofre; reorg desfaz a troca; `smoke-l1.sh --vault-rotate` |
 | R6 ✅ | Sync e provas conferidos contra âncoras L1 autorizadas ou checkpoints (§15): R6a (índice de âncoras, regra no sync, conflito, checkpoints) e R6b (prova de Peg-Out ancorada) | cadeia alternativa assinada por chaves aposentadas rejeitada por um nó novo; prova de Peg-Out forjada sem ligação a âncora recusada (§15.11) |
+| R7 | Troca das chaves de âncora por transação de recuperação no Bitcoin e quarentena de âncoras prematuras (§16) | troca planejada e recuperação com revogação; rede ao vivo não para com âncora futura envenenada (§16.12) |
+| R8 | Âncoras com limiar: chave quente agregada MuSig2 com assinantes remotos (§16.10) | uma chave quente vazada sozinha não ancora |
 | Testnet ✅ | `smoke.sh --rotate`: troca a chave de um validador com a rede no ar | consenso contínuo durante a troca e na ativação |
 
 ## 13. Decisões
 
-D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 decididas para a R5; D13–D17 decididas para a R6; D18–D22 decididas e implementadas na R6b (§15.13).
+D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 decididas para a R5; D13–D17 decididas para a R6; D18–D22 decididas e implementadas na R6b (§15.13); D23–D31 decididas para a R7 e D32 para a R8 (§16).
 
 | # | Decisão | Proposta |
 |---|---|---|
@@ -425,6 +427,16 @@ D1–D3 decididas e implementadas (§14.6); D4–D8 seguem a proposta; D9–D12 
 | D21 | "Primeira âncora" na verificação (R6b) | **decidida (R6b):** o verificador relê o histórico das chaves de âncora no Esplora (mesmo código do poller da R6a) e compara com o índice que montou; não confia no `l1_txid` informado pela prova (§15.13.4) |
 | D22 | Prova na testnet (R6b) | **decidida (R6b):** nova fase no `smoke-l1.sh`: burn das recompensas do validator-0, `202` até a âncora confirmar, `verify-peg-out-proof --esplora-url` dentro da rede Docker (§15.13.6) |
 | D17 | Troca da chave de âncora | **decidido:** fica para a R7, reaproveitando o mecanismo do `VaultUpdate`; na R6 a recuperação é por checkpoint (§15.8) |
+| D23 | Autoridade sobre as chaves de âncora (R7) | **decidida:** quorum de recuperação m-de-n na gênese (`anchoring.recovery`, chaves frias, `multi_a` com internal key NUMS), obrigatório quando há `anchoring.keys`; 2 de 3 em produção, 1 de 1 só em dev (§16.3) |
+| D24 | Mecanismo de troca (R7) | **decidida:** um só, a transação de recuperação no Bitcoin, para trocas planejadas e emergências; nada no bloco nem no cabeçalho L2; o comitê não tem papel (§16.2, §16.4) |
+| D25 | Formato da recuperação (R7) | **decidida:** gasta o script de recuperação vigente; chaves novas como saídas P2TR; troco para o próximo script de recuperação; `OP_RETURN` `QRK1` com `chain_id`, versão, `n` e `revoke_from_l1`; o conjunto passa a ser guardado como scripts P2TR (§16.4) |
+| D26 | Épocas e revogação (R7) | **decidida:** corte seco em `h_R` (conjunto antigo < `h_R`, novo > `h_R`), sem janela; `revoke_from_l1 = X` anula âncoras do conjunto antigo com L1 ≥ X; limite `max_revoke_l1_blocks` na gênese, padrão 4.032 (§16.5) |
+| D27 | Último recurso (R7) | **decidida:** emenda de release no `checkpoints.json` (recuperação sintética + checkpoint obrigatório), hard fork que preserva o estado (§16.8) |
+| D28 | Bridge e alerta (R7) | **decidida:** `--l1-anchor-sk` repetível, troca na 1ª confirmação da recuperação; alerta `anchor_ahead_of_tip` para âncora madura acima do topo (§16.6) |
+| D29 | Verificação externa (R7) | **decidida:** o verificador reconstrói as épocas a partir do Bitcoin com o mesmo código do nó; a prova de Peg-Out não muda; `qtreexo checkpoints export` (§16.7) |
+| D30 | Fases e escopo (R7) | **decidida:** R7a (épocas, revogação, quarentena, Bridge, alerta, CLI) e R7b (verificador, export, emenda); testnet com troca planejada + vazamento simulado; âncoras com limiar ficam para a R8 (§16.12) |
+| D31 | Quarentena de âncoras prematuras (R7a) | **decidida:** um nó sincronizado que indexa uma âncora acima do próprio topo a marca como prematura (persistida) e não a aplica ao aceitar blocos; nós em sincronização aplicam tudo como hoje. A rede ao vivo não para com uma chave vazada; só nós novos e provas da faixa esperam a recuperação (§16.6) |
+| D32 | Âncoras com limiar (R8) | **decidida:** chave quente agregada MuSig2 (ex.: 2 de 3) com assinantes em máquinas separadas; para o Bitcoin é uma chave P2TR comum, então entra por uma recuperação da R7 sem mudar consenso nem verificador (§16.10) |
 
 ## 14. Revisão de segurança e performance
 
@@ -670,7 +682,7 @@ AnchorLink {
 
 Uma chave de âncora fixa na gênese é um ponto único de falha operacional. Recomendação (D17): na R6 as chaves ficam na gênese (até 3, qualquer uma serve). A troca fica numa fase seguinte (**R7**), reaproveitando o mecanismo do `VaultUpdate`: quorum do comitê, prova de posse da chave nova e, no caminho normal, concordância de uma chave atual. As janelas também são em altura L1, e a chave antiga continua valendo para âncoras anteriores ao fim da janela.
 
-Até lá, a recuperação de uma chave vazada é por checkpoint e nova release.
+Até lá, a recuperação de uma chave vazada é por checkpoint e nova release. O desenho final da R7 (§16) abandonou a ideia do `VaultUpdate`: a troca é uma transação Bitcoin assinada por um quorum de recuperação, porque com uma chave vazada a cadeia L2 pode estar parada.
 
 ### 15.9 Ameaças cobertas e limites
 
@@ -678,7 +690,7 @@ Até lá, a recuperação de uma chave vazada é por checkpoint e nova release.
 |---|---|
 | Chaves aposentadas forjam o histórico a partir de uma época antiga | qualquer âncora honesta posterior ao ponto de divergência contradiz a cadeia forjada; nó novo recusa, prova de Peg-Out forjada não liga a uma âncora |
 | Âncoras falsas de terceiros | só contam transações que gastam uma chave de `anchoring.keys` |
-| Chave de âncora vazada publica âncoras erradas | não cria blocos nem moedas; nós novos param na altura em conflito e os nós existentes alertam. A recuperação é por checkpoint e, depois, pela R7 |
+| Chave de âncora vazada publica âncoras erradas | não cria blocos nem moedas. Âncora tardia que contradiz um bloco já aplicado: o nó alerta sem reverter. **Âncora em altura futura: quando a cadeia chega lá, todos os nós recusam o bloco honesto e a rede para** (basta uma chave). Até a R7, a recuperação é por checkpoint; com a R7, por transação de recuperação com revogação (§16) |
 | Bridge para de ancorar | alerta de lacuna; as alturas sem âncora ficam protegidas pela próxima âncora |
 | Reorg do Bitcoin desfaz uma âncora | só contam âncoras com 6 confirmações |
 | Nó sem Bitcoin | checkpoints, ou recusa explícita para validadores de rede real |
@@ -698,7 +710,8 @@ Até lá, a recuperação de uma chave vazada é por checkpoint e nova release.
 | R6a | `anchoring { keys, max_gap_blocks }` na gênese; `OP_RETURN` v2; `AnchorIndex` com poller e tabela `anchors`; regra no sync e na aplicação de blocos; estado de conflito; alerta de lacuna; `--checkpoint` e `checkpoints.json` | âncora de chave não autorizada ignorada; primeira âncora vence e desempate por `(altura L1, txid)`; menos de 6 confirmações não conta; **nó novo recusa cadeia forjada por chaves aposentadas depois de uma rotação** (rede em processo com L1 estático); âncora tardia em conflito liga o alerta sem reverter; validador de rede real sem Esplora nem checkpoint não inicia |
 | R6b | `AnchorLink` na prova de Peg-Out; REST/gRPC com `202` enquanto pendente; `verify-peg-out-proof --esplora-url` | prova forjada com cadeia de épocas de chaves aposentadas recusada; cabeçalhos que não ligam o burn ao bloco ancorado recusados; âncora que não é a primeira da altura recusada; mutação |
 | Testnet ✅ | `smoke-l1.sh`: um nó novo entra tarde e sincroniza conferindo as âncoras; a prova de Peg-Out é verificada com `--esplora-url` | `smoke-l1.sh --anchored-pegout --late-node` (fases 5 e 6); `--pegin` e `--vault-rotate` continuam passando |
-| R7 (depois) | troca da chave de âncora na cadeia (§15.8) | — |
+| R7 | troca das chaves de âncora por transação de recuperação no Bitcoin e quarentena de âncoras prematuras (desenho na §16) | §16.12 |
+| R8 | âncoras com limiar (MuSig2, assinantes remotos) (§16.10) | — |
 
 ### 15.12 Implementação da R6a
 
@@ -863,4 +876,273 @@ Custo da verificação completa: uma leitura paginada do histórico de até 3 en
 - **Limite de 1.024:** a regra fica em `anchor_link_len` (domínio), com teste de fronteira; um teste de nó com mais de 1.024 blocos levaria ~4,5 min.
 - **Testes:** `tests/pegout_anchor_tests.rs` (domínio, nó, REST, gRPC, CLI com Esplora simulado, prova forjada por quorum aposentado, âncora perdedora, conflito por checkpoint abaixo da âncora, âncora acima do topo do nó).
 - **Mutação:** 19 de 21 mortos. Sobrevivem a chamada de `anchor_link_len` no nó (só uma cadeia com mais de 1.024 blocos a cobriria; a regra tem teste unitário) e a comparação final de hash, que é defesa em profundidade: `refresh_anchor_index` roda antes e já marca `anchor_conflict` quando o bloco local diverge da âncora.
+
+
+## 16. R7: troca das chaves de âncora pelo Bitcoin
+
+Status: **aprovada (D23–D32); R7a implementada (§16.13).** Substitui a ideia inicial da §15.8 (D17, "reaproveitar o `VaultUpdate`") pelas decisões D23–D30 (§13). A análise que levou a esta versão está na §16.11.
+
+### 16.1 O problema
+
+As chaves de âncora (`anchoring.keys`, até 3) estão fixas na gênese:
+
+- **Perdidas:** o Bridge para de ancorar. As alturas novas ficam sem proteção de longo alcance, e as provas de Peg-Out ficam em `202` para sempre.
+- **Vazadas:** o problema é mais grave do que a §15.9 descrevia até a R6. O nó confere a âncora em **qualquer** altura, inclusive acima do topo (`AnchorIndex::check` em `apply_package`). Quem tem uma chave vazada publica âncoras com hashes falsos em alturas futuras (topo + 50, por exemplo). Depois de 6 confirmações, quando a cadeia chega nessa altura, **todos os nós recusam o bloco honesto, e a rede para.** Basta **uma** das chaves.
+- **Troca planejada** (custódia nova, HSM novo): não existe.
+
+A R7 ataca as três coisas em camadas:
+- a **quarentena** (§16.6) impede que a rede ao vivo pare;
+- a **transação de recuperação** (§16.4, §16.5) troca as chaves e revoga as âncoras envenenadas, inclusive para nós novos;
+- a **R8** (§16.10) faz com que uma chave vazada sozinha não consiga ancorar.
+
+### 16.2 Princípios do desenho
+
+1. **A recuperação não pode depender de um bloco L2.** No cenário de vazamento a cadeia está parada; qualquer mecanismo que precise incluir um update num bloco fica travado junto. Por isso a troca é uma **transação Bitcoin**.
+2. **O comitê não é autoridade sobre as âncoras.** A âncora existe para proteger contra um quorum aposentado (§15.1). Um quorum (atual ou aposentado) que pudesse trocar as chaves anularia essa proteção. Também não se usa `header.l1_anchor_height`, que é escrito pela L2 e pode ser forjado.
+3. **Um mecanismo só** para trocas planejadas e para emergências: menos regras, menos superfície, um único código de verificação.
+4. **Tudo verificável só com a gênese e o Bitcoin**, pelo nó novo e pelo `verify-peg-out-proof --esplora-url`.
+
+### 16.3 Quorum de recuperação na gênese (D23)
+
+```json
+"anchoring": {
+  "keys": ["<x-only>", "..."],
+  "max_gap_blocks": 4096,
+  "recovery": {
+    "keys": ["<x-only>", "<x-only>", "<x-only>"],
+    "threshold": 2,
+    "max_revoke_l1_blocks": 4032
+  }
+}
+```
+
+- **Chaves frias**, guardadas offline e em custódias separadas. Elas nunca ancoram; só autorizam trocas do conjunto de âncora.
+- **Script de recuperação:** P2TR com internal key NUMS (sem key-path) e uma folha `multi_a`:
+
+  ```text
+  <k1> OP_CHECKSIG <k2> OP_CHECKSIGADD <k3> OP_CHECKSIGADD <m> OP_NUMEQUAL
+  ```
+
+  O mesmo formato serve também para 1 de 1, então há um único caminho de código.
+- **Limites:** 1 ≤ `threshold` ≤ n ≤ 5. Em produção a orientação é **2 de 3**, que tolera uma perda e um roubo. Em dev, 1 de 1.
+- **Obrigatório quando `anchoring.keys` não é vazio.** Sem recuperação, qualquer vazamento viraria hard fork (§16.8).
+- `max_revoke_l1_blocks`: padrão 4.032 (~4 semanas), faixa 144..=52.560 (§16.5).
+
+### 16.4 A transação de recuperação (D24, D25)
+
+Uma transação Bitcoin comum, com tudo dentro dos padrões de relay (inclusive `OP_RETURN` ≤ 80 bytes):
+
+```text
+vin:          gasta uma saída do script de recuperação vigente     (prova a autoridade)
+out 0..n-1:   P2TR de cada chave quente nova (1 ≤ n ≤ 3, distintas) (já financia as chaves)
+out n:        P2TR do próximo script de recuperação (o mesmo, ou um novo para trocar a recuperação)
+out n+1:      OP_RETURN "QRK1" || chain_id (4, BE) || versão (1) || n (1) || revoke_from_l1 (4, BE; 0 = sem revogação)
+```
+
+- **As chaves novas vão como saídas, não dentro do `OP_RETURN`.** Três chaves não caberiam em 80 bytes. Uma saída P2TR é padrão em qualquer nó, e o índice precisa justamente do script, porque a regra da R6 é "a âncora gasta uma saída desse script". A partir da R7 o conjunto passa a ser guardado como **scripts P2TR** (os da gênese são derivados das chaves com `anchor_key_script`).
+- **De quebra, a transação financia as chaves novas:** o Bridge recebe nela o primeiro UTXO para ancorar com a chave nova.
+- **Regras de validade**, conferidas igualmente pelo nó e pelo verificador:
+  1. tem pelo menos `MIN_L1_CONFIRMATIONS` (6);
+  2. alguma entrada gasta uma saída cujo `scriptPubKey` é o script de recuperação **vigente** naquela posição da ordem L1;
+  3. há exatamente um `OP_RETURN` `QRK1` deste `chain_id`, com a versão conhecida, e as saídas `0..n` são P2TR;
+  4. se `revoke_from_l1 = X ≠ 0`: `h_R − max_revoke_l1_blocks ≤ X ≤ h_R`, onde `h_R` é a altura L1 da recuperação.
+
+  Uma transação que viola qualquer regra é ignorada inteira.
+- **Ordem:** as recuperações são processadas em ordem `(altura L1, txid)`, cada uma contra o script vigente naquele ponto. Como cada recuperação gasta o UTXO de recuperação vigente e devolve o troco ao próximo script, duas recuperações sobre a mesma saída são impossíveis no Bitcoin (seria gasto duplo). Para os casos de borda (vários UTXOs no mesmo script), vale a primeira em ordem L1.
+- **O mesmo mecanismo serve para tudo.** Troca planejada usa `revoke_from_l1 = 0`. Emergência por perda também. Emergência por vazamento usa `revoke_from_l1 = X`, com X anterior à primeira âncora maliciosa.
+- **Ferramenta:** `qtreexo anchoring recover build | sign | finalize | broadcast`.
+  - `build` monta a transação a partir do conjunto novo, de X e do UTXO de recuperação (lido no Esplora).
+  - `sign` assina offline com uma chave (PSBT).
+  - `finalize` junta m assinaturas.
+  - Na testnet, um único comando com os m arquivos de chave.
+
+### 16.5 Épocas de chaves e revogação (D26)
+
+Seja a recuperação `R` na altura L1 `h_R`, trocando o conjunto `S_antigo` por `S_novo`:
+
+```text
+S_antigo vale para âncoras com altura L1 < h_R      (e, com revoke_from_l1 = X, só < X)
+S_novo   vale para âncoras com altura L1 > h_R
+na própria altura h_R nenhuma âncora conta (sem ambiguidade dentro do bloco)
+```
+
+- **Corte seco, sem janela de convivência.** Diferente do cofre (§10.5), uma âncora é republicável: se uma âncora da chave antiga ficar em trânsito, o Bridge ancora de novo com a nova. Uma janela deixaria a chave retirada valendo justamente quando ela pode estar vazada.
+- **O índice é uma função determinística** de (gênese, recuperações válidas, todas as âncoras vistas de qualquer script já autorizado) + checkpoints. Continuam valendo "a primeira âncora autorizada vence" e o desempate `(altura L1, txid)`, aplicados só às âncoras autorizadas pela época de cada uma.
+- **O nó guarda as âncoras brutas com o script que gastou** (`AnchorRecord.signer`) e as recuperações (tabela nova). As duas coisas são fatos do Bitcoin e não voltam em reorg L2. A cada recuperação nova o índice é recalculado; é um evento raro, de custo O(âncoras).
+- **Revogação destrava a rede:**
+  - as âncoras envenenadas (altura L1 ≥ X) somem do índice;
+  - o `anchor_conflict` apoiado nelas é limpo e o limite de `get_blocks_from` é retirado;
+  - o bloco honesto na altura antes envenenada passa a ser aceito, e a cadeia volta a andar **sozinha, sem release**.
+- **Por que limitar X (`max_revoke_l1_blocks`):**
+  - Revogar âncoras honestas custa pouco no caso normal, porque a primeira âncora do conjunto novo, no topo, cobre por hash todo o histórico abaixo.
+  - No pior caso, porém, quem tivesse o quorum de recuperação **e** um quorum aposentado poderia revogar todas as âncoras desde a gênese e fazer o ataque de longo alcance completo. O limite preserva as âncoras honestas mais antigas que `h_R − max_revoke_l1_blocks`, e o atacante só pode divergir do passado recente.
+  - O padrão de 4.032 (~4 semanas) cobre a demora de uma cerimônia com m custodiantes. Uma semana seria apertado.
+- **Latência da recuperação:** 6 confirmações (~1 h na mainnet) depois da transmissão. A rede fica parada desde a altura envenenada até lá.
+
+### 16.6 Bridge, alerta, quarentena e superfície (D28, D31)
+
+- **Bridge com várias chaves:** `--l1-anchor-sk` aceita uma lista separada por vírgulas (ou `QTREEXO_L1_ANCHOR_SK`).
+  - Ele ancora com uma chave cujo script está no conjunto vigente.
+  - Troca de chave **assim que vê `R` minerada** (1 confirmação), porque `S_novo` vale para alturas L1 > `h_R` mesmo antes de `R` amadurecer. Se `R` cair num reorg do Bitcoin, as âncoras feitas nesse meio-tempo não contam e ele ancora de novo.
+  - Sem nenhuma chave do conjunto vigente, ele não ancora e alerta.
+- **Alerta `anchor_ahead_of_tip`:** dispara quando uma âncora autorizada e madura aponta para uma altura acima do topo de um nó sincronizado (topo com timestamp recente).
+  - O Bridge honesto nunca ancora o que não existe, então isso é **prova de uso indevido de uma chave quente**, detectada cerca de 1 h depois do uso.
+  - Aparece no `/health` (`anchor_ahead_of_tip: {l2_height, l1_height, l1_txid}`) e na métrica `qtreexo.l1.anchor.ahead_of_tip`.
+  - É o gatilho operacional para a cerimônia de recuperação.
+- **Quarentena de âncoras prematuras (D31).** Uma âncora honesta nunca aparece antes do bloco que ela ancora. Por isso:
+  - **Regra:** um nó **sincronizado** que indexa uma âncora para uma altura acima do próprio topo a marca como **prematura** (tabela própria, sobrevive a reinícios). Ela dispara o `anchor_ahead_of_tip`, mas **não é aplicada** ao aceitar blocos (`AnchorIndex::check`) nem para o retrocesso de sufixo.
+  - **Nós que não estão sincronizados** (um nó novo, ou um nó voltando de uma parada) aplicam todas as âncoras, como hoje. A proteção de longo alcance continua intacta: ela existe para eles.
+  - **Sincronizado ("ao vivo")** é uma avaliação local, e só vale junto com uma âncora de tempo no Bitcoin:
+    - o nó está ao vivo quando a varredura inicial de âncoras terminou (`anchor_scan_ready`), o topo tem altura > 0 e o timestamp do topo está a menos de `ANCHOR_LIVE_WINDOW_SECS` = 120 s do relógio;
+    - no instante em que fica ao vivo, o nó guarda a altura L1 corrente (`live_since_l1`). Ele só coloca em quarentena âncoras **mineradas depois disso** (`l1_height > live_since_l1`). Se o nó deixa de estar ao vivo, a marca é apagada e recalculada na volta;
+    - **por que não basta o timestamp (correção feita na implementação):** quem alimenta um nó em sincronização com uma cadeia forjada escolhe os timestamps dos blocos. Com blocos "recentes", o nó se acharia ao vivo e colocaria em quarentena justamente as âncoras que existem para recusar essa cadeia. Com `live_since_l1`, toda âncora que já existia quando o nó ficou ao vivo continua aplicada, mesmo se chegar atrasada (Esplora lento, chave nova varrida depois de uma recuperação);
+    - como é local, a quarentena **só pode relaxar uma recusa**; nunca faz um nó aceitar um bloco que não tenha o quorum do comitê vigente.
+  - **Risco residual (aceito):** um nó ao vivo e eclipsado pode receber, na janela sem âncora, blocos assinados por um quorum aposentado recentemente. Para isso, o atacante precisa ao mesmo tempo:
+    - do quorum aposentado nas últimas dezenas de blocos;
+    - de eclipsar o nó;
+    - de uma âncora forjada minerada depois de o nó ficar ao vivo.
+
+    O risco é da mesma ordem da janela sem âncora da R6 (§15.9). A R8 (âncoras com limiar) o reduz.
+  - **Por que é seguro:**
+    - as âncoras honestas nunca caem em quarentena, porque nunca estão acima do topo de um nó ao vivo;
+    - dois nós que discordem sobre a quarentena divergem no máximo em liveness (um nó atrasado, que o BFT tolera até f), nunca em safety, porque a âncora só recusa;
+    - um quorum aposentado não ganha nada, porque o bloco seguinte ao topo de um nó ao vivo continua exigindo o quorum atual.
+  - **O que continua afetado até a recuperação:**
+    - nós novos param na altura envenenada;
+    - os nós ao vivo, depois de passarem por ela, entram em `anchor_conflict` (a âncora contradiz um bloco que eles têm) e não servem sync a partir dali;
+    - provas de Peg-Out cuja âncora seguinte seja a envenenada ficam pendentes;
+    - um validador que estava desligado durante o ataque volta sem a marcação e trava na altura até a recuperação. Se mais de f ficarem assim ao mesmo tempo, a rede perde quorum: é o caso de borda que resta.
+  - A recuperação com `revoke_from_l1` (§16.5) apaga a âncora prematura para todos. A marcação deixa de importar e o `anchor_conflict` é limpo.
+- **REST:** `GET /anchoring` mostra o conjunto vigente, o script de recuperação vigente, as recuperações aplicadas, as âncoras em quarentena e o alerta. Métrica `qtreexo.l1.anchor.recoveries`. O espelho gRPC fica para depois (o REST cobre o operador e a CLI).
+- **Nenhuma mudança no bloco ou no cabeçalho L2.** A R7 não toca o consenso de blocos.
+
+### 16.7 Verificação externa (D29)
+
+- O `verify-peg-out-proof --esplora-url` lê no Bitcoin, nesta ordem:
+  1. o histórico do script de recuperação, a partir da gênese;
+  2. as épocas de chaves;
+  3. as âncoras de cada script que já foi autorizado, filtradas pela época de cada uma.
+
+  É o mesmo código do nó, compartilhado no domínio: uma função pura `KeyEpochs` mais o leitor paginado da R6a.
+- **A prova de Peg-Out não muda.** O `AnchorLink` da R6b continua igual, porque a cadeia de custódia está toda no Bitcoin e o verificador a reconstrói sozinho.
+- **`qtreexo checkpoints export --rpc-url … --every N [--at h…]`** gera o `checkpoints.json` (com `genesis_hash`). Só exporta alturas com âncora autorizada madura e recusa alturas em conflito. É a base do último recurso (§16.8) e foi adiado na §15.13.7.
+
+### 16.8 Último recurso: emenda de release (D27)
+
+Para quando o quorum de recuperação também se perdeu (menos de m chaves) ou foi roubado:
+
+- A release traz no `checkpoints.json` uma **emenda**:
+
+  ```json
+  "anchoring_amendment": { "from_l1_height": Y, "revoke_from_l1": X, "keys": [...], "recovery": {...} }
+  ```
+
+  Os nós a aplicam como se fosse uma recuperação sintética na altura Y. Como a emenda é confiada pela release, X não tem limite.
+- **Exige ao menos um checkpoint no arquivo.** Os checkpoints têm precedência sobre as âncoras, então também passam por cima de envenenamento feito pelo próprio quorum de recuperação roubado.
+- É um hard fork que **preserva o estado** (saldos, cofres, Peg-Outs). Nós que não atualizarem ficam parados no alerta de lacuna; não seguem nada errado.
+- A confiança final, nesse caso, é em quem publica a release. É o mesmo de qualquer atualização de software, e só entra depois de uma falha dupla (chaves quentes e frias).
+
+### 16.9 Ameaças e limites
+
+| Caso | Resultado |
+|---|---|
+| Uma chave quente vazada envenena alturas futuras | a **rede ao vivo continua** (quarentena, §16.6); `anchor_ahead_of_tip` avisa em ~1 h; nós novos e provas da faixa esperam a recuperação com `revoke_from_l1`, que resolve sozinha após 6 confirmações. Validadores que estavam desligados durante o ataque travam até lá |
+| Chaves quentes perdidas | recuperação sem revogação; o Bridge recebe a chave nova financiada pela própria transação |
+| Quorum aposentado forja cadeia e tenta trocar as chaves | não tem como: a troca é uma transação Bitcoin que exige o quorum de recuperação |
+| Comitê atual comprometido | não tem papel nas âncoras: não troca chaves nem destrava nada |
+| Menos de m chaves de recuperação roubadas | inofensivo; trocar o script de recuperação por uma recuperação com as chaves restantes |
+| Quorum de recuperação roubado sozinho | mesmo poder de uma chave quente vazada (envenenar e parar, trocar chaves) mais revogar até `max_revoke_l1_blocks`; não cria blocos nem moedas. Saída: emenda de release (§16.8) |
+| Quorum de recuperação perdido | trocas param; as chaves quentes atuais continuam ancorando. Saída: emenda de release |
+| Quorum de recuperação + quorum aposentado juntos | ataque de longo alcance limitado ao passado recente (`max_revoke_l1_blocks`). É o novo limite, que substitui o da §15.9 com chaves frias, com limiar e quase nunca usadas |
+
+### 16.10 Próximo passo: R8, âncoras com limiar (D32)
+
+A quarentena e a recuperação contêm o estrago de uma chave quente vazada, mas não o impedem: nós novos e provas ficam esperando a recuperação. A R8 fecha a causa: **uma chave sozinha deixa de conseguir ancorar.**
+
+- **Chave quente agregada MuSig2 (BIP-327)**, por exemplo 2 de 3, com cada parte em uma máquina e um custodiante diferentes. O Bridge coordena; os **assinantes remotos** guardam cada parte e assinam cada âncora.
+- **Sem mudança de consenso nem de verificador.** A chave agregada vira uma output key P2TR comum, e a R7 já guarda o conjunto como scripts P2TR. A R8 entra por uma transação de recuperação que nomeia a chave agregada como chave quente.
+- **O que a R8 precisa construir:**
+  - protocolo de assinatura entre Bridge e assinantes (MuSig2 em duas rodadas; nonces nunca reutilizados);
+  - autenticação mútua (mTLS ou chave de identidade) e allowlist;
+  - política de assinatura nos assinantes, que só assinam âncoras do formato `OP_RETURN` v2 desta rede, de altura L2 já finalizada e não acima do topo que eles mesmos conferem num nó próprio. Com isso, mesmo um Bridge comprometido não obtém uma âncora envenenada;
+  - tolerância a um assinante fora do ar (com 2 de 3, outros dois bastam);
+  - métricas e alertas de assinatura recusada.
+- **Resultado:** uma chave quente vazada vira um não-evento. Envenenar exige m vazamentos simultâneos, ou o Bridge e m−1 assinantes comprometidos que ainda burlem a política deles.
+- **Fora da R8:** MuSig2 para o próprio quorum de recuperação (`multi_a` com PSBT basta para uma cerimônia rara e offline).
+
+### 16.11 Alternativas analisadas para a emergência
+
+| Opção | Por que não |
+|---|---|
+| A. Troca só do comitê no consenso + checkpoint | precisa de bloco L2, que não sai com a rede parada; precisa de release de qualquer forma; e deixa no consenso uma troca hostil possível só com o comitê |
+| B. Só o comitê, com atraso | precisa de bloco L2; um nó novo não distingue a troca honesta de uma forjada por quorum aposentado |
+| C. Chave de recuperação aprovando um update no bloco L2 | a ideia certa no lugar errado: o update precisa de um bloco que não sai. Virou a C′ desta seção (transação no Bitcoin) |
+| D. Anúncio no Bitcoin, "o primeiro vence", com quorum do comitê | o quorum é ML-DSA e não dá para conferir no Bitcoin, então o update continua precisando de bloco L2; depende de uma suposição de tempo sobre rotações |
+| E. Só release (hard fork) | correta, mas cada vazamento viraria hard fork. Fica como último recurso (§16.8) |
+| Troca planejada por update no bloco L2 (desenho anterior desta seção) | um segundo caminho, mais fraco, para a mesma autoridade; mudava cabeçalho, bloco e prova (`key_chain` com cabeçalhos L2) e não funciona com a rede parada |
+
+### 16.12 Fases e testes (D30)
+
+| Fase | Conteúdo | Testes |
+|---|---|---|
+| R7a | `anchoring.recovery` na gênese (obrigatória com `keys`); script `multi_a`; parser `QRK1` e regras de validade; `KeyEpochs` (domínio, puro); poller da cadeia de recuperação; `AnchorRecord.signer`; índice recalculado por época com revogação; limpeza do `anchor_conflict` revogado; **quarentena de âncoras prematuras**; Bridge com várias chaves; `anchor_ahead_of_tip`; `GET /anchoring`; CLI `anchoring recover` | troca planejada: âncora da chave nova antes de `h_R` não conta, a da antiga depois não conta, nada conta em `h_R`; recuperação que não gasta o script vigente, de outra rede, com < 6 confirmações ou X fora do limite é ignorada; ordem L1 entre recuperações; **âncora futura envenenada: a rede ao vivo continua (quarentena), um nó novo para na altura, e a recuperação com revogação o destrava** (rede em processo com L1 estático); nó em sincronização não coloca em quarentena; a marcação sobrevive a reinício; `anchor_ahead_of_tip` dispara; mutação |
+| R7b | `verify-peg-out-proof --esplora-url` seguindo as épocas; `checkpoints export`; emenda de release | prova de burn posterior a uma troca verificada via Esplora simulado; âncora revogada não sustenta prova; export recusa altura em conflito; emenda sem checkpoint é recusada e com checkpoint destrava; mutação |
+| Testnet | `gen-keys.sh` cria 2 conjuntos quentes e 3 chaves de recuperação (2 de 3); o minerador financia o script de recuperação; `smoke-l1.sh --anchor-recovery`: (1) troca planejada A→B com o Bridge trocando sozinho; (2) simulação de vazamento: âncora envenenada com B numa altura futura; os 5 nós **continuam produzindo blocos** e alertam; o `late-node`, iniciado nessa hora, **para** na altura envenenada; recuperação B→C com `revoke_from_l1`; (3) o `late-node` destrava e sincroniza até o topo; (4) prova de Peg-Out posterior verificada via Esplora | job `testnet-l1` cobre a fase |
+
+Recomendação: duas rodadas, como na R6. A R7a fecha a falha operacional: a rede ao vivo não para, e a troca e o destravamento acontecem sem nova cadeia. A R7b fecha a verificação externa e o último recurso. Depois vem a R8 (§16.10).
+
+### 16.13 Implementação da R7a
+
+**Domínio (`src/domain/anchor_recovery.rs`, puro).**
+- `RecoveryParams` com validação, folha `multi_a` e spend info (chave interna NUMS).
+- `parse_recovery_tx`: payload `QRK1` de 14 B, saídas P2TR distintas e exatamente um payload.
+- `KeyEpochs::from_genesis(..).with_recoveries(..)`:
+  - as recuperações são ordenadas por (altura L1, txid);
+  - cada uma precisa gastar o script de recuperação vigente;
+  - a revogação vale se X = 0, ou se X ≤ `h_R` e `h_R` − X ≤ `max_revoke_l1_blocks`;
+  - a época antiga termina em `h_R` (ou em X) e a nova começa em `h_R` + 1.
+- `AnchorRecord.signer` é a chave de saída P2TR que a âncora gasta.
+- `AnchorIndex` guarda todas as âncoras brutas e escolhe as vencedoras só entre as autorizadas pela época. `set_epochs` recalcula tudo.
+- A quarentena é um conjunto de txids. `expected_enforced`, `latest_anchored_height` (o `anchored_height` do `/health`) e `first_anchor_from` (a âncora de uma prova de Peg-Out) ignoram as âncoras em quarentena.
+
+**Armazenamento.**
+- `anchors_v2`: chave `l1_txid || signer`.
+- `anchor_recoveries`: chave txid.
+- `anchor_quarantine`: chave txid. A marcação sobrevive a reinícios.
+
+**Esplora.**
+- O poller segue a cadeia de recuperação até um ponto fixo: cada recuperação madura pode apontar para um novo script, que também é varrido.
+- Ele varre o histórico de **toda chave já autorizada**. É a época que decide o que conta.
+- `signing_epochs` inclui as recuperações com 1 confirmação. O Bridge escolhe a chave de assinatura (`signing_keypair`) entre as configuradas.
+- `scan_authorized_anchors` devolve âncoras e recuperações. O `verify-peg-out-proof --esplora-url` monta o índice com as épocas, o que adianta parte da R7b.
+
+**Nó.**
+- `refresh_anchor_index` faz, em ordem: liveness (`live_since_l1`), merge das recuperações, quarentena e alerta.
+- Quando uma recuperação muda as épocas, o nó recalcula o índice, limpa o `anchor_conflict`, re-checa as alturas ancoradas ≤ topo e emite `NodeEvent::AnchorsRevised`.
+- Ao receber esse evento, o P2P tira da lista negra os peers banidos por conflito de âncora e pede de novo os blocos a partir de topo + 1.
+- Depois de aplicar um bloco, uma âncora em quarentena que o contradiga leva o nó ao estado de conflito. É um alerta, sem reverter nada.
+
+**Superfície.**
+- `GET /anchoring` e o `/health` (`anchor_ahead_of_tip`).
+- Métricas `qtreexo.l1.anchor.recoveries` e `qtreexo.l1.anchor.ahead_of_tip`.
+- Gênese: `genesis init --recovery-key ... --recovery-threshold m --max-revoke-l1-blocks N`. O arquivo grava o endereço da recuperação, que é conferido na leitura.
+- CLI:
+  - `qtreexo anchoring status`;
+  - `anchoring recover build | sign | finalize`: pacote JSON com a tx sem assinatura, o prevout e o quorum. O `build` confere no Esplora que o script gasto é o vigente. O `finalize` monta a witness `multi_a` com exatamente m assinaturas, na ordem inversa das chaves, com push vazio para quem não assina;
+  - `anchoring publish-raw`: exercício que simula uma chave vazada, só para redes de teste.
+
+**Testes.**
+- `tests/anchor_recovery_tests.rs` (rede em processo com L1 estático):
+  - âncora futura envenenada: a rede ao vivo continua, o nó novo para na altura e a recuperação com revogação o destrava;
+  - troca planejada nas bordas de `h_R`;
+  - recuperações inválidas são ignoradas;
+  - a quarentena sobrevive a reinício;
+  - âncora minerada antes de o nó ficar ao vivo continua aplicada mesmo se chegar atrasada;
+  - nó que não está ao vivo nunca coloca em quarentena: varredura inicial em andamento, ou topo mais antigo que a janela (`NodeConfig.anchor_live_window_secs`, configurável para o teste);
+  - o bloco envenenado, com quorum válido do falsificador, não faz o nó ao vivo retroceder para o histórico forjado.
+- `tests/anchor_tests.rs`: Esplora simulado seguindo a cadeia de recuperação, ignorando um `QRK1` que não gasta o script, e trocando a chave do Bridge com 1 confirmação.
+- Testes unitários do pacote de recuperação: limiar exato, ordem da witness e pacote adulterado.
+- `GET /anchoring` no teste REST.
+- Testnet: `smoke-l1.sh --anchor-recovery`, no job `testnet-l1`. O `bitcoind` aceitou as duas transações de recuperação 2-de-3, o que valida a witness `multi_a` contra o consenso.
+- Mutação: 23 de 23 mutantes mortos. Cobre épocas, revogação, índice, quarentena, liveness, retrocesso, poller e montagem da witness.
 
