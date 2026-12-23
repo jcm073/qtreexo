@@ -264,6 +264,7 @@ pub struct QtreexoMetrics {
     l1_anchor_signers_valid: Gauge<u64>,
     l1_anchor_signers_below_threshold: Gauge<u64>,
     signer_requests_total: Counter<u64>,
+    p2p_secure_handshakes_total: Counter<u64>,
     actor_command_duration_seconds: Histogram<f64>,
     zk_last_proven_block: Arc<AtomicU64>,
     zk_last_proven_epoch: Arc<AtomicU64>,
@@ -504,6 +505,10 @@ impl QtreexoMetrics {
             signer_requests_total: meter
                 .u64_counter("qtreexo.signer.requests")
                 .with_description("anchor-signer requests by result (signed|refused|unauthorized) and refusal reason")
+                .build(),
+            p2p_secure_handshakes_total: meter
+                .u64_counter("qtreexo.p2p.secure.handshakes")
+                .with_description("P2P TLS handshakes by transport (tcp|relay), key exchange group and result (ok|rejected|failed)")
                 .build(),
             actor_command_duration_seconds: meter
                 .f64_histogram("qtreexo.actor.command.duration")
@@ -832,6 +837,22 @@ impl QtreexoMetrics {
             &[
                 KeyValue::new("result", result),
                 KeyValue::new("reason", reason),
+            ],
+        );
+    }
+
+    pub fn record_p2p_secure_handshake(
+        &self,
+        transport: &'static str,
+        group: &'static str,
+        result: &'static str,
+    ) {
+        self.p2p_secure_handshakes_total.add(
+            1,
+            &[
+                KeyValue::new("transport", transport),
+                KeyValue::new("group", group),
+                KeyValue::new("result", result),
             ],
         );
     }

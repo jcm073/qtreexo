@@ -182,6 +182,34 @@ async fn node_reachable_through_relay_circuit_is_hole_punched_to_direct() {
             && b.connected_peer_count() == 2)
         .await
     );
+    // The end-to-end session inside the circuit and the direct links are all hybrid TLS
+    // (PROTOCOL.md §10): nothing was refused and nothing negotiated a classical group.
+    for reg in [&reg_relay, &reg_a, &reg_b] {
+        assert_eq!(handshakes(reg, None, "rejected"), 0.0);
+        assert_eq!(handshakes(reg, None, "failed"), 0.0);
+    }
+    assert!(
+        handshakes(&reg_a, Some("relay"), "ok") + handshakes(&reg_b, Some("relay"), "ok") >= 2.0
+    );
+    assert!(handshakes(&reg_relay, Some("tcp"), "ok") >= 2.0);
+}
+
+/// `qtreexo_p2p_secure_handshakes_total` by `result` (and `transport`, if given); every
+/// counted successful handshake must have negotiated X25519MLKEM768.
+fn handshakes(registry: &Registry, transport: Option<&str>, result: &str) -> f64 {
+    let prom = render_prometheus_metrics(registry).unwrap();
+    let transport = transport.map(|t| format!("transport=\"{t}\""));
+    let result = format!("result=\"{result}\"");
+    prom.lines()
+        .filter(|l| l.starts_with("qtreexo_p2p_secure_handshakes_total"))
+        .inspect(|l| {
+            if l.contains("result=\"ok\"") {
+                assert!(l.contains("group=\"X25519MLKEM768\""), "{l}");
+            }
+        })
+        .filter(|l| transport.as_ref().is_none_or(|t| l.contains(t)) && l.contains(&result))
+        .filter_map(|l| l.split_whitespace().last()?.parse::<f64>().ok())
+        .sum()
 }
 
 #[tokio::test]

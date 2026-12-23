@@ -2,6 +2,20 @@
 
 Mudanças relevantes por versão. O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e as versões seguem o [SemVer](https://semver.org/lang/pt-BR/). Antes da 1.0, cada versão *minor* pode quebrar formatos, protocolo e CLI.
 
+## [Unreleased]
+
+### Quebra de compatibilidade
+
+- **Transporte P2P só com TLS 1.3 híbrido.** O Noise saiu do TCP e do relay; nós 0.3.0 não conectam por TCP com nós novos. A rede deve subir inteira na versão nova.
+
+### Adicionado
+
+- **Transporte P2P pós-quântico** ([PROTOCOL.md §10](https://github.com/jcm073/qtreexo/blob/main/PROTOCOL.md)):
+  - TCP e Circuit Relay v2 com `libp2p-tls` e a troca de chaves `X25519MLKEM768` exigida (`PqTlsConfig`); sessões com troca clássica são derrubadas depois do handshake;
+  - QUIC com o híbrido preferido pelos dois lados, fixado por teste de regressão;
+  - métrica `qtreexo_p2p_secure_handshakes_total{transport,group,result}` e aviso no log a cada recusa;
+  - o nó não sobe a pilha P2P com `SSLKEYLOGFILE` definida.
+
 ## [0.3.0] - 2026-12-22
 
 Rotação do comitê BFT na cadeia, com a custódia e a ancoragem L1 que a sustentam (R0–R8). As regras estão especificadas no [PROTOCOL.md](https://github.com/jcm073/qtreexo/blob/main/PROTOCOL.md).

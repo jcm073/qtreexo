@@ -67,9 +67,9 @@ flowchart TD
     APM -- "HTTP Scrape (GET /metrics :9090)" --> BMET
     BActor <-- "HTTPS/HTTP Outbound 443/3002 (Peg-In QPI1 + Ancora m-de-n QTRX/QTRZ P2TR/P2MR)" --> BitcoinL1
     VActor1 -- "HTTPS/HTTP Outbound 443/3002 (topo L1, Peg-Ins, âncoras autorizadas e recuperações QRK1, R6/R7)" --> BitcoinL1
-    BP2P <-- "Gossipsub + Request-Response Sync + BFT (QUIC-v1 UDP / TCP Noise+Yamux)" --> VP2P1
-    BP2P <-- "Gossipsub + Request-Response Sync + BFT (QUIC-v1 UDP / TCP Noise+Yamux)" --> VP2P2
-    VP2P1 <-- "Gossipsub + Unicast Sync /qtreexo/<chain_id>/sync/1.0.0 (QUIC-v1 UDP / TCP Noise+Yamux)" --> VP2P2
+    BP2P <-- "Gossipsub + Request-Response Sync + BFT (QUIC-v1 UDP / TCP TLS 1.3 X25519MLKEM768 + Yamux)" --> VP2P1
+    BP2P <-- "Gossipsub + Request-Response Sync + BFT (QUIC-v1 UDP / TCP TLS 1.3 X25519MLKEM768 + Yamux)" --> VP2P2
+    VP2P1 <-- "Gossipsub + Unicast Sync /qtreexo/<chain_id>/sync/1.0.0 (QUIC-v1 UDP / TCP TLS 1.3 X25519MLKEM768 + Yamux)" --> VP2P2
 ```
 
 ---
@@ -80,7 +80,7 @@ Nenhuma porta fica fixa (hardcoded) de forma rígida: todas são configuráveis 
 
 | Serviço / Camada | Protocolo / Transporte | Porta Padrão / Configurável | Flag CLI | Finalidade |
 | :--- | :--- | :--- | :--- | :--- |
-| **P2P Swarm (`libp2p`)** | Dual-Stack: `QUIC-v1` (`UDP` + TLS 1.3, 1-RTT, sem HoL) + `TCP` (`nodelay=true` + `Noise` + `Yamux`) | **`9001/TCP`** (`--p2p-listen`) e **`9001/UDP`** (`--p2p-quic-listen`, `/udp/9001/quic-v1`) | `--p2p-listen` / `--p2p-quic-listen` / `--bootstrap-peer` / `--p2p-key` / `--p2p-trace-propagation` / `--chain-id` / `--p2p-allow-peer` / `--block-builder-client` / `--block-builder-peer` / `--block-builder-timeout-ms` / `--p2p-max-inbound` / `--p2p-sync-rate-limit` / `--kad` / `--p2p-external-addr` / `--p2p-allow-private-addrs` / `--p2p-relay-server` / `--p2p-relay` | Propagação Gossipsub (TX, `CompactBlock`, BFT `qtreexo/<chain_id>/bft/v1`) e sync unicast (`/qtreexo/<chain_id>/sync/1.0.0`, inclusive `BuildCandidate` do proposer *stateless* ao Bridge), descoberta Kademlia + AutoNAT, bootstraps `/dns4`/`/dnsaddr` e Circuit Relay v2 + DCUtR para nós atrás de NAT com isolamento de streams no QUIC e fallback automático para TCP |
+| **P2P Swarm (`libp2p`)** | Dual-Stack: `QUIC-v1` (`UDP` + TLS 1.3, 1-RTT, sem HoL) + `TCP` (`nodelay=true` + TLS 1.3 + `Yamux`), troca de chaves híbrida `X25519MLKEM768` (exigida no TCP e no relay, preferida no QUIC; [PROTOCOL.md §10](PROTOCOL.md)) | **`9001/TCP`** (`--p2p-listen`) e **`9001/UDP`** (`--p2p-quic-listen`, `/udp/9001/quic-v1`) | `--p2p-listen` / `--p2p-quic-listen` / `--bootstrap-peer` / `--p2p-key` / `--p2p-trace-propagation` / `--chain-id` / `--p2p-allow-peer` / `--block-builder-client` / `--block-builder-peer` / `--block-builder-timeout-ms` / `--p2p-max-inbound` / `--p2p-sync-rate-limit` / `--kad` / `--p2p-external-addr` / `--p2p-allow-private-addrs` / `--p2p-relay-server` / `--p2p-relay` | Propagação Gossipsub (TX, `CompactBlock`, BFT `qtreexo/<chain_id>/bft/v1`) e sync unicast (`/qtreexo/<chain_id>/sync/1.0.0`, inclusive `BuildCandidate` do proposer *stateless* ao Bridge), descoberta Kademlia + AutoNAT, bootstraps `/dns4`/`/dnsaddr` e Circuit Relay v2 + DCUtR para nós atrás de NAT com isolamento de streams no QUIC e fallback automático para TCP |
 | **Descoberta LAN (`mDNS`)** | `UDP` Multicast (`224.0.0.251` / `ff02::fb`) | **`5353/UDP`** (padrão `libp2p::mdns`) | **Desligada por padrão**; `--mdns` (env `QTREEXO_MDNS`) | Descoberta zero-config de peers na mesma rede local (RFC 6762 puro, com telemetria/contadores apenas locais). Não atravessa roteadores: em WAN use `--bootstrap-peer` |
 | **API HTTP/JSON (`axum`)** | `TCP` / `HTTP/1.1` + `JSON` | Desativada por padrão; recomendado **`8080`** (Bridge), **`8081`+** (Validators) | `--rpc-listen` / `--zk-prover` / `--zk-epoch-blocks` | Consulta de estado (`/health`, `/blocks/{height}`, `/blocks/{height}/zk-proof`, `/zk/accumulator/{height}`, `/zk/epochs/{start}/{end}/proof`, `/address/{pk}/balance`, `/mempool`), envio de txs (`/tx`, `/kem/pubkey`, `/tx/sealed`) e L1 (`/l1/pegouts`, `/l1/pegouts/{txid}/{vout}/proof`, `/l1/anchors`, `POST /l1/anchor`) regras de ancoragem (`/anchoring`: output keys e políticas de assinantes vigentes, recuperações, quarentena e emendas, R7/R8; `POST /anchoring/check` para o `anchor-signer` do operador, R8b), comitê (`/committee`, `POST /committee/updates`) e cofres (`/vaults`, `POST /vaults/updates`) |
 | **API gRPC (`tonic` + `protox`)** | `TCP` / `HTTP/2` + Protobuf + `zstd` | Desativada por padrão; recomendado **`50051`** | `--grpc-listen` / `--api-token` / `--api-rate-limit-rps` / `--api-rate-limit-burst` | Interface binária (`qtreexo.v1.QtreexoNode`, 20 RPCs incluindo `GetBlockZkProof`, `VerifyBlockZkProof`, `GetEpochZkProof`, `VerifyEpochZkProof` e `GetAnchoring`), **`grpc.health.v1.Health`** (isentada de token para K8s), **Reflection v1/v1alpha** e `ApiGuard` |
@@ -105,7 +105,7 @@ Definidos em [src/adapters/p2p_network.rs](src/adapters/p2p_network.rs). `<chain
 > Quando `--p2p-trace-propagation` está habilitado (*opt-in*, `default = false`), mensagens P2P (TCP e QUIC-v1) via Gossipsub (`WireMessage::Traced`) e unicast (`/qtreexo/<chain_id>/sync/1.0.0`, `SyncRequest::Traced`) carregam um cabeçalho binário fixo de **25 bytes** (`WireTraceContext`). Nós com a flag desabilitada removem com segurança apenas 1 camada de `Traced` em redes mistas, descartam o `trace_id` remoto e **rejeitam envelopes aninhados** (`Traced(Traced(..))`). O tráfego multicast **UDP `5353` (mDNS)** nunca recebe extensão binária — eventos `Discovered`/`Expired` são apenas medidos localmente em `QtreexoMetrics` e `tracing`.
 
 > **Sigilo Pós-Quântico na Camada de Aplicação:**
-> O transporte `libp2p-noise` (TCP) usa X25519 e o `libp2p-tls` (QUIC-v1) utiliza backend clássico `ring`; portanto, cargas sensíveis continuam protegidas contra ataques *harvest-now, decrypt-later* via `WireMessage::Sealed(PqSealedEnvelope)` (no P2P), `POST /tx/sealed` (no REST) e `SubmitSealedTransaction` (no gRPC) com **ML-KEM-768 (FIPS 203) + BLAKE3-KDF (256 bits) + ChaCha20-Poly1305 (RFC 8439)**.
+> Todo o transporte P2P (TCP, relay e QUIC-v1) usa TLS 1.3 com troca de chaves híbrida `X25519MLKEM768` (aws-lc-rs), sem Noise nem alternativa clássica ([PROTOCOL.md §10](PROTOCOL.md)). Isso protege cada salto contra *harvest-now, decrypt-later*; o conteúdo das transações também vai protegido de ponta a ponta até o Bridge via `WireMessage::Sealed(PqSealedEnvelope)` (no P2P), `POST /tx/sealed` (no REST) e `SubmitSealedTransaction` (no gRPC) com **ML-KEM-768 (FIPS 203) + BLAKE3-KDF (256 bits) + ChaCha20-Poly1305 (RFC 8439)**.
 
 ---
 
@@ -181,7 +181,7 @@ sequenceDiagram
 
 | Direção | Porta | Protocolo | Origem / Destino | Observação |
 | :--- | :---: | :---: | :--- | :--- |
-| **Inbound / Outbound** | `9001` (ou porta `--p2p-listen`) | TCP | Outros nós da rede (`Bridge` / `Validators`) | Comunicação `libp2p` (`Noise` + `Yamux`, fallback automático e `nodelay`) |
+| **Inbound / Outbound** | `9001` (ou porta `--p2p-listen`) | TCP | Outros nós da rede (`Bridge` / `Validators`) | Comunicação `libp2p` (TLS 1.3 `X25519MLKEM768` + `Yamux`, `nodelay`) |
 | **Inbound / Outbound** | `9001` (ou porta `--p2p-quic-listen`) | UDP (`quic-v1`) | Outros nós da rede (`Bridge` / `Validators`) | Transporte QUIC-v1 preferencial para BFT/sync sem HoL blocking; em Linux ajustar `sysctl`: `net.core.rmem_max=2500000` e `wmem_max=2500000` |
 | **LAN apenas** | `5353` | UDP | Rede local (multicast) | Opcional; em nuvem/WAN use `--bootstrap-peer` |
 | **Inbound (restrito)** | `8080` (ou porta `--rpc-listen`) | TCP | Clientes autorizados / Reverse Proxy TLS | Recomenda-se `127.0.0.1:8080` atrás de Caddy/Nginx com TLS + HTTP/3 (`443/UDP`) na borda |

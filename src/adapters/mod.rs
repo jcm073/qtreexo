@@ -18,6 +18,7 @@ pub mod peer_identity;
 pub mod plonky3_epoch_air;
 pub mod plonky3_prover;
 pub mod poseidon2_accumulator;
+pub mod pq_tls;
 pub mod redb_store;
 pub mod rest_api;
 pub mod threshold_spend;

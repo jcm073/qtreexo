@@ -1341,3 +1341,58 @@ async fn bootstrap_peer_is_redialed_until_it_comes_online() {
     node_a.shutdown().await;
     node_b.shutdown().await;
 }
+
+/// Writes one multistream-select message (unsigned-varint length, then the line).
+async fn mss_send(socket: &mut tokio::net::TcpStream, line: &str) {
+    use tokio::io::AsyncWriteExt;
+    let msg = format!("{line}\n");
+    assert!(msg.len() < 128, "single-byte varint");
+    socket.write_all(&[msg.len() as u8]).await.unwrap();
+    socket.write_all(msg.as_bytes()).await.unwrap();
+}
+
+async fn mss_recv(socket: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let len = socket.read_u8().await.unwrap() as usize;
+    let mut buf = vec![0u8; len];
+    socket.read_exact(&mut buf).await.unwrap();
+    String::from_utf8(buf).unwrap().trim_end().to_string()
+}
+
+/// PROTOCOL.md §10: TCP offers only `/tls/1.0.0`. A Noise-only peer (a 0.3.0 node, or an
+/// attacker stripping TLS from the negotiation) gets `na`: there is no classical protocol to
+/// fall back to.
+#[tokio::test]
+async fn tcp_offers_only_tls_and_refuses_noise() {
+    let db = TempDb::new("tls_only");
+    let node = spawn_node_actor(NodeConfig::validator(&db.path)).unwrap();
+    let mut p2p = spawn_p2p(
+        P2pConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            ..P2pConfig::default()
+        },
+        node,
+    )
+    .unwrap();
+    let addr = tokio::time::timeout(Duration::from_secs(5), p2p.wait_for_listen_addr())
+        .await
+        .unwrap()
+        .unwrap();
+    let port = addr
+        .iter()
+        .find_map(|p| match p {
+            libp2p::multiaddr::Protocol::Tcp(port) => Some(port),
+            _ => None,
+        })
+        .unwrap();
+
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    mss_send(&mut socket, "/multistream/1.0.0").await;
+    assert_eq!(mss_recv(&mut socket).await, "/multistream/1.0.0");
+    mss_send(&mut socket, "/noise").await;
+    assert_eq!(mss_recv(&mut socket).await, "na");
+    mss_send(&mut socket, "/tls/1.0.0").await;
+    assert_eq!(mss_recv(&mut socket).await, "/tls/1.0.0");
+}

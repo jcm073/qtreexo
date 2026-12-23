@@ -5,7 +5,8 @@ Especificação das regras de consenso e de custódia que **valem hoje** no Qtre
 - cofres de Peg-In registrados na cadeia;
 - âncoras L1 que ordenam o histórico;
 - assinantes de âncora com limiar;
-- recuperação das chaves de âncora pelo Bitcoin.
+- recuperação das chaves de âncora pelo Bitcoin;
+- segurança pós-quântica do transporte P2P.
 
 As decisões D1–D40 (§8) são citadas no código. A estrutura do código está em [ARCHITECTURE.md](ARCHITECTURE.md), e os comandos de operação no [README](README.md) (§4.1–§4.6). O histórico das fases R0–R8, com os desenhos originais, as alternativas descartadas e os relatórios de mutação, está no git: o desenho vivia em `COMMITTEE_ROTATION.md`, removido depois da R8.
 
@@ -557,3 +558,28 @@ Itens conscientemente deixados para depois, acompanhados no [ROADMAP](ROADMAP.MD
 - **Assinatura do `checkpoints.json` da release** (hoje a confiança é a mesma do binário).
 - **Poda dos votos de blocos antigos já ancorados:** o custo dos votos cresce linearmente com o quorum (~0,86 GB/dia com N = 4 a 1 bloco/s).
 - **Seleção de validadores por stake ou eleição:** a entrada continua permissionada e decidida pelo próprio comitê.
+
+## 10. Transporte P2P pós-quântico
+
+Toda conexão P2P tem confidencialidade híbrida **X25519 + ML-KEM-768** (TLS 1.3, grupo `X25519MLKEM768`, aws-lc-rs). A ameaça coberta é *harvest-now, decrypt-later*: tráfego gravado hoje (votos BFT, sync, `BuildCandidate`, origem das transações) não pode ser decifrado depois por um computador quântico.
+
+| Caminho | Segurança | Grupo |
+|---|---|---|
+| TCP | `libp2p-tls` (`/tls/1.0.0`) com `PqTlsConfig` | **exigido** |
+| Circuit Relay v2 (sessão fim a fim dentro do circuito) | idem | **exigido** |
+| QUIC-v1 | `libp2p-tls` dentro do `libp2p-quic` | preferido pelos dois lados |
+
+- **T1 — Só TLS, sem Noise.** A escolha do protocolo de segurança é feita pelo `multistream-select`, que não é autenticado. Com uma alternativa clássica oferecida, um intermediário ativo apagaria a oferta TLS e gravaria uma sessão X25519. O binário não contém Noise: um par que só fala Noise recebe `na`.
+- **T2 — Grupo exigido no TCP e no relay.** O `PqTlsConfig` (`src/adapters/pq_tls.rs`) envolve o `libp2p_tls::Config` e, depois do handshake e antes de qualquer byte de aplicação, derruba a sessão cujo grupo negociado não seja `X25519MLKEM768`. A verificação do certificado continua a do `libp2p-tls`.
+  - **QUIC:** o `libp2p-quic` não expõe gancho para conferir o grupo. Os dois lados oferecem o híbrido primeiro e o servidor o escolhe mesmo quando o cliente o põe depois; rebaixar exigiria forjar em tempo real a assinatura Ed25519 do handshake, que cobre o transcript. Um teste fixa o híbrido em primeiro lugar nas configurações que o QUIC usa, para que uma atualização de dependência não o tire em silêncio.
+- **T3 — Observabilidade.** `qtreexo_p2p_secure_handshakes_total{transport="tcp|relay", group, result="ok|rejected|failed"}` e `warn!` com o `PeerId` a cada recusa por troca clássica (nó desatualizado ou tentativa de rebaixamento).
+- **T4 — `SSLKEYLOGFILE` recusado.** O `libp2p-tls` instala o `KeyLogFile` do rustls em todas as sessões, QUIC incluído. Com a variável definida, o nó não sobe a pilha P2P, porque os segredos de todas as sessões iriam para um arquivo em texto puro.
+- **T5 — Grupo `X25519MLKEM768`.** É o híbrido padronizado pela IETF e implantado em escala, nível 3 do NIST, e casa com o ML-KEM-768 do envelope selado.
+
+**Custo:** cerca de 2,3 KB a mais por handshake; TLS 1.3 com 1 RTT, contra 1,5 RTT do Noise XX.
+
+**Limites:**
+- **Autenticação clássica.** O certificado libp2p e o `PeerId` são Ed25519, e a libp2p não tem identidade ML-DSA. Um adversário quântico futuro e **ativo** poderia se passar por um par em tempo real. Ele espionaria e atrapalharia a conectividade, mas não forjaria consenso: votos BFT, atualizações do comitê e transações L2 são assinados com ML-DSA-65. As âncoras e os cofres na L1 usam Schnorr por imposição do Bitcoin, um limite que não depende do transporte. A assinatura gossipsub (Ed25519) serve ao roteamento e à pontuação de pares, não à validade das mensagens.
+- O `PqSealedEnvelope` continua necessário: ele protege o conteúdo da transação **de ponta a ponta até o Bridge**, e o transporte protege cada salto.
+- As APIs HTTP/gRPC terminam TLS no proxy de borda, que deve oferecer `X25519MLKEM768`.
+

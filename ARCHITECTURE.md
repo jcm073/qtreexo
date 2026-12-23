@@ -64,7 +64,8 @@ Este documento descreve a arquitetura interna do **Qtreexo**: as camadas do cód
     │   ├── peer_identity.rs    # Verificação da metade libp2p das provas de posse do comitê
     │   ├── node_actor.rs       # NodeActor em thread dedicada + NodeHandle (Clone + Send + Sync)
     │   ├── bft_driver.rs       # Driver assíncrono BFT (rodadas temporizadas, view-change exponencial, sync catch-up)
-    │   ├── p2p_network.rs      # libp2p (Gossipsub + sync/BuildCandidate unicast /qtreexo/<chain_id>/sync/1.0.0 + identify + Kademlia + AutoNAT + Relay/DCUtR + limites + PeerId persistente + CompactBlock + zstd)
+    │   ├── pq_tls.rs           # TLS 1.3 P2P que só aceita a troca híbrida X25519MLKEM768 (TCP e relay) + recusa de SSLKEYLOGFILE
+    │   ├── p2p_network.rs      # libp2p (TLS X25519MLKEM768 + Gossipsub + sync/BuildCandidate unicast /qtreexo/<chain_id>/sync/1.0.0 + identify + Kademlia + AutoNAT + Relay/DCUtR + limites + PeerId persistente + CompactBlock + zstd)
     │   ├── rest_api.rs         # Servidor HTTP/JSON Axum (+ GET /metrics, W3C traceparent, ApiGuard)
     │   ├── grpc_api.rs         # Servidor HTTP/2 gRPC (tonic + zstd + health + reflection + ApiGuard)
     │   ├── observability.rs    # Telemetria OpenTelemetry (OTLP/gRPC Zstd + Prometheus + tracing)

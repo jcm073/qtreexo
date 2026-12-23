@@ -3,6 +3,7 @@ use crate::adapters::node_actor::{
     CompactBlockOutcome, NodeError, NodeEvent, NodeHandle, NodeMode,
 };
 use crate::adapters::observability::{QtreexoMetrics, WireTraceContext};
+use crate::adapters::pq_tls::PqTlsConfig;
 use crate::domain::bft::BftMessage;
 use crate::domain::crypto::{Hash256, PqKem, PqKemSecretKey, PqSealedEnvelope, hash};
 use crate::domain::error::DomainError;
@@ -18,7 +19,7 @@ use libp2p::{
     futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt},
     gossipsub, identify, identity, kad, mdns,
     multiaddr::Protocol,
-    noise, relay,
+    relay,
     request_response::{self, OutboundRequestId, ProtocolSupport},
     swarm::{ConnectionId, DialError, ListenError, SwarmEvent, behaviour::toggle::Toggle},
     tcp, yamux,
@@ -1192,8 +1193,14 @@ fn build_swarm_with_metrics(
     metrics: Arc<QtreexoMetrics>,
     config: &P2pConfig,
 ) -> Result<Swarm<BlockchainBehaviour>, NetworkError> {
+    crate::adapters::pq_tls::check_no_tls_key_log(std::env::var_os(
+        crate::adapters::pq_tls::TLS_KEY_LOG_ENV,
+    ))
+    .map_err(NetworkError::Libp2p)?;
     let chain_id = config.chain_id;
     let enable_mdns = config.enable_mdns;
+    let tcp_tls_metrics = metrics.clone();
+    let relay_tls_metrics = metrics.clone();
     let builder = match keypair {
         Some(kp) => SwarmBuilder::with_existing_identity(kp),
         None => SwarmBuilder::with_new_identity(),
@@ -1203,7 +1210,9 @@ fn build_swarm_with_metrics(
         .with_tokio()
         .with_tcp(
             tcp::Config::default().nodelay(true),
-            noise::Config::new,
+            // TLS 1.3 only, hybrid X25519MLKEM768 required (PROTOCOL.md §10): no Noise, so
+            // there is no classical protocol to downgrade to.
+            move |key: &identity::Keypair| PqTlsConfig::new(key, tcp_tls_metrics, "tcp"),
             yamux::Config::default,
         )
         .map_err(|e| NetworkError::Libp2p(format!("{e:?}")))?
@@ -1216,7 +1225,10 @@ fn build_swarm_with_metrics(
         // operators rotate bootstrap nodes without touching node configs).
         .with_dns()
         .map_err(|e| NetworkError::Libp2p(format!("DNS resolver config: {e}")))?
-        .with_relay_client(noise::Config::new, yamux::Config::default)
+        .with_relay_client(
+            move |key: &identity::Keypair| PqTlsConfig::new(key, relay_tls_metrics, "relay"),
+            yamux::Config::default,
+        )
         .map_err(|e| NetworkError::Libp2p(format!("relay client transport: {e}")))?
         .with_behaviour(|key, relay_client| {
             let message_id_fn = |message: &gossipsub::Message| {
