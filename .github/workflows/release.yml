@@ -229,7 +229,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DIGEST: ${{ steps.index.outputs.digest }}
         run: |
-          cat > /tmp/notes.md <<EOF
+          # The CHANGELOG section of this version (if any) leads the notes. This job has no
+          # checkout, so the file is read from the tag through the API.
+          : > /tmp/notes.md
+          if gh api -H "Accept: application/vnd.github.raw" \
+              "repos/${GITHUB_REPOSITORY}/contents/CHANGELOG.md?ref=${GITHUB_REF_NAME}" > /tmp/CHANGELOG.md; then
+            awk -v v="## [${VERSION}]" 'index($0, v) == 1 {on=1; next} on && /^## \[/ {exit} on' \
+              /tmp/CHANGELOG.md > /tmp/notes.md
+          fi
+          cat >> /tmp/notes.md <<EOF
           ## Container image
 
           \`\`\`bash

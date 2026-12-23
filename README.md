@@ -447,12 +447,12 @@ Cada release publica `ghcr.io/jcm073/qtreexo:<versão>` para `linux/amd64` e `li
 A versão é única: `Cargo.toml` = `qtreexo --version` = tag `vX.Y.Z` = tag da imagem, e o workflow falha se a tag não bater com o `Cargo.toml`. Prereleases (`vX.Y.Z-rc.1`) não movem `latest` nem `X.Y`.
 
 ```bash
-docker pull ghcr.io/jcm073/qtreexo:0.2.0
-cosign verify ghcr.io/jcm073/qtreexo:0.2.0 \
+docker pull ghcr.io/jcm073/qtreexo:0.3.0
+cosign verify ghcr.io/jcm073/qtreexo:0.3.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity https://github.com/jcm073/qtreexo/.github/workflows/release.yml@refs/tags/v0.2.0
-docker buildx imagetools inspect ghcr.io/jcm073/qtreexo:0.2.0 --format '{{ json .SBOM }}'        # SBOM
-docker buildx imagetools inspect ghcr.io/jcm073/qtreexo:0.2.0 --format '{{ json .Provenance }}'  # proveniência
+  --certificate-identity https://github.com/jcm073/qtreexo/.github/workflows/release.yml@refs/tags/v0.3.0
+docker buildx imagetools inspect ghcr.io/jcm073/qtreexo:0.3.0 --format '{{ json .SBOM }}'        # SBOM
+docker buildx imagetools inspect ghcr.io/jcm073/qtreexo:0.3.0 --format '{{ json .Provenance }}'  # proveniência
 ```
 
 Para publicar uma versão:
@@ -558,4 +558,4 @@ No CI, a cada push:
 
 Veja as [seções 6 e 6.1](#6-testnet-multi-nó-com-docker-1-bridge--4-validadores-bft).
 
-Para acompanhar o progresso completo, arquitetura, topologia, arquitetura ZK-STARK e licença, consulte [ROADMAP.MD](ROADMAP.MD), [ARCHITECTURE.md](ARCHITECTURE.md), [PROTOCOL.md](PROTOCOL.md) (regras de comitê, cofres e ancoragem), [TOPOLOGY.md](TOPOLOGY.md), [ZK_STARK_GUIDE.md](ZK_STARK_GUIDE.md) e [license.md](license.md).
+Para acompanhar o progresso completo, arquitetura, topologia, arquitetura ZK-STARK e licença, consulte [ROADMAP.MD](ROADMAP.MD), [ARCHITECTURE.md](ARCHITECTURE.md), [PROTOCOL.md](PROTOCOL.md) (regras de comitê, cofres e ancoragem), [TOPOLOGY.md](TOPOLOGY.md), [ZK_STARK_GUIDE.md](ZK_STARK_GUIDE.md), [CHANGELOG.md](CHANGELOG.md) e [license.md](license.md).
