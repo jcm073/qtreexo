@@ -447,12 +447,12 @@ Cada release publica `ghcr.io/jcm073/qtreexo:<versão>` para `linux/amd64` e `li
 A versão é única: `Cargo.toml` = `qtreexo --version` = tag `vX.Y.Z` = tag da imagem, e o workflow falha se a tag não bater com o `Cargo.toml`. Prereleases (`vX.Y.Z-rc.1`) não movem `latest` nem `X.Y`.
 
 ```bash
-docker pull ghcr.io/jcm073/qtreexo:0.3.0
-cosign verify ghcr.io/jcm073/qtreexo:0.3.0 \
+docker pull ghcr.io/jcm073/qtreexo:0.4.0
+cosign verify ghcr.io/jcm073/qtreexo:0.4.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity https://github.com/jcm073/qtreexo/.github/workflows/release.yml@refs/tags/v0.3.0
-docker buildx imagetools inspect ghcr.io/jcm073/qtreexo:0.3.0 --format '{{ json .SBOM }}'        # SBOM
-docker buildx imagetools inspect ghcr.io/jcm073/qtreexo:0.3.0 --format '{{ json .Provenance }}'  # proveniência
+  --certificate-identity https://github.com/jcm073/qtreexo/.github/workflows/release.yml@refs/tags/v0.4.0
+docker buildx imagetools inspect ghcr.io/jcm073/qtreexo:0.4.0 --format '{{ json .SBOM }}'        # SBOM
+docker buildx imagetools inspect ghcr.io/jcm073/qtreexo:0.4.0 --format '{{ json .Provenance }}'  # proveniência
 ```
 
 Para publicar uma versão:

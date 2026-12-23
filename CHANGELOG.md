@@ -2,7 +2,9 @@
 
 Mudanças relevantes por versão. O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e as versões seguem o [SemVer](https://semver.org/lang/pt-BR/). Antes da 1.0, cada versão *minor* pode quebrar formatos, protocolo e CLI.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-23
+
+Transporte P2P pós-quântico e destravamento de validadores durante um envenenamento de âncoras.
 
 ### Quebra de compatibilidade
 
