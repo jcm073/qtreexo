@@ -117,8 +117,10 @@ echo "bridge:      peer_id=$bridge_peer_id"
 # The Peg-In vault is a descriptor (internal key + Forced Exit recovery key); a second one
 # is generated for `smoke-l1.sh --vault-rotate` (on-chain vault replacement).
 json_field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" <<<"$2"; }
-# R8: the genesis anchor signers A are a 2-of-3 policy (A1, A2, A3, multi_a script path); the
-# Bridge holds all three and draws two per anchor. One key alone cannot anchor.
+# R8: the genesis anchor signers A are a 2-of-3 policy (A1, A2, A3, multi_a script path). Each
+# key lives in its own remote `anchor-signer` container next to a different validator (R8b);
+# the Bridge holds none of them and draws two of the valid signatures per anchor. One key
+# alone cannot anchor.
 anchor="$(run l1-keygen --btc-network regtest)"
 signer2="$(run l1-keygen --btc-network regtest)"
 signer3="$(run l1-keygen --btc-network regtest)"
@@ -197,6 +199,10 @@ policy_address "1:$(x "$anchor4")" anchor4_address
   echo "L1_VAULT2_INTERNAL_XONLY=$(json_field x_only_pubkey_hex "$v2i")"
   echo "L1_VAULT2_RECOVERY_SK=$(json_field secret_key_hex "$v2r")"
   echo "L1_VAULT2_RECOVERY_XONLY=$(json_field x_only_pubkey_hex "$v2r")"
+  # R8b: Bearer tokens the Bridge presents to the remote anchor signers (one per signer).
+  echo "L1_SIGNER_TOKEN_0=$(rand_hex 24)"
+  echo "L1_SIGNER_TOKEN_1=$(rand_hex 24)"
+  echo "L1_SIGNER_TOKEN_2=$(rand_hex 24)"
 } >> "$ENV_FILE.tmp"
 echo "l1 anchor signers: $signers_address (2-of-3)"
 
@@ -244,5 +250,5 @@ mv "$ENV_FILE.tmp" "$ENV_FILE"
 # Release files (`checkpoints.json`) written by `smoke-l1.sh --anchor-amendment`.
 rm -rf "$HERE/release"
 mkdir -p "$HERE/release"
-mkdir -p "$HERE/data"/{bridge,validator-0,validator-1,validator-2,validator-3,validator-4,late-node,bitcoind,esplora}
+mkdir -p "$HERE/data"/{bridge,validator-0,validator-1,validator-2,validator-3,validator-4,late-node,bitcoind,esplora,anchor-signer-0,anchor-signer-1,anchor-signer-2}
 echo "wrote $ENV_FILE, $KEYS/genesis{,-l1}.json and $KEYS/validator-{0..$((VALIDATORS + SPARES - 1))}.key"

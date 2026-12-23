@@ -5,8 +5,12 @@ use bitcoin::hashes::Hash;
 use blockchain::adapters::anchor_recovery_tx::{
     RecoveryPackage, RecoveryPlan, build_recovery_package,
 };
+use blockchain::adapters::anchor_signer::{
+    AnchorSignRequest, AnchorSigner, RemoteSigner, SignerOutcome,
+};
 use blockchain::adapters::bitcoin_taproot::{
-    BitcoinNetwork, L1FundingUtxo, L1OutputMode, TaprootKeypair, sign_anchor_tx,
+    BitcoinNetwork, L1FundingUtxo, L1OutputMode, TaprootKeypair, build_unsigned_anchor_tx,
+    sign_anchor_tx,
 };
 use blockchain::adapters::checkpoint_file::load_checkpoints_file;
 use blockchain::adapters::genesis_file::load_genesis_file;
@@ -76,6 +80,28 @@ pub enum AnchoringCommand {
         /// Block hash (hex) the anchor commits to
         #[arg(long)]
         l2_block_hash: String,
+    },
+    /// Drill: act as a compromised Bridge and ask the remote anchor signers (R8b) to sign an
+    /// anchor whose commitment is random, spending a made-up output of the policy. Every
+    /// signer must refuse it after asking its own node; the command fails if any signs or if
+    /// none answers.
+    /// Nothing is broadcast. Pass `--chain-id` for a non-default chain
+    SignerDrill {
+        /// Anchor signer URL (repeatable or comma-separated)
+        #[arg(long, value_delimiter = ',', required = true)]
+        signer: Vec<String>,
+        /// Bearer token: one shared by all signers or one per `--signer`, in order
+        #[arg(long, value_delimiter = ',')]
+        signer_token: Vec<String>,
+        /// Signer policy `<threshold>:<x-only>,...` the drill anchor spends
+        #[arg(long)]
+        policy: SignerPolicy,
+        /// L2 height of the drill anchor (a height above the tip is refused as
+        /// `height_above_tip`; one at or below it as `block_hash_mismatch`)
+        #[arg(long)]
+        l2_height: u64,
+        #[arg(long, default_value_t = 10_000)]
+        timeout_ms: u64,
     },
 }
 
@@ -227,7 +253,7 @@ fn write_package(pkg: &RecoveryPackage, out: Option<&PathBuf>) -> CliResult<()> 
     Ok(())
 }
 
-pub fn run_anchoring_command(cmd: AnchoringCommand) -> CliResult<()> {
+pub fn run_anchoring_command(cmd: AnchoringCommand, chain_id: u32) -> CliResult<()> {
     match cmd {
         AnchoringCommand::Status { rpc } => {
             let url = format!("{}/anchoring", rpc.rpc_url.trim_end_matches('/'));
@@ -334,6 +360,116 @@ pub fn run_anchoring_command(cmd: AnchoringCommand) -> CliResult<()> {
             };
             println!("{}", serde_json::to_string_pretty(&record)?);
         }
+        AnchoringCommand::SignerDrill {
+            signer,
+            signer_token,
+            policy,
+            l2_height,
+            timeout_ms,
+        } => signer_drill(
+            chain_id,
+            &signer,
+            &signer_token,
+            &policy,
+            l2_height,
+            std::time::Duration::from_millis(timeout_ms),
+        )?,
+    }
+    Ok(())
+}
+
+fn random32() -> CliResult<[u8; 32]> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).map_err(|e| format!("rng: {e}"))?;
+    Ok(b)
+}
+
+/// A poisoned anchor request sent to every signer at once; prints one line per signer
+/// (`<url>: signed|refused: <reason>|failed: <detail>`) and fails if any signed.
+fn signer_drill(
+    chain_id: u32,
+    urls: &[String],
+    tokens: &[String],
+    policy: &SignerPolicy,
+    l2_height: u64,
+    timeout: std::time::Duration,
+) -> CliResult<()> {
+    let tokens: Vec<Option<String>> = match tokens.len() {
+        0 => vec![None; urls.len()],
+        1 => vec![Some(tokens[0].clone()); urls.len()],
+        n if n == urls.len() => tokens.iter().cloned().map(Some).collect(),
+        n => {
+            return Err(format!(
+                "--signer-token: {n} tokens for {} signers (pass one shared token or one per signer)",
+                urls.len()
+            )
+            .into());
+        }
+    };
+    let signers = urls
+        .iter()
+        .zip(tokens)
+        .map(|(u, t)| RemoteSigner::new(u, t))
+        .collect::<Result<Vec<_>, _>>()?;
+    let script = policy.script_pubkey()?;
+    let funding = L1FundingUtxo {
+        txid: bitcoin::Txid::from_byte_array(random32()?),
+        vout: 0,
+        value_sats: 10_000,
+        script_pubkey: script.clone(),
+    };
+    let commitment = L2AnchorCommitment {
+        chain_id,
+        l2_height,
+        l2_block_hash: random32()?,
+        utreexo_root_hash: random32()?,
+        pegout_merkle_root: random32()?,
+        zk_anchor: None,
+    };
+    let (tx, _) = build_unsigned_anchor_tx(
+        L1OutputMode::TaprootP2tr,
+        &funding,
+        &commitment,
+        1_000,
+        script,
+    )?;
+    let req = AnchorSignRequest::new(&tx, &[funding.to_prevout()], policy, &commitment, &[])?;
+    let outcomes: Vec<SignerOutcome> = std::thread::scope(|s| {
+        let handles: Vec<_> = signers
+            .iter()
+            .map(|signer| s.spawn(|| signer.request(&req, timeout)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| SignerOutcome::Failed("panicked".into()))
+            })
+            .collect()
+    });
+    let (mut signed, mut refused) = (0, 0);
+    for (url, outcome) in urls.iter().zip(outcomes) {
+        match outcome {
+            SignerOutcome::Signed(_) => {
+                signed += 1;
+                println!("{url}: SIGNED");
+            }
+            SignerOutcome::Refused(r) => {
+                refused += 1;
+                println!("{url}: refused: {}", r.code());
+            }
+            SignerOutcome::Failed(e) => println!("{url}: failed: {e}"),
+        }
+    }
+    if signed > 0 {
+        return Err(format!(
+            "{signed} of {} signers signed a poisoned anchor: their policy is broken",
+            urls.len()
+        )
+        .into());
+    }
+    if refused == 0 {
+        return Err("no signer answered the drill: nothing was tested".into());
     }
     Ok(())
 }

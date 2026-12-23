@@ -237,6 +237,7 @@ fn normalize_rest_route(path: &str) -> &'static str {
         "/l1/anchors" => "/l1/anchors",
         "/l1/anchor" => "/l1/anchor",
         "/anchoring" => "/anchoring",
+        "/anchoring/check" => "/anchoring/check",
         _ if path.starts_with("/blocks/") && path.ends_with("/zk-proof") => {
             "/blocks/{height}/zk-proof"
         }
@@ -342,6 +343,12 @@ pub fn build_router(state: RpcState) -> Router {
         .route("/l1/anchors", get(get_l1_anchors))
         .route("/l1/anchor", post(post_l1_anchor))
         .route("/anchoring", get(get_anchoring))
+        .route(
+            "/anchoring/check",
+            post(post_anchoring_check).layer(axum::extract::DefaultBodyLimit::max(
+                crate::adapters::anchor_signer::MAX_SIGN_REQUEST_BYTES,
+            )),
+        )
         .route("/committee", get(get_committee))
         .route("/committee/updates", post(post_committee_update))
         .route("/vaults", get(get_vaults))
@@ -413,11 +420,24 @@ async fn post_committee_update(
 /// Peg-In vaults: the deposit address now, every vault with its L1 window, any pooled update
 /// and what signers of a new update need (`vault_state_hash`, approving committee).
 /// Anchoring rules in force (R7): anchor and recovery keys, applied recoveries, quarantined
-/// anchors and the first one above the tip (a misused anchor key, §16.6).
+/// anchors and the first one above the tip (a misused anchor key, PROTOCOL.md §6.4).
 async fn get_anchoring(
     State(state): State<RpcState>,
 ) -> Result<Json<crate::adapters::node_actor::AnchoringStatus>, ApiError> {
     Ok(Json(state.handle.anchoring_status().await?))
+}
+
+/// Rules 3–5 of an anchor signer's policy, for the `anchor-signer` running next to this node
+/// (R8b, PROTOCOL.md §5.3): `200` when this node would anchor exactly this commitment with this policy,
+/// `409` with the typed refusal otherwise.
+async fn post_anchoring_check(
+    State(state): State<RpcState>,
+    Json(req): Json<crate::adapters::anchor_signer::AnchorCheckRequest>,
+) -> Result<Response, ApiError> {
+    Ok(match state.handle.check_anchor_request(req).await? {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(refusal) => (StatusCode::CONFLICT, Json(refusal)).into_response(),
+    })
 }
 
 async fn get_vaults(State(state): State<RpcState>) -> Result<Json<VaultsJson>, ApiError> {

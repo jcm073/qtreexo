@@ -1,4 +1,4 @@
-//! R6a: L1 anchors order competing L2 histories (COMMITTEE_ROTATION.md §15).
+//! R6a: L1 anchors order competing L2 histories (PROTOCOL.md §4).
 
 use axum::{
     Json, Router,
@@ -433,15 +433,12 @@ fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
         s.set_anchoring(&params.clone().into());
         s
     };
-    // The policy that signs and its signer keys (sorted).
+    // The policy that signs and the local keys asked to sign (sorted).
     let signing = |s: &BitcoinEsploraSettlement| {
-        s.signing_plan().map(|(p, signers)| {
-            let mut keys: Vec<[u8; 32]> = signers
-                .iter()
-                .map(|k| k.x_only_public_key().unwrap().serialize())
-                .collect();
+        s.signing_plan().map(|plan| {
+            let mut keys = plan.local_keys.clone();
             keys.sort_unstable();
-            (p, keys)
+            (plan.policy, keys)
         })
     };
     let one = |k: u8| (policy(k), vec![xonly(k)]);
@@ -450,13 +447,19 @@ fn esplora_follows_the_recovery_chain_and_signs_with_the_key_in_force() {
     assert!(!settlement.anchor_scan_ready());
     let (p, signers) = signing(&settlement).unwrap();
     assert_eq!(p, genesis_signers);
-    assert_eq!(signers.len(), 2, "exactly the threshold signs");
+    assert_eq!(
+        signers.len(),
+        3,
+        "every held key of the policy is asked to sign"
+    );
     assert!(signers.iter().all(|k| genesis_signers.keys.contains(k)));
-    // Holding three of the 2-of-3 keys, the Bridge draws which two sign (§17.15): over many
-    // draws every key takes part.
+    // The witness takes a random threshold of the valid signatures (PROTOCOL.md §5.5): over many draws
+    // every key takes part.
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..64 {
-        seen.extend(signing(&settlement).unwrap().1);
+        let drawn = blockchain::adapters::anchor_signer::random_subset(signers.clone(), 2);
+        assert_eq!(drawn.len(), 2, "exactly the threshold signs");
+        seen.extend(drawn);
     }
     assert_eq!(seen.len(), 3, "each of the three signers is drawn");
     let short = settlement_with(&[a, b, c]);

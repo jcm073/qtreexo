@@ -1056,7 +1056,7 @@ async fn proposer_flags_censored_pegins_and_fallback_keeps_l1_window() {
     node.shutdown().await;
 }
 
-/// R0 of COMMITTEE_ROTATION.md: BFT digests are chain-scoped. Nil votes used to be identical
+/// PROTOCOL.md §2.2: BFT digests are chain-scoped. Nil votes used to be identical
 /// on every network, so a validator reusing its key on a testnet could have a nil vote replayed
 /// on mainnet and combined with its real vote into forged equivocation evidence.
 #[test]

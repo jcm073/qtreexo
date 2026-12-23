@@ -1,4 +1,4 @@
-//! On-chain committee rotation rules (COMMITTEE_ROTATION.md, D1–D3).
+//! On-chain committee rotation rules (PROTOCOL.md §2.3–§2.4, D1–D3).
 
 use blockchain::adapters::committee_file::CommitteeUpdateJson;
 use blockchain::adapters::peer_identity::{Libp2pPeerVerifier, sign_with_peer_identity};

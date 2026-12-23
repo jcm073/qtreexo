@@ -1,4 +1,4 @@
-//! JSON encodings for Peg-In vault rotation (COMMITTEE_ROTATION.md §10): the vaults served by
+//! JSON encodings for Peg-In vault rotation (PROTOCOL.md §3): the vaults served by
 //! `GET /vaults` and the update proposal file passed between signers (`qtreexo vault propose|
 //! pop|sign-current|approve|submit`). Keys and signatures are hex, like `genesis.json`.
 

@@ -1,4 +1,4 @@
-//! Bitcoin L1 Peg-In vaults registered on-chain (COMMITTEE_ROTATION.md §10, R5).
+//! Bitcoin L1 Peg-In vaults registered on-chain (PROTOCOL.md §3, R5).
 //!
 //! A vault is a [`VaultDescriptor`]; its Taproot `script_pubkey` is derived, never typed. The
 //! genesis may declare the first vault and a [`VaultUpdate`] (carried in a block, bound by
@@ -146,7 +146,7 @@ impl VaultRotationParams {
     }
 }
 
-/// Approval path of a vault replacement (§10.4).
+/// Approval path of a vault replacement (PROTOCOL.md §3.3).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum VaultUpdateKind {
     /// Committee quorum + consent of the current vault key; the new vault starts at once.

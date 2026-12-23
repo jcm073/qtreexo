@@ -1,4 +1,5 @@
 pub mod anchor_recovery_tx;
+pub mod anchor_signer;
 pub mod api_guard;
 pub mod bft_driver;
 pub mod bitcoin_taproot;

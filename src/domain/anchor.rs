@@ -97,7 +97,7 @@ impl AnchoringParams {
 }
 
 /// Anchoring rules a node or verifier enforces: the genesis section plus the release
-/// amendments of its `checkpoints.json` (R7b, §16.14).
+/// amendments of its `checkpoints.json` (R7b, PROTOCOL.md §6.6).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnchoringRules {
     pub params: AnchoringParams,
@@ -189,7 +189,7 @@ pub struct AnchorIndex {
     /// Every anchor seen from any key that was ever authorized (re-filtered on a recovery).
     raw: Vec<AnchorRecord>,
     epochs: KeyEpochs,
-    /// Anchors this node saw appear above its tip while live (R7, §16.6): not enforced.
+    /// Anchors this node saw appear above its tip while live (R7, PROTOCOL.md §4.5): not enforced.
     quarantined: BTreeSet<Hash256>,
 }
 

@@ -1,5 +1,5 @@
 //! R7: building, partially signing and finalizing an anchor-key recovery transaction
-//! (COMMITTEE_ROTATION.md §16.5).
+//! (PROTOCOL.md §6.2).
 //!
 //! The recovery quorum signs offline: `build` writes a [`RecoveryPackage`] (unsigned
 //! transaction plus everything needed to sign it), each recovery key holder adds its BIP-340
@@ -451,7 +451,7 @@ impl RecoveryPackage {
     }
 
     /// What the package does, read from the transaction itself (after [`Self::check`]): what
-    /// a custodian reviews before signing (R7b, §16.14.4).
+    /// a custodian reviews before signing (R7b, PROTOCOL.md §6.2).
     pub fn summary(&self) -> Result<RecoverySummary, BitcoinL1Error> {
         self.check()?;
         let network = crate::adapters::bitcoin_taproot::BitcoinNetwork::from_str(&self.btc_network)

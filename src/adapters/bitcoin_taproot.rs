@@ -620,9 +620,9 @@ pub fn build_unsigned_anchor_tx(
 }
 
 /// Builds the anchor transaction of `commitment` and signs it through the `multi_a` script path
-/// of `policy` (R8, §17.4). `funding` must be an output of the policy's script, and the change
+/// of `policy` (R8, PROTOCOL.md §4.2). `funding` must be an output of the policy's script, and the change
 /// returns to it. `signers` are used in the given order until `threshold` valid signatures are
-/// collected (the caller chooses which signers anchor, §17.15); fewer is an error.
+/// collected (the caller chooses which signers anchor, PROTOCOL.md §5.5); fewer is an error.
 pub fn build_and_sign_anchor_tx(
     mode: L1OutputMode,
     policy: &crate::domain::anchor_recovery::SignerPolicy,

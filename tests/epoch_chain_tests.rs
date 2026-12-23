@@ -1,4 +1,4 @@
-//! R4: committee epoch chains in Peg-Out proofs (COMMITTEE_ROTATION.md §8). A verifier that
+//! R4: committee epoch chains in Peg-Out proofs (PROTOCOL.md §2.7). A verifier that
 //! only knows the genesis committee follows signed, included transitions to the committee that
 //! signed the burn block.
 

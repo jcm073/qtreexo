@@ -12,7 +12,7 @@ Este documento descreve a arquitetura interna do **Qtreexo**: as camadas do cód
 - **Domínio (`src/domain/`)**: núcleo puro e determinístico, sem I/O (não importa `tokio`, `std::fs`, `std::net`, `ports` nem `adapters`). Regras de consenso, validação *stateless*, BFT, gênese, rotação, cofres e âncoras vivem aqui e são testáveis sem rede nem disco.
 - **Portas (`src/ports/`)**: *traits* pelas quais o actor e os serviços falam com o mundo externo (armazenamento, provas Utreexo, liquidação L1 e provador ZK). O domínio não depende delas.
 - **Adaptadores (`src/adapters/`)**: implementações concretas das portas (`redb`, `rustreexo`, Esplora/`rust-bitcoin`, Plonky3) e as bordas de entrada (P2P `libp2p`, REST `axum`, gRPC `tonic`, CLI).
-- **Composition Root (`src/main.rs`)**: monta os adaptadores conforme o modo do nó (`Bridge` ou `Validator`) e as flags, e entrega tudo ao `NodeActor`. Os subcomandos `anchoring` e `checkpoints` ficam em `src/cli_anchoring.rs` e `src/cli_checkpoints.rs`.
+- **Composition Root (`src/main.rs`)**: monta os adaptadores conforme o modo do nó (`Bridge` ou `Validator`) e as flags, e entrega tudo ao `NodeActor`. Os subcomandos `anchoring`, `checkpoints` e `anchor-signer` ficam em `src/cli_anchoring.rs`, `src/cli_checkpoints.rs` e `src/cli_anchor_signer.rs`.
 
 ---
 
@@ -53,13 +53,14 @@ Este documento descreve a arquitetura interna do **Qtreexo**: as camadas do cód
     │   ├── bridge_service.rs   # Bridge Utreexo (MemForest + filtro anti-DoS O(1) + Batch Proof Cache)
     │   ├── mempool.rs          # Mempool ordenada por fee/byte + reconstrução de CompactBlock
     │   ├── bitcoin_taproot.rs  # Motor L1 dual-mode: BIP-341 TaprootVault e BIP-360 P2mrVault (OP_2 + CB 1+32m) + transação de âncora (funding m-de-n, compromisso sob NUMS)
-    │   ├── l1_settlement.rs    # BitcoinEsploraSettlement (rust-bitcoin + esplora-client, poller de Peg-Ins, âncoras e recuperações, plano de assinatura m-de-n) + StaticL1Settlement
+    │   ├── l1_settlement.rs    # BitcoinEsploraSettlement (rust-bitcoin + esplora-client, poller de Peg-Ins, âncoras e recuperações, plano de assinatura m-de-n, rodada de coleta com assinantes locais e remotos e queda para QTRX) + StaticL1Settlement
     │   ├── genesis_file.rs     # genesis.json (GenesisJson ↔ Genesis, inclusive a seção anchoring)
     │   ├── committee_file.rs   # Propostas de CommitteeUpdate em JSON (qtreexo committee)
     │   ├── vault_file.rs       # /vaults e propostas de VaultUpdate em JSON (qtreexo vault)
     │   ├── checkpoint_file.rs  # checkpoints.json (checkpoints + emendas de ancoragem) e seleção/conferência do export (R6/R7b)
     │   ├── anchor_recovery_tx.rs # Pacote de recuperação m-de-n: montagem, revisão, assinatura e witness multi_a (R7)
     │   ├── threshold_spend.rs  # Gasto m-de-n pelo script path multi_a: sighash da folha, assinatura, witness e conferência (R8)
+    │   ├── anchor_signer.rs    # Assinantes de âncora (R8b): protocolo, política do assinante (6 regras), assinantes local/remoto, coleta com sorteio, servidor HTTP/TLS
     │   ├── peer_identity.rs    # Verificação da metade libp2p das provas de posse do comitê
     │   ├── node_actor.rs       # NodeActor em thread dedicada + NodeHandle (Clone + Send + Sync)
     │   ├── bft_driver.rs       # Driver assíncrono BFT (rodadas temporizadas, view-change exponencial, sync catch-up)
@@ -70,8 +71,9 @@ Este documento descreve a arquitetura interna do **Qtreexo**: as camadas do cód
     │   ├── api_guard.rs        # Autenticação Bearer em tempo constante (BLAKE3) + Rate Limiter por IP
     │   └── keystore.rs         # Keystore local Argon2id + ChaCha20-Poly1305
     ├── lib.rs
-    ├── cli_anchoring.rs        # qtreexo anchoring (status, address, recover build|show|sign|finalize, publish-raw)
+    ├── cli_anchoring.rs        # qtreexo anchoring (status, address, recover build|show|sign|finalize, publish-raw, signer-drill)
     ├── cli_checkpoints.rs      # qtreexo checkpoints (export, amend)
+    ├── cli_anchor_signer.rs    # qtreexo anchor-signer (assinante remoto, R8b)
     └── main.rs                 # Composition Root CLI
 ```
 
@@ -126,7 +128,7 @@ Definidas em [src/adapters/redb_store.rs](src/adapters/redb_store.rs):
 | `committees` | `u32 (epoch)` → `postcard(CommitteeEpoch)` | Gravada na gênese e a cada `CommitteeUpdate` | Idem | Histórico de épocas do comitê BFT (R2/R3); a época agendada por um bloco sai no rollback dele |
 | `vaults` | `u32 (seq)` → `postcard(VaultEpoch)` | Gravada na gênese e a cada `VaultUpdate` | Idem | Histórico de cofres Peg-In com janelas em altura L1 (R5); a época incluída por um bloco sai no rollback dele |
 | `zk_proofs` | `u64 (height)` → `postcard(ZkBlockProof)` | Gravada sob demanda / `--zk-prover` | Gravada sob demanda / `--zk-prover` | Provas ZK-STARK `Plonky3` comprimidas com `zstd` por bloco (removidas atomicamente em reorgs) |
-| `zk_state_roots` | `u64 (height)` → `postcard(ZkAccumulatorState)` | Gravada a cada bloco | `0` em operação *stateless* normal (`GET` *read-only*; gravada apenas se `--zk-prover` ativo) | Estado verificador de **40 B** (`root` + `next_leaf_index`) da árvore Merkle `Poseidon2` de profundidade 32 |
+| `zk_state_roots` | `u64 (height)` → `postcard(ZkAccumulatorState)` | Gravada a cada bloco | `0` em operação *stateless* normal (`GET` *read-only*; gravada se `--zk-prover` ativo, ou nas alturas finais das provas de época que o nó confere para o seu `anchor-signer` e que continuam a cadeia de estados que ele conhece, R8b) | Estado verificador de **40 B** (`root` + `next_leaf_index`) da árvore Merkle `Poseidon2` de profundidade 32 |
 | `zk_tree_checkpoints` | `u64 (height)` → `zstd(postcard(Poseidon2UtxoTree))` | Checkpoints a cada 32 blocos + shutdown (janela 256) | Não usada em operação *stateless* (gravada sob demanda apenas se `--zk-prover` ativo) | Snapshots esparsos comprimidos da `Poseidon2UtxoTree` para replay `< 1 ms` de épocas/reorgs |
 | `zk_epoch_proofs` | `end_be (8B) \|\| start_be (8B)` → `postcard(ZkEpochProof)` | Gravada sob demanda / `--zk-epoch-blocks` | Gravada sob demanda / `--zk-epoch-blocks` | Provas ZK-STARK agregadas de época (`1..=64` blocos, Merkle in-circuit, removidas atomicamente se `end >= h`) |
 | `meta` | `&str` → `bytes` (`tip`, `stump`, `genesis_hash`) | `tip`, `stump`, `genesis_hash` | `tip`, `stump`, `genesis_hash` | Ponta da cadeia, raízes Utreexo e o hash da gênese com que o banco foi criado (o nó recusa abrir sob outra gênese); o comitê fica em `committees` |
@@ -178,5 +180,5 @@ flowchart LR
 
 - [TOPOLOGY.md](TOPOLOGY.md): topologia da rede, portas, tópicos `gossipsub`, fluxo entre nós, firewall e testnet Docker.
 - [P2P_DISCOVERY.md](P2P_DISCOVERY.md): descoberta de peers (Kademlia, identify, AutoNAT, Relay/DCUtR) e limites de conexão.
-- [COMMITTEE_ROTATION.md](COMMITTEE_ROTATION.md): desenho da rotação do comitê, cofres e âncoras L1 (R0–R8).
+- [PROTOCOL.md](PROTOCOL.md): especificação da rotação do comitê, dos cofres de Peg-In, das âncoras L1, dos assinantes com limiar e da recuperação pelo Bitcoin, com o modelo de ameaças e as decisões D1–D40.
 - [ZK_STARK_GUIDE.md](ZK_STARK_GUIDE.md): fundamentos e circuitos das provas ZK-STARK Plonky3.

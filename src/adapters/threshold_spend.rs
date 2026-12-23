@@ -1,4 +1,4 @@
-//! Spending an m-of-n [`SignerPolicy`] output through its `multi_a` script path (R8, §17.4).
+//! Spending an m-of-n [`SignerPolicy`] output through its `multi_a` script path (R8, PROTOCOL.md §5.1).
 //!
 //! One code path for every quorum: anchor signers (each anchor) and recovery custodians (each
 //! recovery). A signer computes the BIP-341 script-path sighash (`SIGHASH_DEFAULT`, so the

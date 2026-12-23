@@ -18,6 +18,27 @@ x-l1-env: &l1-env
   # ./data when switching between the base testnet and this overlay.
   QTREEXO_GENESIS: /genesis/genesis-l1.json
 
+x-anchor-signer-env: &anchor-signer-env
+  QTREEXO_ANCHOR_SIGNER_NODE_TOKEN: ${QTREEXO_API_TOKEN:?run ./gen-keys.sh first}
+  QTREEXO_ANCHOR_SIGNER_LISTEN: 0.0.0.0:7400
+  QTREEXO_ANCHOR_SIGNER_STATE_FILE: /data/signer.state.json
+  # Anchors every 4 L2 blocks (~8 s): the production defaults (60 s / 600 s) would refuse them.
+  QTREEXO_ANCHOR_SIGNER_MIN_INTERVAL_SECS: "2"
+  QTREEXO_ANCHOR_SIGNER_MIN_RESIGN_SECS: "30"
+  RUST_LOG: ${RUST_LOG:-info}
+
+x-anchor-signer: &anchor-signer
+  image: qtreexo:local
+  user: "${QTREEXO_UID:-1000}:${QTREEXO_GID:-1000}"
+  restart: unless-stopped
+  command: ["anchor-signer"]
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/qtreexo", "healthcheck", "--url", "http://127.0.0.1:7400/health"]
+    interval: 5s
+    timeout: 5s
+    start_period: 5s
+    retries: 5
+
 x-bitcoin-image: &bitcoin-image
   # bitcoin/bitcoin:32.1 (Bitcoin Core v32.1.0)
   image: bitcoin/bitcoin@sha256:4c7b3041e3be2f48ed8422d235067d583f5bc37d157682932a29fa4f437dfec8
@@ -123,11 +144,13 @@ services:
         condition: service_healthy
     environment:
       <<: *l1-env
-      # Anchor signer keys: A1..A3 (genesis 2-of-3, R8), B, C (R7 recoveries) and D (R7b
-      # release amendment). The Bridge signs with a threshold of the policy in force; B and C
-      # come from recoveries, so their policies are passed (the genesis and the amendment
-      # name theirs).
-      QTREEXO_L1_ANCHOR_SK: ${L1_ANCHOR_SK:?run ./gen-keys.sh first},${L1_SIGNER2_SK:?run ./gen-keys.sh first},${L1_SIGNER3_SK:?run ./gen-keys.sh first},${L1_ANCHOR2_SK:?run ./gen-keys.sh first},${L1_ANCHOR3_SK:?run ./gen-keys.sh first},${L1_ANCHOR4_SK:?run ./gen-keys.sh first}
+      # R8b: the genesis 2-of-3 signers A1..A3 are remote `anchor-signer`s, each next to a
+      # different validator; the Bridge holds none of their keys and only coordinates. It keeps
+      # B, C (R7 recoveries) and D (R7b release amendment), 1-of-1 policies signed in process
+      # (dev mode, D38); B and C come from recoveries, so their policies are passed.
+      QTREEXO_L1_ANCHOR_SIGNERS: http://172.28.0.30:7400,http://172.28.0.31:7400,http://172.28.0.32:7400
+      QTREEXO_L1_ANCHOR_SIGNER_TOKENS: ${L1_SIGNER_TOKEN_0:?run ./gen-keys.sh first},${L1_SIGNER_TOKEN_1:?run ./gen-keys.sh first},${L1_SIGNER_TOKEN_2:?run ./gen-keys.sh first}
+      QTREEXO_L1_ANCHOR_SK: ${L1_ANCHOR2_SK:?run ./gen-keys.sh first},${L1_ANCHOR3_SK:?run ./gen-keys.sh first},${L1_ANCHOR4_SK:?run ./gen-keys.sh first}
       QTREEXO_L1_ANCHOR_POLICY: ${L1_ANCHOR2_POLICY:?run ./gen-keys.sh first};${L1_ANCHOR3_POLICY:?run ./gen-keys.sh first}
       QTREEXO_L1_ANCHOR_INTERVAL: ${L1_ANCHOR_INTERVAL:-4}
       QTREEXO_ZK_PROVER: "true"
@@ -145,3 +168,48 @@ services:
     environment: *l1-env
   late-node:
     environment: *l1-env
+
+  # R8b: remote anchor signers A1..A3. Each trusts only its own validator's REST API and signs
+  # an anchor only when that node computes the same commitment (and verifies the epoch proof
+  # chain for QTRZ). Secrets come from .env; nothing is published on the host.
+  anchor-signer-0:
+    <<: *anchor-signer
+    hostname: anchor-signer-0
+    environment:
+      <<: *anchor-signer-env
+      QTREEXO_ANCHOR_SIGNER_SK: ${L1_ANCHOR_SK:?run ./gen-keys.sh first}
+      QTREEXO_ANCHOR_SIGNER_TOKEN: ${L1_SIGNER_TOKEN_0:?run ./gen-keys.sh first}
+      QTREEXO_ANCHOR_SIGNER_NODE_URL: http://172.28.0.11:8080
+    volumes:
+      - ./data/anchor-signer-0:/data
+    networks:
+      testnet:
+        ipv4_address: 172.28.0.30
+
+  anchor-signer-1:
+    <<: *anchor-signer
+    hostname: anchor-signer-1
+    environment:
+      <<: *anchor-signer-env
+      QTREEXO_ANCHOR_SIGNER_SK: ${L1_SIGNER2_SK:?run ./gen-keys.sh first}
+      QTREEXO_ANCHOR_SIGNER_TOKEN: ${L1_SIGNER_TOKEN_1:?run ./gen-keys.sh first}
+      QTREEXO_ANCHOR_SIGNER_NODE_URL: http://172.28.0.12:8080
+    volumes:
+      - ./data/anchor-signer-1:/data
+    networks:
+      testnet:
+        ipv4_address: 172.28.0.31
+
+  anchor-signer-2:
+    <<: *anchor-signer
+    hostname: anchor-signer-2
+    environment:
+      <<: *anchor-signer-env
+      QTREEXO_ANCHOR_SIGNER_SK: ${L1_SIGNER3_SK:?run ./gen-keys.sh first}
+      QTREEXO_ANCHOR_SIGNER_TOKEN: ${L1_SIGNER_TOKEN_2:?run ./gen-keys.sh first}
+      QTREEXO_ANCHOR_SIGNER_NODE_URL: http://172.28.0.13:8080
+    volumes:
+      - ./data/anchor-signer-2:/data
+    networks:
+      testnet:
+        ipv4_address: 172.28.0.32

@@ -208,7 +208,7 @@ fn bft_committee_quorum_4_validators_and_fault_rejection() {
     assert_eq!(transition.new_tip.height, 1);
 }
 
-/// R0 of COMMITTEE_ROTATION.md: blocks carry exactly a quorum of votes and are bound to their
+/// PROTOCOL.md §2.2: blocks carry exactly a quorum of votes and are bound to their
 /// chain id, so neither blocks nor votes can be replayed across networks.
 #[test]
 fn blocks_carry_exactly_a_quorum_and_are_chain_scoped() {

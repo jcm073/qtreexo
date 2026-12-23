@@ -1,3 +1,4 @@
+use crate::adapters::anchor_signer::{AnchorCheckRequest, AnchorRefusal, decode_proofs};
 use crate::adapters::bridge_service::BridgeService;
 use crate::adapters::l1_settlement::StaticL1Settlement;
 use crate::adapters::mempool::{
@@ -13,7 +14,7 @@ use crate::adapters::poseidon2_accumulator::{
 };
 use crate::adapters::redb_store::RedbStore;
 use crate::domain::anchor::{AnchorIndex, AnchorSource, AnchoringRules};
-use crate::domain::anchor_recovery::RecoveryRecord;
+use crate::domain::anchor_recovery::{OutputKey, RecoveryRecord};
 use crate::domain::crypto::{Hash256, MlDsaSecretSeed};
 use crate::domain::error::DomainError;
 use crate::domain::l1::{
@@ -37,7 +38,7 @@ use crate::domain::vault::{
 };
 use crate::domain::wallet::build_signed_transfer;
 use crate::ports::proof_provider::{ProofService, ProofServiceError};
-use crate::ports::settlement::{L1Settlement, ObservedL1PegIn, SettlementError};
+use crate::ports::settlement::{EpochProofSource, L1Settlement, ObservedL1PegIn, SettlementError};
 use crate::ports::storage::{
     AtomicBlockCommit, FOREST_CHECKPOINT_INTERVAL, RepositoryError, StateRepository,
 };
@@ -248,7 +249,7 @@ pub struct NodeStatus {
     pub anchor_ahead_of_tip: Option<AnchorAheadInfo>,
 }
 
-/// An authorized anchor this live node saw appear above its tip (R7, §16.6).
+/// An authorized anchor this live node saw appear above its tip (R7, PROTOCOL.md §4.5).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AnchorAheadInfo {
     pub l2_height: u64,
@@ -312,7 +313,7 @@ pub struct AppliedRecoveryInfo {
 }
 
 /// How recent the tip must be (wall clock) for the node to count as live: only a live node
-/// quarantines anchors above its tip (R7, §16.6).
+/// quarantines anchors above its tip (R7, PROTOCOL.md §4.5).
 pub const ANCHOR_LIVE_WINDOW_SECS: u64 = 120;
 
 fn display_txid(txid: &Hash256) -> String {
@@ -464,9 +465,19 @@ enum NodeCommand {
         height: Option<u64>,
         reply: oneshot::Sender<Result<L2AnchorCommitment, NodeError>>,
     },
-    PublishL1Anchor {
-        height: Option<u64>,
-        reply: oneshot::Sender<Result<L1AnchorRecord, NodeError>>,
+    /// Rules 3–5 of an anchor signer's policy, answered by its own node (R8b, PROTOCOL.md §5.3).
+    CheckAnchorRequest {
+        req: Box<AnchorCheckRequest>,
+        reply: oneshot::Sender<Result<(), AnchorRefusal>>,
+    },
+    ZkEpochProofsEndingIn {
+        after: u64,
+        up_to: u64,
+        reply: oneshot::Sender<Vec<ZkEpochProof>>,
+    },
+    SaveL1Anchor {
+        record: Box<L1AnchorRecord>,
+        reply: oneshot::Sender<Result<(), NodeError>>,
     },
     GetAnchoring {
         reply: oneshot::Sender<AnchoringStatus>,
@@ -582,7 +593,9 @@ impl NodeCommand {
             Self::ListPegOuts { .. } => "list_pegouts",
             Self::GetPegOutProof { .. } => "get_pegout_proof",
             Self::BuildAnchorCommitment { .. } => "build_anchor_commitment",
-            Self::PublishL1Anchor { .. } => "publish_l1_anchor",
+            Self::CheckAnchorRequest { .. } => "check_anchor_request",
+            Self::ZkEpochProofsEndingIn { .. } => "zk_epoch_proofs_ending_in",
+            Self::SaveL1Anchor { .. } => "save_l1_anchor",
             Self::ListL1Anchors { .. } => "list_l1_anchors",
             Self::GetAnchoring { .. } => "get_anchoring",
             Self::ApplyBlockPackage { .. } => "apply_block_package",
@@ -614,7 +627,7 @@ impl NodeCommand {
         matches!(
             self,
             Self::BuildAnchorCommitment { .. }
-                | Self::PublishL1Anchor { .. }
+                | Self::CheckAnchorRequest { .. }
                 | Self::GetZkStateRoot { .. }
                 | Self::BuildZkEpochWitness { .. }
                 | Self::SaveZkEpochProof { .. }
@@ -673,6 +686,23 @@ pub struct NodeHandle {
     zk_epoch_blocks: u64,
     zk_prove_gate: Arc<Semaphore>,
     metrics: Arc<QtreexoMetrics>,
+    l1_settlement: Arc<dyn L1Settlement>,
+    /// One anchor at a time: concurrent anchors would spend the same funding output.
+    anchor_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The node's epoch proofs, read from a blocking thread (the anchor signing round).
+struct HandleEpochProofs {
+    handle: NodeHandle,
+    rt: tokio::runtime::Handle,
+}
+
+impl EpochProofSource for HandleEpochProofs {
+    fn epoch_proofs_ending_in(&self, after: u64, up_to: u64) -> Vec<ZkEpochProof> {
+        self.rt
+            .block_on(self.handle.zk_epoch_proofs_ending_in(after, up_to))
+            .unwrap_or_default()
+    }
 }
 
 impl NodeHandle {
@@ -845,14 +875,66 @@ impl NodeHandle {
         rx.await.map_err(|_| NodeError::ActorClosed)?
     }
 
+    /// Builds the commitment on the actor, runs the signing round and the broadcast on a
+    /// blocking thread (remote signers take up to the round timeout, R8b) and records the
+    /// anchor. The record carries the commitment actually anchored (`QTRX` when a `QTRZ`
+    /// did not gather the threshold).
     pub async fn publish_l1_anchor(
         &self,
         height: Option<u64>,
     ) -> Result<L1AnchorRecord, NodeError> {
+        let _one_at_a_time = self.anchor_lock.lock().await;
+        let commitment = self.build_anchor_commitment(height).await?;
+        let settlement = self.l1_settlement.clone();
+        let source = HandleEpochProofs {
+            handle: self.clone(),
+            rt: tokio::runtime::Handle::current(),
+        };
+        let span = tracing::info_span!("node.publish_l1_anchor", l2_height = commitment.l2_height);
+        let record = tokio::task::spawn_blocking(move || {
+            let _entered = span.enter();
+            settlement.publish_anchor_commitment(&commitment, &source)
+        })
+        .await
+        .map_err(|e| SettlementError::Connector(format!("anchor task: {e}")))??;
         let (reply, rx) = oneshot::channel();
-        self.send_cmd(NodeCommand::PublishL1Anchor { height, reply })
-            .await?;
-        rx.await.map_err(|_| NodeError::ActorClosed)?
+        self.send_cmd(NodeCommand::SaveL1Anchor {
+            record: Box::new(record.clone()),
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)??;
+        Ok(record)
+    }
+
+    /// Rules 3–5 of an anchor signer's policy on this node (`POST /anchoring/check`, R8b).
+    pub async fn check_anchor_request(
+        &self,
+        req: AnchorCheckRequest,
+    ) -> Result<Result<(), AnchorRefusal>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::CheckAnchorRequest {
+            req: Box::new(req),
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)
+    }
+
+    /// Persisted epoch proofs with `after < end_height <= up_to`, ascending.
+    pub async fn zk_epoch_proofs_ending_in(
+        &self,
+        after: u64,
+        up_to: u64,
+    ) -> Result<Vec<ZkEpochProof>, NodeError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(NodeCommand::ZkEpochProofsEndingIn {
+            after,
+            up_to,
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| NodeError::ActorClosed)
     }
 
     /// Anchor keys in force, recoveries applied and quarantined anchors (R7).
@@ -1602,8 +1684,28 @@ impl NodeActor {
             NodeCommand::BuildAnchorCommitment { height, reply } => {
                 let _ = reply.send(self.build_anchor_commitment(height));
             }
-            NodeCommand::PublishL1Anchor { height, reply } => {
-                let _ = reply.send(self.publish_l1_anchor(height));
+            NodeCommand::CheckAnchorRequest { req, reply } => {
+                let _ = reply.send(self.check_anchor_request(&req));
+            }
+            NodeCommand::ZkEpochProofsEndingIn {
+                after,
+                up_to,
+                reply,
+            } => {
+                let proofs = self
+                    .store
+                    .zk_epoch_proofs_ending_in(after, up_to)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, "reading epoch proofs failed");
+                        Vec::new()
+                    });
+                let _ = reply.send(proofs);
+            }
+            NodeCommand::SaveL1Anchor { record, reply } => {
+                let res = self.store.save_l1_anchor(&record).map_err(NodeError::from);
+                self.metrics
+                    .set_l1_anchor_height(self.l1_settlement.current_l1_height());
+                let _ = reply.send(res);
             }
             NodeCommand::GetAnchoring { reply } => {
                 self.refresh_anchor_index();
@@ -2067,13 +2169,7 @@ impl NodeActor {
         let pkg = self.store.get_block_package(target_h)?.ok_or_else(|| {
             NodeError::InvalidPegOut(format!("block at L2 height {target_h} not found"))
         })?;
-        let block_pegouts: Vec<PegOutReceipt> = self
-            .store
-            .list_pegouts(target_h)?
-            .into_iter()
-            .filter(|r| r.l2_block_height == target_h)
-            .collect();
-        let pegout_merkle_root = compute_pegout_merkle_root(&block_pegouts);
+        let pegout_merkle_root = self.pegout_root_at(target_h)?;
 
         let pre_anchor_span = tracing::info_span!(
             "zk.l1.pre_anchor_verify",
@@ -2301,14 +2397,164 @@ impl NodeActor {
         Ok(())
     }
 
-    fn publish_l1_anchor(&self, height: Option<u64>) -> Result<L1AnchorRecord, NodeError> {
-        let _span = tracing::info_span!("node.publish_l1_anchor", ?height).entered();
-        let commitment = self.build_anchor_commitment(height)?;
-        let record = self.l1_settlement.publish_anchor_commitment(&commitment)?;
-        self.store.save_l1_anchor(&record)?;
-        self.metrics
-            .set_l1_anchor_height(self.l1_settlement.current_l1_height());
-        Ok(record)
+    /// Rules 3–5 of an anchor signer's policy (PROTOCOL.md §5.3), on the signer's own node: the node is
+    /// live and without anchor conflict, the height is not above its tip, the policy's script
+    /// is in the anchor set in force, and the commitment is byte for byte what this node
+    /// computes. For `QTRZ`, each epoch proof is verified (header, stateless I/O commitment,
+    /// STARK) and must extend this node's chain of ZK states; a stateless node learns the new
+    /// state of every proof that does (PROTOCOL.md §5.4).
+    fn check_anchor_request(&mut self, req: &AnchorCheckRequest) -> Result<(), AnchorRefusal> {
+        let internal = |e: NodeError| AnchorRefusal::Internal {
+            detail: e.to_string(),
+        };
+        self.refresh_anchor_index();
+        if self.live_since_l1.is_none() {
+            return Err(AnchorRefusal::NodeNotLive);
+        }
+        if self.anchor_conflict.is_some() {
+            return Err(AnchorRefusal::AnchorConflict);
+        }
+        let c = &req.commitment;
+        if c.chain_id != self.chain_id {
+            return Err(AnchorRefusal::ChainIdMismatch {
+                got: c.chain_id,
+                expected: self.chain_id,
+            });
+        }
+        if c.l2_height == 0 || c.l2_height > self.tip.height {
+            return Err(AnchorRefusal::HeightAboveTip {
+                height: c.l2_height,
+                tip: self.tip.height,
+            });
+        }
+        let key: OutputKey = hex::decode(&req.policy_output_key)
+            .ok()
+            .and_then(|k| k.try_into().ok())
+            .ok_or_else(|| AnchorRefusal::Malformed {
+                detail: "policy_output_key must be 32 bytes of hex".into(),
+            })?;
+        let epochs = self.anchors.epochs();
+        if !epochs.is_unrestricted() && !epochs.current_keys().contains(&key) {
+            return Err(AnchorRefusal::RetiredSignerSet);
+        }
+        let pkg = self
+            .store
+            .get_block_package(c.l2_height)
+            .map_err(|e| internal(e.into()))?
+            .ok_or(AnchorRefusal::HeightAboveTip {
+                height: c.l2_height,
+                tip: self.tip.height,
+            })?;
+        if c.l2_block_hash != pkg.block.hash() {
+            return Err(AnchorRefusal::BlockHashMismatch);
+        }
+        if c.utreexo_root_hash != pkg.block.header.utreexo_root_hash {
+            return Err(AnchorRefusal::UtreexoRootMismatch);
+        }
+        if c.pegout_merkle_root != self.pegout_root_at(c.l2_height).map_err(internal)? {
+            return Err(AnchorRefusal::PegoutRootMismatch);
+        }
+        let Some(ext) = &c.zk_anchor else {
+            return Ok(());
+        };
+        let proofs = decode_proofs(&req.epoch_proofs_hex)?;
+        if proofs.last().map(|p| p.public_inputs.end_height) != Some(c.l2_height) {
+            return Err(AnchorRefusal::EpochProofMissing);
+        }
+        let mut last = None;
+        for proof in &proofs {
+            last = Some(self.learn_epoch_proof(proof)?);
+        }
+        if last.as_ref() != Some(ext) {
+            return Err(AnchorRefusal::ZkExtensionMismatch);
+        }
+        Ok(())
+    }
+
+    /// Verifies `proof` against the local chain and this node's chain of ZK states, and
+    /// records its new state when this (stateless) node did not know it.
+    fn learn_epoch_proof(
+        &self,
+        proof: &ZkEpochProof,
+    ) -> Result<ZkL1AnchorExtension, AnchorRefusal> {
+        let invalid = |detail: String| AnchorRefusal::ZkProofInvalid { detail };
+        let internal = |e: NodeError| AnchorRefusal::Internal {
+            detail: e.to_string(),
+        };
+        let pis = &proof.public_inputs;
+        if pis.start_height == 0
+            || pis.end_height < pis.start_height
+            || pis.end_height > self.tip.height
+        {
+            return Err(invalid(format!(
+                "range {}..={} outside the local chain",
+                pis.start_height, pis.end_height
+            )));
+        }
+        let packages = self
+            .load_contiguous_packages(pis.start_height, pis.end_height)
+            .map_err(|e| invalid(e.to_string()))?;
+        let first = &packages[0].block;
+        let last = &packages[packages.len() - 1].block;
+        let io =
+            compute_stateless_epoch_io_commitment(&packages).map_err(|e| invalid(e.to_string()))?;
+        if pis.first_prev_block_hash != first.header.prev_block_hash
+            || pis.last_block_hash != last.hash()
+            || pis.last_utreexo_root_hash != last.header.utreexo_root_hash
+            || pis.last_l1_anchor_height != last.header.l1_anchor_height
+            || pis.tx_io_commitment != io
+        {
+            return Err(invalid(
+                "public header or tx_io_commitment differs from the local blocks".into(),
+            ));
+        }
+        match self
+            .get_zk_state_root_at(pis.start_height - 1)
+            .map_err(internal)?
+        {
+            Some(prev) if prev != pis.prev_zk_state => return Err(AnchorRefusal::ZkStateMismatch),
+            Some(_) => {}
+            None => {
+                let known_height = self
+                    .store
+                    .latest_zk_state_root_at_or_below(pis.start_height - 1)
+                    .map_err(|e| internal(e.into()))?
+                    .unwrap_or(0);
+                return Err(AnchorRefusal::ZkStateGap { known_height });
+            }
+        }
+        Plonky3BlockProver::new()
+            .verify_epoch(proof)
+            .map_err(|e| invalid(e.to_string()))?;
+        match self
+            .get_zk_state_root_at(pis.end_height)
+            .map_err(internal)?
+        {
+            Some(new) if new != pis.new_zk_state => return Err(AnchorRefusal::ZkStateMismatch),
+            Some(_) => {}
+            None => self
+                .store
+                .save_zk_state_root(pis.end_height, &pis.new_zk_state)
+                .map_err(|e| internal(e.into()))?,
+        }
+        Ok(ZkL1AnchorExtension {
+            epoch_start_height: pis.start_height,
+            prev_zk_utxo_root: pis.prev_zk_state.root_to_hash256(),
+            new_zk_utxo_root: pis.new_zk_state.root_to_hash256(),
+            new_next_leaf_index: pis.new_zk_state.next_leaf_index,
+            zk_proof_hash: proof.commitment_hash().map_err(|e| internal(e.into()))?,
+        })
+    }
+
+    /// Merkle root of the Peg-Out receipts of the block at `height`.
+    fn pegout_root_at(&self, height: u64) -> Result<Hash256, NodeError> {
+        let receipts: Vec<PegOutReceipt> = self
+            .store
+            .list_pegouts(height)?
+            .into_iter()
+            .filter(|r| r.l2_block_height == height)
+            .collect();
+        Ok(compute_pegout_merkle_root(&receipts))
     }
 
     fn verify_block_pegin_outputs(&self, block: &Block) -> Result<(), NodeError> {
@@ -2741,7 +2987,7 @@ impl NodeActor {
     }
 
     /// Quarantines an anchor mined after this node became live that points above its tip: an
-    /// honest anchor never precedes its block (R7, §16.6). Quarantined anchors are known but
+    /// honest anchor never precedes its block (R7, PROTOCOL.md §4.5). Quarantined anchors are known but
     /// not enforced when applying blocks, so a leaked anchor key cannot halt a live network.
     fn maybe_quarantine(&mut self, rec: &crate::domain::anchor::AnchorRecord) {
         let Some(live_since) = self.live_since_l1 else {
@@ -3683,6 +3929,7 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     let handle_zk_prover = config.zk_prover.clone();
     let handle_zk_epoch_blocks = config.zk_epoch_blocks;
     let handle_metrics = config.metrics.clone();
+    let handle_settlement = config.l1_settlement.clone();
     let events_clone = events_tx.clone();
     std::thread::Builder::new()
         .name("blockchain-actor".to_string())
@@ -3883,6 +4130,8 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
             zk_epoch_blocks: handle_zk_epoch_blocks,
             zk_prove_gate: Arc::new(Semaphore::new(1)),
             metrics: handle_metrics,
+            l1_settlement: handle_settlement,
+            anchor_lock: Arc::new(tokio::sync::Mutex::new(())),
         }),
         Ok(Err(err)) => Err(err),
         Err(_) => Err(NodeError::ActorClosed),

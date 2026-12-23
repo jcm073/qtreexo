@@ -3,7 +3,24 @@ use crate::domain::anchor_recovery::RecoveryRecord;
 use crate::domain::crypto::Hash256;
 use crate::domain::l1::{L1AnchorRecord, L2AnchorCommitment};
 use crate::domain::model::BitcoinL1Origin;
+use crate::ports::zk_prover::ZkEpochProof;
 use thiserror::Error;
+
+/// Epoch proofs the node holds, for anchor signers whose own node must verify the chain of ZK
+/// states up to the anchored epoch (R8b, PROTOCOL.md §5.4).
+pub trait EpochProofSource: Send + Sync {
+    /// Persisted epoch proofs with `after < end_height <= up_to`, ascending by end height.
+    fn epoch_proofs_ending_in(&self, after: u64, up_to: u64) -> Vec<ZkEpochProof>;
+}
+
+/// No epoch proofs (nodes without a ZK prover, tests).
+pub struct NoEpochProofs;
+
+impl EpochProofSource for NoEpochProofs {
+    fn epoch_proofs_ending_in(&self, _after: u64, _up_to: u64) -> Vec<ZkEpochProof> {
+        Vec::new()
+    }
+}
 
 /// Observed, confirmed Bitcoin L1 Peg-In deposit targeting Qtreexo.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +102,7 @@ pub trait L1Settlement: Send + Sync {
     }
 
     /// Whether the first full anchor scan finished (the node only quarantines anchors that
-    /// appear after it, see R7 §16.6).
+    /// appear after it, see PROTOCOL.md §4.5).
     fn anchor_scan_ready(&self) -> bool {
         true
     }
@@ -116,10 +133,15 @@ pub trait L1Settlement: Send + Sync {
             .ok()
     }
 
-    /// Builds, signs (BIP-340/341 Taproot), and broadcasts an L2 checkpoint commitment onto Bitcoin L1.
+    /// Builds the anchor transaction of an L2 checkpoint commitment, collects `threshold`
+    /// signatures of the signer policy in force (local keys and remote `anchor-signer`s, R8)
+    /// and broadcasts it onto Bitcoin L1. Blocks on network I/O: never call it on the node
+    /// actor thread. A `QTRZ` commitment that does not gather enough signatures falls back to
+    /// `QTRX`; the returned record carries the commitment actually anchored.
     fn publish_anchor_commitment(
         &self,
         _commitment: &L2AnchorCommitment,
+        _epochs: &dyn EpochProofSource,
     ) -> Result<L1AnchorRecord, SettlementError> {
         Err(SettlementError::NotConfigured(
             "Bitcoin L1 anchor signer is not configured".into(),

@@ -87,7 +87,7 @@ pub trait StateRepository {
         &self,
         record: &crate::domain::anchor_recovery::RecoveryRecord,
     ) -> Result<(), RepositoryError>;
-    /// Anchors this node quarantined (R7, §16.6).
+    /// Anchors this node quarantined (R7, PROTOCOL.md §4.5).
     fn load_anchor_quarantine(&self) -> Result<Vec<Hash256>, RepositoryError>;
     fn save_anchor_quarantine(&self, l1_txid: &Hash256) -> Result<(), RepositoryError>;
     fn load_genesis_hash(&self) -> Result<Option<Hash256>, RepositoryError>;
@@ -177,4 +177,15 @@ pub trait StateRepository {
         &self,
         target_height: u64,
     ) -> Result<Option<ZkEpochProof>, RepositoryError>;
+
+    /// Persisted epoch proofs with `after < end_height <= up_to`, ascending by end height.
+    fn zk_epoch_proofs_ending_in(
+        &self,
+        after: u64,
+        up_to: u64,
+    ) -> Result<Vec<ZkEpochProof>, RepositoryError>;
+
+    /// Highest height `<= height` with a persisted accumulator state.
+    fn latest_zk_state_root_at_or_below(&self, height: u64)
+    -> Result<Option<u64>, RepositoryError>;
 }

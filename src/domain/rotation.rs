@@ -1,4 +1,4 @@
-//! On-chain committee rotation (COMMITTEE_ROTATION.md §5–§6).
+//! On-chain committee rotation (PROTOCOL.md §2.3–§2.5).
 //!
 //! A [`CommitteeUpdate`] travels in a block (`Block::committee_update`, bound by
 //! `BlockHeader::committee_update_hash`). It is valid only with a quorum of approvals from the
@@ -385,7 +385,7 @@ pub fn validate_included_update(
     )
 }
 
-/// One link of an epoch chain (COMMITTEE_ROTATION.md §8): the update that created epoch
+/// One link of an epoch chain (PROTOCOL.md §2.7): the update that created epoch
 /// `N + 1` and the header of the block that included it, finalized by a quorum of epoch `N`.
 ///
 /// The inclusion block is what makes the link trustworthy: approvals alone only show that the

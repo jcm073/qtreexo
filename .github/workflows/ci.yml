@@ -145,7 +145,7 @@ jobs:
         run: docker compose down -v
 
   testnet-l1:
-    name: docker testnet e2e + Bitcoin L1 regtest (2-of-3 anchors, peg-in, anchor recovery, release amendment, peg-out proofs)
+    name: docker testnet e2e + Bitcoin L1 regtest (2-of-3 remote anchor signers, peg-in, anchor recovery, release amendment, peg-out proofs)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:

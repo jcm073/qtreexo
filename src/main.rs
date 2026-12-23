@@ -1,3 +1,4 @@
+mod cli_anchor_signer;
 mod cli_anchoring;
 mod cli_checkpoints;
 
@@ -177,6 +178,36 @@ struct StartArgs {
     /// shows only the policy's output key
     #[arg(long, env = "QTREEXO_L1_ANCHOR_POLICY", value_delimiter = ';')]
     l1_anchor_policy: Vec<String>,
+    /// URL of a remote `qtreexo anchor-signer` (`http://` or `https://`; repeatable, or
+    /// comma-separated in the environment variable). Every anchor asks all of them; the witness
+    /// takes a random threshold of the valid signatures (R8b). In production the Bridge holds
+    /// no anchor key and only coordinates
+    #[arg(long, env = "QTREEXO_L1_ANCHOR_SIGNERS", value_delimiter = ',')]
+    l1_anchor_signer: Vec<String>,
+    /// Bearer token for the remote signers: one shared by all, or one per `--l1-anchor-signer`
+    /// in the same order (comma-separated in the environment variable)
+    #[arg(
+        long,
+        env = "QTREEXO_L1_ANCHOR_SIGNER_TOKENS",
+        hide_env_values = true,
+        value_delimiter = ','
+    )]
+    l1_anchor_signer_token: Vec<String>,
+    /// How long an anchor signing round waits for the signers (ms)
+    #[arg(
+        long,
+        env = "QTREEXO_L1_ANCHOR_SIGNER_TIMEOUT_MS",
+        default_value_t = 10_000
+    )]
+    l1_anchor_signer_timeout_ms: u64,
+    /// After the threshold-th valid signature, how long the round still waits for the other
+    /// signers before drawing which ones sign (ms, D40)
+    #[arg(
+        long,
+        env = "QTREEXO_L1_ANCHOR_SIGNER_GRACE_MS",
+        default_value_t = 2_000
+    )]
+    l1_anchor_signer_grace_ms: u64,
     /// Automatically publish an L1 Taproot anchor every N committed L2 blocks (0 = disabled)
     #[arg(long, env = "QTREEXO_L1_ANCHOR_INTERVAL", default_value_t = 0)]
     l1_anchor_interval: u64,
@@ -529,6 +560,9 @@ enum VaultCommand {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Remote anchor signer (R8b): signs an anchor only when its own full node computes the same
+    /// commitment and every rule of its policy holds (PROTOCOL.md §5.3)
+    AnchorSigner(cli_anchor_signer::AnchorSignerArgs),
     /// L1 anchoring: status, signer policy addresses, recovery of the anchor signers on Bitcoin
     /// (R7, R8) and drills
     Anchoring {
@@ -1751,12 +1785,58 @@ fn parse_voters(voter_sk: &[String]) -> Result<ParsedVoters, Box<dyn std::error:
     Ok((voters, voter_pks))
 }
 
+/// Remote anchor signers (`--l1-anchor-signer`) and the round timing.
+#[derive(Default)]
+struct RemoteSigners {
+    urls: Vec<String>,
+    tokens: Vec<String>,
+    timing: blockchain::adapters::anchor_signer::RoundTiming,
+}
+
+impl RemoteSigners {
+    fn build(
+        &self,
+    ) -> Result<
+        Vec<Arc<dyn blockchain::adapters::anchor_signer::AnchorSigner>>,
+        Box<dyn std::error::Error>,
+    > {
+        let tokens: Vec<&String> = self.tokens.iter().filter(|t| !t.is_empty()).collect();
+        if tokens.len() > 1 && tokens.len() != self.urls.len() {
+            return Err(format!(
+                "--l1-anchor-signer-token: {} tokens for {} signers (one shared token, or one \
+                 per signer in order)",
+                tokens.len(),
+                self.urls.len()
+            )
+            .into());
+        }
+        self.urls
+            .iter()
+            .enumerate()
+            .map(|(i, url)| {
+                let token = match tokens.len() {
+                    0 => None,
+                    1 => Some(tokens[0].clone()),
+                    _ => Some(tokens[i].clone()),
+                };
+                let signer = blockchain::adapters::anchor_signer::RemoteSigner::new(url, token)
+                    .map_err(|e| format!("--l1-anchor-signer: {e}"))?;
+                Ok(Arc::new(signer)
+                    as Arc<
+                        dyn blockchain::adapters::anchor_signer::AnchorSigner,
+                    >)
+            })
+            .collect()
+    }
+}
+
 fn build_esplora_settlement(
     esplora_url: Option<String>,
     btc_network: &str,
     l1_output_mode: &str,
     anchor_sk_hex: &[String],
     anchor_policies: Vec<SignerPolicy>,
+    remote: &RemoteSigners,
     chain_id: u32,
 ) -> Result<Arc<BitcoinEsploraSettlement>, Box<dyn std::error::Error>> {
     let network = BitcoinNetwork::from_str(btc_network)?;
@@ -1769,6 +1849,8 @@ fn build_esplora_settlement(
         .map(|k| TaprootKeypair::from_hex(k))
         .collect::<Result<Vec<_>, _>>()?;
     cfg.anchor_policies = anchor_policies;
+    cfg.remote_signers = remote.build()?;
+    cfg.signer_timing = remote.timing;
     let settlement = Arc::new(BitcoinEsploraSettlement::new(cfg)?);
     Ok(settlement)
 }
@@ -1806,7 +1888,7 @@ async fn wait_for_epoch_proof(
 
 /// Resolves on Ctrl+C (SIGINT) or, on Unix, SIGTERM — the signal sent by `docker stop`
 /// and `systemctl stop` — so supervised nodes also take the graceful shutdown path.
-async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+pub(crate) async fn wait_for_shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let mut sigterm =
@@ -1830,9 +1912,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let chain_id = chain_id_arg.unwrap_or(DEFAULT_CHAIN_ID);
 
     match cli.command {
+        Commands::AnchorSigner(args) => {
+            cli_anchor_signer::run_anchor_signer(args, chain_id).await?;
+        }
         Commands::Anchoring { command } => {
             tokio::task::spawn_blocking(move || {
-                cli_anchoring::run_anchoring_command(command).map_err(|e| e.to_string())
+                cli_anchoring::run_anchoring_command(command, chain_id).map_err(|e| e.to_string())
             })
             .await??;
         }
@@ -2073,6 +2158,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 btc_network,
                 l1_anchor_sk,
                 l1_anchor_policy,
+                l1_anchor_signer,
+                l1_anchor_signer_token,
+                l1_anchor_signer_timeout_ms,
+                l1_anchor_signer_grace_ms,
                 l1_anchor_interval,
                 l1_anchor_zk_wait_secs,
                 l1_poll_secs,
@@ -2268,6 +2357,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let esplora_enabled = esplora_url.is_some()
                 || has_genesis_vault
                 || !l1_anchor_sk.is_empty()
+                || !l1_anchor_signer.is_empty()
                 || anchoring_enforced;
             if esplora_enabled {
                 let anchor_policies = l1_anchor_policy
@@ -2281,8 +2371,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &l1_output_mode,
                     &l1_anchor_sk,
                     anchor_policies,
+                    &RemoteSigners {
+                        urls: l1_anchor_signer.clone(),
+                        tokens: l1_anchor_signer_token.clone(),
+                        timing: blockchain::adapters::anchor_signer::RoundTiming {
+                            timeout: Duration::from_millis(l1_anchor_signer_timeout_ms.max(1)),
+                            grace: Duration::from_millis(l1_anchor_signer_grace_ms),
+                        },
+                    },
                     chain_id,
                 )?;
+                for url in &l1_anchor_signer {
+                    tracing::info!(signer = %url, "remote anchor signer");
+                }
                 let settlement_init = settlement.clone();
                 match tokio::task::spawn_blocking(move || settlement_init.refresh_tip_height())
                     .await?
@@ -3034,6 +3135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &l1_output_mode,
                     &[sk_hex],
                     Vec::new(),
+                    &RemoteSigners::default(),
                     chain_id,
                 )?;
                 let mut cfg = NodeConfig::validator(db_path).with_chain_id(chain_id);

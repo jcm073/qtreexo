@@ -1,4 +1,4 @@
-//! R7: anchor key rotation and recovery through Bitcoin (COMMITTEE_ROTATION.md §16).
+//! R7: anchor key rotation and recovery through Bitcoin (PROTOCOL.md §6).
 //!
 //! The anchor keys of the genesis are replaced by a **recovery transaction** on Bitcoin, signed
 //! by an m-of-n quorum of cold recovery keys. It needs no L2 block, so it works while a leaked
@@ -15,7 +15,7 @@
 //! out k:      OP_RETURN "QRK1" || chain_id (BE) || version || n || revoke_from_l1 (BE u32)
 //! ```
 //!
-//! R8 (§17): anchor keys are m-of-n [`SignerPolicy`] scripts, the same `multi_a` leaf under the
+//! R8 (PROTOCOL.md §5): anchor keys are m-of-n [`SignerPolicy`] scripts, the same `multi_a` leaf under the
 //! NUMS internal key as the recovery quorum. A single leaked signer key cannot anchor.
 
 use crate::domain::crypto::Hash256;
@@ -106,7 +106,7 @@ fn quorum_fault(keys: &[[u8; 32]], threshold: u8) -> Option<QuorumFault> {
     None
 }
 
-/// m-of-n anchor signers (R8, §17.3): one `multi_a` leaf under the NUMS internal key, spent
+/// m-of-n anchor signers (R8, PROTOCOL.md §5.1): one `multi_a` leaf under the NUMS internal key, spent
 /// through the script path. An anchor needs `threshold` of the `keys`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct SignerPolicy {
@@ -550,7 +550,7 @@ struct EpochRules {
 }
 
 /// Which keys authorize an anchor at which Bitcoin height: the genesis set, then one epoch per
-/// applied recovery or release amendment, in Bitcoin-height order (§16.5, §16.14).
+/// applied recovery or release amendment, in Bitcoin-height order (PROTOCOL.md §6.3, §6.6).
 /// Deterministic in the genesis, the amendments and the set of recovery records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyEpochs {

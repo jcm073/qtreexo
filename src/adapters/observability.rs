@@ -260,6 +260,10 @@ pub struct QtreexoMetrics {
     zk_accumulator_apply_duration_seconds: Histogram<f64>,
     zk_checkpoint_bytes: Gauge<u64>,
     l1_anchors_total: Counter<u64>,
+    l1_anchor_signatures_total: Counter<u64>,
+    l1_anchor_signers_valid: Gauge<u64>,
+    l1_anchor_signers_below_threshold: Gauge<u64>,
+    signer_requests_total: Counter<u64>,
     actor_command_duration_seconds: Histogram<f64>,
     zk_last_proven_block: Arc<AtomicU64>,
     zk_last_proven_epoch: Arc<AtomicU64>,
@@ -480,6 +484,26 @@ impl QtreexoMetrics {
             l1_anchors_total: meter
                 .u64_counter("qtreexo.l1.anchors")
                 .with_description("Bitcoin L1 anchor commitments built by format and result")
+                .build(),
+            l1_anchor_signatures_total: meter
+                .u64_counter("qtreexo.l1.anchor.signatures")
+                .with_description(
+                    "Anchor signature requests by signer and result (ok|refused|invalid|unreachable|timeout, R8b)",
+                )
+                .build(),
+            l1_anchor_signers_valid: meter
+                .u64_gauge("qtreexo.l1.anchor.signers.valid")
+                .with_description("Valid signatures gathered in the last anchor signing round")
+                .build(),
+            l1_anchor_signers_below_threshold: meter
+                .u64_gauge("qtreexo.l1.anchor.signers.below_threshold")
+                .with_description(
+                    "1 when the last anchor signing round gathered fewer signatures than the policy threshold",
+                )
+                .build(),
+            signer_requests_total: meter
+                .u64_counter("qtreexo.signer.requests")
+                .with_description("anchor-signer requests by result (signed|refused|unauthorized) and refusal reason")
                 .build(),
             actor_command_duration_seconds: meter
                 .f64_histogram("qtreexo.actor.command.duration")
@@ -782,6 +806,32 @@ impl QtreexoMetrics {
             &[
                 KeyValue::new("format", format.as_str()),
                 KeyValue::new("result", if ok { "ok" } else { "error" }),
+            ],
+        );
+    }
+
+    pub fn record_anchor_signature(&self, signer: &str, result: &'static str) {
+        self.l1_anchor_signatures_total.add(
+            1,
+            &[
+                KeyValue::new("signer", signer.to_string()),
+                KeyValue::new("result", result),
+            ],
+        );
+    }
+
+    pub fn set_anchor_signers(&self, valid: u64, threshold: u64) {
+        self.l1_anchor_signers_valid.record(valid, &[]);
+        self.l1_anchor_signers_below_threshold
+            .record(u64::from(valid < threshold), &[]);
+    }
+
+    pub fn record_signer_request(&self, result: &'static str, reason: &'static str) {
+        self.signer_requests_total.add(
+            1,
+            &[
+                KeyValue::new("result", result),
+                KeyValue::new("reason", reason),
             ],
         );
     }

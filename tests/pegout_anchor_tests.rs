@@ -1,4 +1,4 @@
-//! R6b: Peg-Out burn proofs linked to an authorized L1 anchor (COMMITTEE_ROTATION.md §15.13).
+//! R6b: Peg-Out burn proofs linked to an authorized L1 anchor (PROTOCOL.md §4.6).
 
 use axum::{
     Json, Router,

@@ -1095,4 +1095,43 @@ impl StateRepository for RedbStore {
             Ok(None)
         }
     }
+
+    fn zk_epoch_proofs_ending_in(
+        &self,
+        after: u64,
+        up_to: u64,
+    ) -> Result<Vec<ZkEpochProof>, RepositoryError> {
+        if up_to <= after {
+            return Ok(Vec::new());
+        }
+        let start_key = make_zk_epoch_key(0, after + 1);
+        let end_key = make_zk_epoch_key(u64::MAX, up_to);
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn
+            .open_table(ZK_EPOCH_PROOFS_TABLE)
+            .map_err(map_redb)?;
+        let mut out = Vec::new();
+        for item in table
+            .range(start_key.as_slice()..=end_key.as_slice())
+            .map_err(map_redb)?
+        {
+            let (_, v) = item.map_err(map_redb)?;
+            out.push(postcard::from_bytes(v.value()).map_err(map_ser)?);
+        }
+        Ok(out)
+    }
+
+    fn latest_zk_state_root_at_or_below(
+        &self,
+        height: u64,
+    ) -> Result<Option<u64>, RepositoryError> {
+        let read_txn = self.db.begin_read().map_err(map_redb)?;
+        let table = read_txn
+            .open_table(ZK_STATE_ROOTS_TABLE)
+            .map_err(map_redb)?;
+        match table.range(..=height).map_err(map_redb)?.next_back() {
+            Some(item) => Ok(Some(item.map_err(map_redb)?.0.value())),
+            None => Ok(None),
+        }
+    }
 }

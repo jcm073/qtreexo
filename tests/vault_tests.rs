@@ -1,4 +1,4 @@
-//! R5: Peg-In vaults registered on-chain (COMMITTEE_ROTATION.md §10).
+//! R5: Peg-In vaults registered on-chain (PROTOCOL.md §3).
 
 use blockchain::adapters::bitcoin_taproot::{BitcoinNetwork, TaprootVault, vault_address};
 use blockchain::adapters::vault_file::{VaultProposal, VaultUpdateJson};

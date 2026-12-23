@@ -7,7 +7,9 @@
 #      each anchor tx must be confirmed on L1 and pay the recorded Taproot output, and every
 #      node must index the authorized anchors (R6) with no anchor conflict; the anchors
 #      spend the genesis 2-of-3 signer script with exactly 2 signatures and one signer
-#      alone is rejected by Bitcoin (R8),
+#      alone is rejected by Bitcoin (R8); the signatures come from the remote signers
+#      anchor-signer-0..2 (the Bridge holds no A key), anchoring goes on with one of them
+#      stopped, and a poisoned anchor (future height) is refused by all of them (R8b),
 #   3. (--pegin) a `QPI1` Peg-In deposit to the vault is minted on L2 after 6 confirmations,
 #   4. (--vault-rotate) on-chain vault replacement (normal path: committee quorum + consent of
 #      the current vault key + possession of the new keys): deposits to the new vault and to
@@ -193,6 +195,42 @@ for _ in 1 2 3 4 5; do
 done
 [[ -n "$lone" ]] || { echo "FAIL: the lone-signer anchor was not rejected by script validation" >&2; exit 1; }
 echo "  one signer alone is rejected by Bitcoin script validation (1 of 2 signatures)"
+
+# R8b: the Bridge holds none of A1..A3; the remote anchor signers (each next to its own
+# validator) signed those anchors, the QTRZ one after their stateless nodes verified the
+# epoch proof chain.
+for i in 0 1 2; do
+  dc logs --no-color "anchor-signer-$i" 2>/dev/null | grep -q 'signed an anchor' \
+    || { echo "FAIL: anchor-signer-$i never signed an anchor" >&2; exit 1; }
+done
+echo "  the remote signers anchor-signer-0..2 signed the anchors (the Bridge holds no A key)"
+# One signer down: the other two still anchor.
+last_anchor() { api "$BRIDGE/l1/anchors" | jq -r 'map(.commitment.l2_height) | max // 0'; }
+dc stop anchor-signer-2 >/dev/null 2>&1
+down_from="$(last_anchor)"
+newer_anchor() { (( $(last_anchor) > down_from )); }
+wait_for "an anchor above L2 $down_from with anchor-signer-2 stopped" newer_anchor
+txid="$(api "$BRIDGE/l1/anchors" | jq -r 'max_by(.commitment.l2_height) | .bitcoin_txid_display')"
+confirmed_tx() { [[ "$(esplora "/tx/$txid/status" | jq -r '.confirmed // false')" == "true" ]]; }
+wait_for "anchor $txid confirmed" confirmed_tx
+esplora "/tx/$txid" | jq -e '.vin[0].witness | ([.[0:3][] | select(length == 128)] | length) == 2' >/dev/null \
+  || { echo "FAIL: the anchor made with one signer down does not carry 2 signatures" >&2; exit 1; }
+dc start anchor-signer-2 >/dev/null 2>&1
+echo "  with anchor-signer-2 stopped the other two keep anchoring (L2 $(last_anchor))"
+# A compromised Bridge asks for a future height: every signer's own node refuses it.
+drill="$(dc exec -T bridge qtreexo --chain-id "$(env_val QTREEXO_CHAIN_ID)" anchoring signer-drill \
+  --signer http://172.28.0.30:7400 --signer http://172.28.0.31:7400 --signer http://172.28.0.32:7400 \
+  --signer-token "$(env_val L1_SIGNER_TOKEN_0)" --signer-token "$(env_val L1_SIGNER_TOKEN_1)" \
+  --signer-token "$(env_val L1_SIGNER_TOKEN_2)" --policy "$(env_val L1_ANCHOR_POLICY)" \
+  --l2-height 999999 2>&1)" \
+  || { echo "FAIL: a signer signed an anchor for a future height: $drill" >&2; exit 1; }
+[[ "$(grep -c 'refused: height_above_tip' <<<"$drill")" -ge 2 ]] \
+  || { echo "FAIL: the poisoned anchor was not refused by the own nodes: $drill" >&2; exit 1; }
+for i in 0 1; do
+  dc logs --no-color "anchor-signer-$i" 2>/dev/null | grep -q 'contradicts the own node' \
+    || { echo "FAIL: anchor-signer-$i did not alert on the poisoned anchor" >&2; exit 1; }
+done
+echo "  a poisoned anchor (future height) is refused by every signer, which alerts"
 
 zk_hash="$(jq -r --argjson h "$EPOCH" 'map(select(.commitment.l2_height == $h)) | last
   | .commitment.zk_anchor.zk_proof_hash | map(. as $b | "0123456789abcdef"[($b / 16 | floor):($b / 16 | floor) + 1] + "0123456789abcdef"[($b % 16):($b % 16) + 1]) | join("")' <<<"$anchors")"
