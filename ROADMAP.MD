@@ -167,3 +167,4 @@ Acompanhamento de marcos técnicos da evolução do **Qtreexo** — motor UTXO p
 - [ ] Poda dos votos de blocos antigos já ancorados (o custo dos votos cresce linearmente com o quorum)
 - [ ] Exigir `X25519MLKEM768` também no QUIC quando o `libp2p-quic` expuser a configuração TLS (hoje é preferido pelos dois lados e fixado por teste; [PROTOCOL.md §10](PROTOCOL.md))
 - [ ] Autenticação pós-quântica dos pares (identidade libp2p ML-DSA), quando a libp2p suportar
+- [ ] Ativação de rotação condicionada a uma âncora madura, para fechar o eclipse durante o sync com um comitê recém-aposentado ([PROTOCOL.md §7](PROTOCOL.md)); hoje é detectado por `anchor_ahead_of_tip`/`anchor_conflict`

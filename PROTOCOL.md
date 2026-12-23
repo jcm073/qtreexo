@@ -244,6 +244,8 @@ Uma âncora honesta nunca aparece antes do bloco que ela ancora. Quem tem as cha
 - Nós em sincronização aplicam todas as âncoras: a proteção de longo alcance existe para eles.
 - **Por que é seguro:** a quarentena só relaxa uma recusa, nunca faz um nó aceitar bloco sem quorum do comitê vigente. Dois nós que discordem sobre ela divergem no máximo em liveness.
 - **Até a recuperação com revogação (§6.3):** nós novos param na altura envenenada; os nós ao vivo, depois de passarem por ela, entram em `anchor_conflict`; e as provas cuja âncora seguinte é a envenenada ficam pendentes. Com os assinantes com limiar (§5), envenenar exige m chaves.
+- **Sync durante o envenenamento:** um nó em `anchor_conflict` serve sync até a primeira altura que um checkpoint ou uma âncora **fora da quarentena** contradiz. Um conflito apoiado só em âncoras em quarentena não corta o sync.
+- **Quarentena pelo operador** (`start --quarantine-anchor <txid>`, repetível): um nó que estava desligado durante o envenenamento volta sem a quarentena e para na altura envenenada. O operador copia os txids de `quarantined` no `GET /anchoring` de um nó ao vivo confiável. Eles ficam gravados como a quarentena do próprio nó, e o validador alcança a rede sem esperar a recuperação. Para uma altura só, `--checkpoint h:hash` também serve, porque checkpoints têm precedência sobre âncoras.
 
 ### 4.6 Prova de Peg-Out ancorada (D15, D18–D22)
 
@@ -500,9 +502,15 @@ em h_R nenhuma âncora conta
 | Quorum de recuperação roubado ou perdido | emenda de release (§6.6) |
 
 **Limites que permanecem:**
-- Quorum de recuperação e quorum aposentado comprometidos **juntos** permitem um ataque de longo alcance limitado ao passado recente (`max_revoke_l1_blocks`). A defesa operacional é destruir as chaves aposentadas.
-- Um nó ao vivo e eclipsado pode receber, na janela sem âncora, blocos de um quorum aposentado recentemente, se o atacante também tiver m chaves de âncora mineradas depois de o nó ficar ao vivo.
-- Um validador desligado durante um envenenamento volta sem a quarentena e trava na altura até a recuperação. Mais de f assim ao mesmo tempo param a rede até lá.
+- **Recuperação e quorum aposentado juntos.** Quem comprometer o quorum de recuperação **e** mais de 2/3 de um comitê que saiu dentro de `max_revoke_l1_blocks` (padrão ~4 semanas) pode revogar as âncoras honestas desse trecho e ancorar um histórico forjado por cima. São dois comprometimentos independentes, e sem rotação na janela não existe quorum aposentado utilizável.
+  - Nós ao vivo não seguem a troca: não revertem blocos finalizados e entram em `anchor_conflict`.
+  - Os checkpoints da release têm precedência sobre as âncoras e protegem nós novos.
+  - A defesa operacional é destruir as chaves de quem sai do comitê logo depois da ativação da rotação.
+- **Nó eclipsado durante o sync.** Um atacante que isole um nó em sincronização pode entregar a ele uma cadeia forjada por um comitê que saiu numa rotação posterior à última âncora madura, cerca de 1 h antes. Ele mantém a ponta forjada abaixo das âncoras honestas novas, que o nó, já ao vivo, põe em quarentena como prematuras. **Não exige chaves de âncora.**
+  - O nó detecta: `anchor_ahead_of_tip` assim que as âncoras honestas amadurecem, e `anchor_conflict` quando a cadeia forjada passa das alturas delas.
+  - O atacante não monta prova de Peg-Out para queimas forjadas, porque não tem âncora para elas.
+  - Fechar por completo exigiria que a ativação de uma rotação dependesse de uma âncora madura, o que tiraria dos nós sem Bitcoin a capacidade de validar. Fica no ROADMAP.
+- **Validador desligado durante um envenenamento** volta sem a quarentena e para na altura envenenada. Mais de f assim ao mesmo tempo parariam a rede. Os nós ao vivo continuam servindo sync nesse caso, e o operador destrava com `--quarantine-anchor` (§4.5), sem esperar a recuperação.
 
 ## 8. Decisões
 

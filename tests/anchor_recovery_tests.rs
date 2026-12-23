@@ -304,6 +304,121 @@ async fn poisoned_future_anchor_is_quarantined_live_and_revoked_by_a_recovery() 
     syncing.shutdown().await;
 }
 
+/// Risk 3 of PROTOCOL.md §7: a validator offline during a poisoning comes back without the
+/// quarantine. The live network keeps serving sync past a conflict that rests only on
+/// quarantined anchors, and the operator unblocks the validator with `--quarantine-anchor`
+/// instead of waiting for the recovery. A real (enforced) contradiction still stops sync.
+#[tokio::test]
+async fn operator_quarantine_unblocks_a_validator_back_from_downtime() {
+    let n = net();
+    let (hdb, fdb, ldb, odb, qdb) = (
+        TempDb::new("o_honest"),
+        TempDb::new("o_forged"),
+        TempDb::new("o_live"),
+        TempDb::new("o_offline"),
+        TempDb::new("o_operator"),
+    );
+    let honest = chain(&n, &hdb, 8, None).await;
+    let forged = chain(&n, &fdb, 8, Some([9; 32])).await;
+
+    let l1 = Arc::new(StaticL1Settlement::new(1000));
+    l1.register_anchor(anchor(&honest[1], 990, KEY_A, 1));
+    let live = validator(&n, &ldb, l1.clone());
+    for pkg in &honest[..3] {
+        live.apply_remote_block(pkg.clone()).await.unwrap();
+    }
+    // Leaked key A poisons heights 5 and 6 after the node became live.
+    l1.set_height(1010);
+    l1.register_anchor(anchor(&forged[4], 1005, KEY_A, 0x65));
+    l1.register_anchor(anchor(&forged[5], 1006, KEY_A, 0x66));
+    assert!(live.status().await.unwrap().anchor_ahead_of_tip.is_some());
+    for pkg in &honest[3..7] {
+        live.apply_remote_block(pkg.clone()).await.unwrap();
+    }
+    let status = live.status().await.unwrap();
+    assert_eq!(status.height, 7);
+    assert_eq!(status.anchor_conflict.expect("alert").height, 5);
+    // (a) The conflict rests only on quarantined anchors: the whole chain is served.
+    assert_eq!(live.get_blocks_from(1, 64).await.unwrap().len(), 7);
+    assert_eq!(live.get_blocks_from(6, 64).await.unwrap().len(), 2);
+    let quarantined: Vec<String> = live
+        .anchoring_status()
+        .await
+        .unwrap()
+        .quarantined
+        .iter()
+        .map(|q| q.l1_txid.clone())
+        .collect();
+    assert_eq!(quarantined.len(), 2);
+
+    // Without the operator, the validator back from downtime stops at the poisoned height.
+    let offline = validator(&n, &odb, l1.clone());
+    for pkg in &honest[..4] {
+        offline.apply_remote_block(pkg.clone()).await.unwrap();
+    }
+    assert!(is_conflict(
+        &offline.apply_remote_block(honest[4].clone()).await,
+        5
+    ));
+    offline.shutdown().await;
+
+    // (b) With the txids of the live node's `GET /anchoring` it catches up.
+    let mut cfg = NodeConfig::validator(&qdb.0);
+    cfg.committee = Some(n.committee.clone());
+    cfg.anchoring = n.anchoring.clone().into();
+    cfg.l1_settlement = l1.clone();
+    cfg.operator_quarantine = vec![[0x65; 32], [0x66; 32]];
+    let operator = spawn_node_actor(cfg).unwrap();
+    for pkg in live.get_blocks_from(1, 64).await.unwrap() {
+        operator.apply_remote_block(pkg).await.unwrap();
+    }
+    let status = operator.status().await.unwrap();
+    assert_eq!(status.height, 7);
+    assert_eq!(
+        status
+            .anchor_conflict
+            .expect("same alert as the network")
+            .height,
+        5
+    );
+    let anchoring = operator.anchoring_status().await.unwrap();
+    let mut mine: Vec<String> = anchoring
+        .quarantined
+        .iter()
+        .map(|q| q.l1_txid.clone())
+        .collect();
+    mine.sort();
+    let mut theirs = quarantined.clone();
+    theirs.sort();
+    assert_eq!(mine, theirs);
+    operator.shutdown().await;
+
+    // The operator quarantine is persisted like the node's own.
+    let operator = validator(&n, &qdb, l1.clone());
+    assert_eq!(
+        operator.anchoring_status().await.unwrap().quarantined.len(),
+        2
+    );
+    operator.shutdown().await;
+
+    // An enforced anchor (mined before the node became live) contradicting height 7 still
+    // caps what the live node serves, even with the quarantined conflict below it.
+    live.shutdown().await;
+    l1.register_anchor(anchor(&forged[6], 999, KEY_A, 0x67));
+    let live = validator(&n, &ldb, l1.clone());
+    assert_eq!(
+        live.status()
+            .await
+            .unwrap()
+            .anchor_conflict
+            .expect("alert")
+            .height,
+        5
+    );
+    assert_eq!(live.get_blocks_from(1, 64).await.unwrap().len(), 6);
+    live.shutdown().await;
+}
+
 #[tokio::test]
 async fn planned_recovery_switches_keys_at_its_bitcoin_height() {
     let n = net();

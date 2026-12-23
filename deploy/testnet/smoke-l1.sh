@@ -22,7 +22,9 @@
 #   6. (--anchor-recovery, R7) the 2-of-3 recovery quorum replaces the genesis anchor
 #      signers A (2 of 3) with the 1-of-1 policy B on Bitcoin (planned); a leaked B then anchors a future L2 height: the live nodes
 #      quarantine it and keep going, while a node joining afterwards (late-node) stops at
-#      that height; a recovery B -> C revoking from the leak unblocks it, and the Bridge
+#      that height until its operator restarts it with --quarantine-anchor (txids from the
+#      Bridge's GET /anchoring), when it syncs past it; a recovery B -> C revoking from the
+#      leak clears the alert everywhere, and the Bridge
 #      anchors with C (runs before 5, so the Peg-Out proof crosses the recovery chain),
 #   7. (--anchor-amendment, R7b; implies --anchor-recovery) the anchor signer in force (C) leaks
 #      and the recovery quorum is lost: the live nodes quarantine the poisoned anchor, a node
@@ -515,6 +517,25 @@ echo
 sleep 6
 (( $(height_of "$LATE") == P - 1 )) || { echo "FAIL: the late node went past the poisoned height" >&2; exit 1; }
 echo "  late node refuses L2 $P (anchored by the leaked key); the live network went on"
+
+# (c2) Its operator unblocks it before the recovery: --quarantine-anchor with the txids the
+#      live Bridge quarantined. The live nodes keep serving sync past a conflict that rests
+#      only on quarantined anchors (PROTOCOL.md §4.5).
+qtx="$(api "$BRIDGE/anchoring" | jq -r '[.quarantined[].l1_txid] | join(",")')"
+[[ -n "$qtx" ]] || { echo "FAIL: the Bridge lists no quarantined anchor" >&2; exit 1; }
+dc --profile late rm -sf late-node >/dev/null 2>&1
+(cd "$HERE" && QTREEXO_QUARANTINE_ANCHORS="$qtx" docker compose "${COMPOSE_FILES[@]}" \
+  -f docker-compose.quarantine.yml --profile late up -d --no-build late-node >/dev/null 2>&1)
+late_unblocked() {
+  local b l c
+  b="$(height_of "$BRIDGE")"; l="$(height_of "$LATE")"
+  c="$(health "$LATE" | jq -r '.anchor_conflict.height // empty')"
+  printf '\r  bridge=%s late-node=%s conflict=%s   ' "$b" "$l" "${c:-none}"
+  [[ "$c" == "$P" ]] && (( l > P && l + 2 >= b ))
+}
+wait_for "the late node synced past L2 $P with the operator quarantine" late_unblocked
+echo
+echo "  late node caught up before the recovery (operator quarantine $qtx)"
 
 # (d) Recovery B -> C revoking B's anchors from the leak on.
 rec2="$(recover "$(env_val L1_ANCHOR3_XONLY)" "$X")"

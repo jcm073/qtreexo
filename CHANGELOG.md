@@ -15,6 +15,12 @@ Mudanças relevantes por versão. O formato segue o [Keep a Changelog](https://k
   - QUIC com o híbrido preferido pelos dois lados, fixado por teste de regressão;
   - métrica `qtreexo_p2p_secure_handshakes_total{transport,group,result}` e aviso no log a cada recusa;
   - o nó não sobe a pilha P2P com `SSLKEYLOGFILE` definida.
+- **`start --quarantine-anchor <txid>`:** um validador que estava desligado durante um envenenamento de âncoras alcança a rede sem esperar a recuperação ([PROTOCOL.md §4.5](https://github.com/jcm073/qtreexo/blob/main/PROTOCOL.md)).
+
+### Alterado
+
+- Um nó em `anchor_conflict` só corta o sync na primeira altura que um checkpoint ou uma âncora fora da quarentena contradiz; antes, qualquer conflito cortava, inclusive o de âncora envenenada em quarentena.
+- PROTOCOL.md §7: os limites residuais foram reescritos. O do nó eclipsado durante o sync não exige chaves de âncora, como o texto anterior dizia.
 
 ## [0.3.0] - 2026-12-22
 

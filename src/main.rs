@@ -302,6 +302,25 @@ struct StartArgs {
     /// `checkpoints.json` distributed with a release (`genesis_hash` + `[{height, block_hash}]`)
     #[arg(long, env = "QTREEXO_CHECKPOINTS_FILE")]
     checkpoints_file: Option<PathBuf>,
+    /// L1 anchor txid to quarantine (repeatable or comma-separated): known but not enforced.
+    /// For a node that was offline while anchor keys were misused (PROTOCOL.md §4.5): take
+    /// the txids from `GET /anchoring` (`quarantined`) of a trusted live node
+    #[arg(
+        long = "quarantine-anchor",
+        env = "QTREEXO_QUARANTINE_ANCHORS",
+        value_delimiter = ','
+    )]
+    quarantine_anchors: Vec<String>,
+}
+
+/// Txid as displayed (explorers, `GET /anchoring`) to the internal byte order.
+fn parse_display_txid(display: &str, flag: &str) -> Result<[u8; 32], String> {
+    let mut raw: [u8; 32] = hex::decode(display.trim())
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| format!("{flag}: {display:?} is not a 32-byte hex txid"))?;
+    raw.reverse();
+    Ok(raw)
 }
 
 fn parse_peer_ids(values: &[String], flag: &str) -> Result<Vec<libp2p::PeerId>, String> {
@@ -2189,6 +2208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 p2p_relay,
                 checkpoints,
                 checkpoints_file,
+                quarantine_anchors,
             } = *args;
             if zk_epoch_blocks > MAX_ZK_EPOCH_BLOCKS as u64 {
                 return Err(format!(
@@ -2329,6 +2349,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             cfg.checkpoints = trusted_checkpoints.clone();
+            cfg.operator_quarantine = quarantine_anchors
+                .iter()
+                .map(|t| parse_display_txid(t, "--quarantine-anchor"))
+                .collect::<Result<_, _>>()?;
             let anchoring_enforced = cfg.anchoring.enforced();
             cfg.btc_network = BitcoinNetwork::from_str(&btc_network)?;
             let committee_horizon = genesis
@@ -3153,8 +3177,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_chain_id;
+    use super::{parse_chain_id, parse_display_txid};
     use blockchain::domain::model::DEFAULT_CHAIN_ID;
+
+    /// `--quarantine-anchor` takes the txid as `GET /anchoring` and explorers display it
+    /// (reversed byte order).
+    #[test]
+    fn quarantine_txids_are_parsed_from_display_order() {
+        let mut internal = [0u8; 32];
+        internal[0] = 0x01;
+        internal[31] = 0xff;
+        let display = format!("ff{}01", "00".repeat(30));
+        assert_eq!(parse_display_txid(&display, "--x"), Ok(internal));
+        assert_eq!(
+            parse_display_txid(&format!(" {display} "), "--x"),
+            Ok(internal)
+        );
+        for bad in ["zz", "00", &"00".repeat(33)] {
+            let err = parse_display_txid(bad, "--quarantine-anchor").unwrap_err();
+            assert!(err.starts_with("--quarantine-anchor:"), "{err}");
+        }
+    }
 
     #[test]
     fn chain_id_parses_hex_and_decimal_and_default_matches_constant() {

@@ -1,0 +1,13 @@
+# Operator quarantine overlay: the late node starts with `--quarantine-anchor` (txids from
+# a trusted live node's `GET /anchoring`), the way an operator unblocks a validator that was
+# offline while anchor keys were misused (PROTOCOL.md §4.5).
+#
+#   QTREEXO_QUARANTINE_ANCHORS=<txid>[,<txid>...] docker compose -f docker-compose.yml \
+#     -f docker-compose.l1.yml -f docker-compose.quarantine.yml --profile late up -d late-node
+#
+# Used by `smoke-l1.sh --anchor-recovery`.
+
+services:
+  late-node:
+    environment:
+      QTREEXO_QUARANTINE_ANCHORS: ${QTREEXO_QUARANTINE_ANCHORS:?set the txids to quarantine}

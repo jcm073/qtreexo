@@ -139,6 +139,10 @@ pub struct NodeConfig {
     pub anchoring: AnchoringRules,
     /// Operator-trusted `height -> block hash` checkpoints (take precedence over anchors).
     pub checkpoints: BTreeMap<u64, Hash256>,
+    /// L1 anchors (txid, internal byte order) the operator quarantines (`--quarantine-anchor`):
+    /// a node that was offline during a poisoning unblocks without waiting for the recovery
+    /// (PROTOCOL.md §4.5). Persisted with the node's own quarantine.
+    pub operator_quarantine: Vec<Hash256>,
     /// Verifies the libp2p half of committee possession proofs.
     pub peer_verifier: Arc<dyn PeerSignatureVerifier>,
     pub mempool_config: MempoolConfig,
@@ -165,6 +169,7 @@ impl NodeConfig {
             btc_network: Default::default(),
             anchoring: AnchoringRules::default(),
             checkpoints: BTreeMap::new(),
+            operator_quarantine: Vec::new(),
             peer_verifier: Arc::new(Libp2pPeerVerifier),
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
@@ -188,6 +193,7 @@ impl NodeConfig {
             btc_network: Default::default(),
             anchoring: AnchoringRules::default(),
             checkpoints: BTreeMap::new(),
+            operator_quarantine: Vec::new(),
             peer_verifier: Arc::new(Libp2pPeerVerifier),
             mempool_config: MempoolConfig::default(),
             l1_settlement: Arc::new(StaticL1Settlement::new(100)),
@@ -1864,12 +1870,8 @@ impl NodeActor {
     ) -> Result<Vec<BlockPackage>, NodeError> {
         let mut out = Vec::new();
         let start = from_height.max(1);
-        // Never serve a history an anchor contradicts (from the conflict height on).
-        let servable = self
-            .anchor_conflict
-            .as_ref()
-            .map_or(self.tip.height, |c| c.height.saturating_sub(1));
-        let end = servable
+        let end = self
+            .servable_height()
             .min(self.tip.height)
             .min(start.saturating_add(max_blocks as u64).saturating_sub(1));
         for h in start..=end {
@@ -1878,6 +1880,34 @@ impl NodeActor {
             }
         }
         Ok(out)
+    }
+
+    /// Highest height this node serves to syncing peers: never a history a checkpoint or an
+    /// enforced anchor contradicts. A conflict that rests only on quarantined anchors (a
+    /// poisoning the live network passed) does not stop sync, so a validator that was offline
+    /// can catch up once its operator quarantines the same anchors (PROTOCOL.md §4.5).
+    fn servable_height(&self) -> u64 {
+        let Some(conflict) = &self.anchor_conflict else {
+            return self.tip.height;
+        };
+        let contradicted = |h: u64| {
+            self.anchors
+                .expected_enforced(h)
+                .is_some_and(|e| self.block_hash_index.get(&e.block_hash) != Some(&h))
+        };
+        let mut heights: Vec<u64> = self
+            .anchors
+            .checkpoints()
+            .keys()
+            .copied()
+            .chain(self.anchors.anchors().map(|a| a.l2_height))
+            .filter(|h| (conflict.height..=self.tip.height).contains(h))
+            .collect();
+        heights.sort_unstable();
+        heights
+            .into_iter()
+            .find(|&h| contradicted(h))
+            .map_or(self.tip.height, |h| h - 1)
     }
 
     fn submit_transaction(
@@ -4032,6 +4062,15 @@ pub fn spawn_node_actor(config: NodeConfig) -> Result<NodeHandle, NodeError> {
                 }
                 for txid in store.load_anchor_quarantine()? {
                     anchors.quarantine(txid);
+                }
+                for txid in &config.operator_quarantine {
+                    if anchors.quarantine(*txid) {
+                        store.save_anchor_quarantine(txid)?;
+                        tracing::warn!(
+                            l1_txid = %display_txid(txid),
+                            "L1 anchor quarantined by the operator (--quarantine-anchor): not enforced"
+                        );
+                    }
                 }
                 config.l1_settlement.set_anchoring(&config.anchoring);
 
